@@ -2854,7 +2854,7 @@ ${axisBlock}
         while (finalIdeas.length < ideaCount && backfillRounds < 2) {
           backfillRounds += 1;
           send({ type: 'status', message: `门禁剔除后仅剩 ${finalIdeas.length} 个创意，正在补齐到 ${ideaCount} 个…` });
-          const rescued = await rescueRound(`上一轮应输出 ${ideaCount} 个创意，部分因违规被剔除只剩 ${finalIdeas.length} 个。本轮必须完整输出 ${ideaCount} 个创意，每个都同时满足：贴合所选题材与风格基调、story_engine 与 core_contrast 全字段、无违规开局；多个创意的崛起/登顶路径或看点机制必须彼此不同（历史/穿越分属庙堂/军功/商产/种田/文坛等不同路径），严禁整批一条线。宁可创意平庸一点也要数量足、字段全。`);
+          const rescued = await rescueRound(`上一轮应输出 ${ideaCount} 个创意，部分因违规被剔除只剩 ${finalIdeas.length} 个。本轮必须完整输出 ${ideaCount} 个创意，每个都同时满足：贴合所选题材与风格基调、story_engine 与 core_contrast 全字段、无违规开局、钩子让人想追问"然后呢"、机构与世界按常理运转（衙门有官吏当值、商号有伙计掌柜）；多个创意的崛起/登顶路径或看点机制必须彼此不同（历史/穿越分属庙堂/军功/商产/种田/文坛等不同路径），严禁整批一条线。数量必须足，但每条创意仍须过"换皮/追问/常理"三问合格线，平钩子平卖点的创意视为不合格。`);
           const gatedRescued = rescued ? gateIdeas(rescued.ideas) : { ideas: [] };
           if (gatedRescued.ideas.length > finalIdeas.length) {
             finalIdeas = gatedRescued.ideas;
