@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useRouter } from 'vue-router';
 import { useEditorStore } from '../stores/editor';
@@ -27,8 +27,23 @@ const diffKeys = [
 const pending = computed(() => store.pendingVersion);
 const pendingSnap = computed(() => pending.value?.snapshot || {});
 const oldNovel = computed(() => store.novel || {});
-// 方案生成中：把流式 JSON 提炼成中文预览，避免把英文键名的原始 JSON 透传给用户
-const planPreviewText = computed(() => planStreamPreview(store.genStream));
+// 方案生成中：把流式 JSON 提炼成中文预览，避免把英文键名的原始 JSON 透传给用户。
+// genStream 每帧增长，planStreamPreview 会对累积全文做正则提取（单次 O(n)），
+// 因此节流到 ~200ms 重算一次，避免叠加生成流造成卡顿。
+const planPreviewText = ref('');
+let _planPreviewTimer = null;
+watch(
+  () => store.genStream,
+  () => {
+    if (_planPreviewTimer) return;
+    _planPreviewTimer = setTimeout(() => {
+      _planPreviewTimer = null;
+      planPreviewText.value = planStreamPreview(store.genStream);
+    }, 200);
+  },
+  { immediate: true }
+);
+onUnmounted(() => { if (_planPreviewTimer) { clearTimeout(_planPreviewTimer); _planPreviewTimer = null; } });
 
 // diff 计算：逐字段比 current novel 和 pending snapshot
 const diffs = computed(() => {

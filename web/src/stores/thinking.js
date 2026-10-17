@@ -1,5 +1,14 @@
 import { defineStore } from 'pinia';
 
+// 会话与文本上限：限制内存占用与巨型 DOM 节点，避免长时间运行后思考面板越积越大、
+// 每次增量渲染整段文本造成卡顿。超出时保留最近内容。
+const MAX_SESSIONS = 20;
+const MAX_TEXT_PER_SESSION = 40000;
+function capText(t) {
+  const s = typeof t === 'string' ? t : '';
+  return s.length > MAX_TEXT_PER_SESSION ? s.slice(s.length - MAX_TEXT_PER_SESSION) : s;
+}
+
 // AI 思考过程：订阅 /api/thinking/stream SSE，
 // 维护会话列表（新→旧），跟随最新会话；晚接入时靠服务端 snapshot 拿已有内容。
 export const useThinkingStore = defineStore('thinking', {
@@ -31,10 +40,11 @@ export const useThinkingStore = defineStore('thinking', {
     _handle(msg) {
       if (msg.type === 'snapshot') {
         this.sessions = [];
-        if (msg.session) this.sessions.push(msg.session);
+        if (msg.session) this.sessions.push({ ...msg.session, text: capText(msg.session.text) });
         for (const h of msg.history || []) {
-          if (h.id !== msg.session?.id) this.sessions.push(h);
+          if (h.id !== msg.session?.id) this.sessions.push({ ...h, text: capText(h.text) });
         }
+        if (this.sessions.length > MAX_SESSIONS) this.sessions.length = MAX_SESSIONS;
         this.activeId = msg.session?.id || this.sessions[0]?.id || null;
         return;
       }
@@ -48,7 +58,7 @@ export const useThinkingStore = defineStore('thinking', {
           startedAt: msg.startedAt,
           updatedAt: msg.startedAt
         });
-        if (this.sessions.length > 50) this.sessions.length = 50;
+        if (this.sessions.length > MAX_SESSIONS) this.sessions.length = MAX_SESSIONS;
         this.activeId = msg.id;
         return;
       }
@@ -67,7 +77,7 @@ export const useThinkingStore = defineStore('thinking', {
           this.sessions.unshift(s);
           this.activeId = s.id;
         }
-        s.text += msg.text;
+        s.text = capText(s.text + msg.text);
         s.updatedAt = Date.now();
         return;
       }

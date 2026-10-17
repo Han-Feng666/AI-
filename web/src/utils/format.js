@@ -72,13 +72,40 @@ function fallbackCopy(text) {
   return ok;
 }
 
-export function saveGenDraft(novelId, text, idx = null) {
+// 生成草稿落盘：流式生成时每 token 都会调用，若每帧都全量 JSON.stringify +
+// localStorage.setItem，会在渲染主线程产生持续的同步序列化与磁盘写入开销。
+// 这里改为 1 秒防抖合并写：期间只保留最新文本，避免高频同步写；读取/清空前
+// 强制 flush，保证草稿不会因为防抖而丢失。
+const _draftPending = new Map(); // novelId -> { idx, text }
+const _draftTimers = new Map();  // novelId -> timer
+
+function _writeDraft(novelId, payload) {
   try {
-    localStorage.setItem(`novel_gen_draft_${novelId}`, JSON.stringify({ idx, text }));
+    localStorage.setItem(`novel_gen_draft_${novelId}`, JSON.stringify(payload));
   } catch { /* 空间不足时静默 */ }
 }
 
+export function flushGenDraft(novelId) {
+  const key = String(novelId);
+  const timer = _draftTimers.get(key);
+  if (timer) { clearTimeout(timer); _draftTimers.delete(key); }
+  const payload = _draftPending.get(key);
+  if (payload) { _draftPending.delete(key); _writeDraft(novelId, payload); }
+}
+
+export function saveGenDraft(novelId, text, idx = null) {
+  const key = String(novelId);
+  _draftPending.set(key, { idx, text });
+  if (_draftTimers.has(key)) return;
+  _draftTimers.set(key, setTimeout(() => {
+    _draftTimers.delete(key);
+    const payload = _draftPending.get(key);
+    if (payload) { _draftPending.delete(key); _writeDraft(novelId, payload); }
+  }, 1000));
+}
+
 export function getGenDraftMeta(novelId) {
+  flushGenDraft(novelId);
   try {
     const raw = localStorage.getItem(`novel_gen_draft_${novelId}`) || '';
     if (!raw) return null;
@@ -91,6 +118,10 @@ export function getGenDraftMeta(novelId) {
 }
 
 export function clearGenDraft(novelId) {
+  const key = String(novelId);
+  const timer = _draftTimers.get(key);
+  if (timer) { clearTimeout(timer); _draftTimers.delete(key); }
+  _draftPending.delete(key);
   try { localStorage.removeItem(`novel_gen_draft_${novelId}`); } catch { /* ignore */ }
 }
 

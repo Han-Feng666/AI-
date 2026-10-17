@@ -387,10 +387,11 @@ async function localGenerate() {
   }
 }
 
-// 生成时滚动到底部
+// 生成时滚动到底部：仅在浮层展开时执行，避免折叠状态下每帧做无谓的同步布局读取
 watch(
   () => store.genStream,
   async () => {
+    if (!showGenStream.value || !genFloatBox.value) return;
     await nextTick();
     if (genFloatBox.value) genFloatBox.value.scrollTop = genFloatBox.value.scrollHeight;
   }
@@ -606,7 +607,7 @@ watch(
         <el-icon><ArrowDown /></el-icon>
         <span style="margin-left:4px">实时生成（{{ store.genProgress }}%）</span>
       </div>
-      <div v-show="showGenStream" ref="genFloatBox" class="gen-float-body">{{ store.genStream }}</div>
+      <div v-if="showGenStream" ref="genFloatBox" class="gen-float-body">{{ store.genStream }}</div>
     </div>
   </div>
 </template>

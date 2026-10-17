@@ -38,7 +38,7 @@
           <span class="tp-dot" :class="{ pulsing: active.status === 'thinking' }" />
           {{ active.status === 'thinking' ? '思考中…' : (active.status === 'error' ? '调用失败' : '思考完成') }}
         </div>
-        <pre class="tp-text">{{ displayText }}</pre>
+        <pre class="tp-text">{{ shownText }}</pre>
       </template>
     </div>
 
@@ -50,7 +50,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch, onUnmounted } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useThinkingStore } from '../stores/thinking.js';
 
@@ -95,19 +95,37 @@ function clear() {
   store.clear();
 }
 
-// 自动滚动：用户停留在底部时跟随最新增量，向上翻阅时不打断
+// 渲染节流：思考增量可能每秒数十次，直接绑定整段文本会让 <pre> 每帧重排。
+// 用一个节流副本 shownText 渲染（最多 ~100ms 更新一次），会话切换时立即同步。
+const shownText = ref('');
+let _textTimer = null;
+
+// 切换会话：立即刷新，避免等待节流延迟
+watch(active, () => { shownText.value = displayText.value; }, { immediate: true });
+
+// 增量更新：合并到每 ~100ms 一次，同时在该节奏下才读取布局做自动滚动，
+// 且仅在用户停留在底部时跟随，向上翻阅时不打断。
 watch(
   () => active.value?.text,
-  async () => {
-    const el = bodyEl.value;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
-    if (nearBottom) {
-      await nextTick();
-      el.scrollTop = el.scrollHeight;
-    }
+  () => {
+    if (_textTimer) return;
+    _textTimer = setTimeout(async () => {
+      _textTimer = null;
+      shownText.value = displayText.value;
+      const el = bodyEl.value;
+      if (!el) return;
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+      if (nearBottom) {
+        await nextTick();
+        el.scrollTop = el.scrollHeight;
+      }
+    }, 100);
   }
 );
+
+onUnmounted(() => {
+  if (_textTimer) { clearTimeout(_textTimer); _textTimer = null; }
+});
 
 store.connect();
 </script>

@@ -168,20 +168,46 @@ function startSSE(req, res, opts = {}) {
   const stopKeepalive = () => {
     if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
   };
+  // delta 合帧：模型逐 token 触发 onDelta，若逐 token 写一次 SSE，前端会收到
+  // 每秒数十次事件并触发全量重渲染。这里把 40ms 窗口内的 delta 合并成一条发送，
+  // 既保留流式观感（约 25 帧/秒），又把事件频率降低一个数量级；其余事件类型
+  // 原样立即发送（发送前先冲掉 delta 缓冲，保证事件顺序）。
+  let deltaBuf = '';
+  let deltaTimer = null;
+  const stopDelta = () => {
+    if (deltaTimer) { clearTimeout(deltaTimer); deltaTimer = null; }
+    deltaBuf = '';
+  };
+  const flushDelta = () => {
+    if (deltaTimer) { clearTimeout(deltaTimer); deltaTimer = null; }
+    if (deltaBuf && !res.writableEnded && !res.destroyed) {
+      res.write(`data: ${JSON.stringify({ type: 'delta', content: deltaBuf })}\n\n`);
+    }
+    deltaBuf = '';
+  };
   res.on('close', () => {
     stopKeepalive(); // 必须清理心跳定时器，否则流挂起会无限泄漏定时器
+    stopDelta();
     // detachOnClose（长任务解耦模式）：SSE 连接断开（网络抖动/页面刷新/系统休眠）
     // 不再中止任务——任务继续后台跑完，结果写入 job（jobId 轮询或刷新可见）。
     // 用户显式停止走 POST /job/abort → jobs.abortJob → 触发注册的 ctrl.abort()。
     if (!opts.detachOnClose && !finished && !res.writableEnded) ctrl.abort();
   });
   const send = (obj) => {
-    if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    if (res.writableEnded || res.destroyed) return;
+    if (obj && obj.type === 'delta') {
+      deltaBuf += obj.content || '';
+      if (!deltaTimer) deltaTimer = setTimeout(flushDelta, 40);
+      return;
+    }
+    flushDelta();
+    res.write(`data: ${JSON.stringify(obj)}\n\n`);
   };
   const end = (obj) => {
     finished = true;
     stopKeepalive();
-    if (obj) send(obj);
+    flushDelta();
+    if (obj && !res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(obj)}\n\n`);
     if (!res.writableEnded && !res.destroyed) res.end();
   };
   // keepalive：每 15 秒发心跳注释，防止前端 idle 超时误杀长耗时任务
