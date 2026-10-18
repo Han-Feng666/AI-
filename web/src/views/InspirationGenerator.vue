@@ -533,6 +533,7 @@ onBeforeUnmount(() => {
           <span v-if="it.hook" class="idea-hook-label">钩子</span>
         </div>
         <div class="idea-logline">{{ it.logline }}</div>
+        <div v-if="it.world_stage" class="idea-world">{{ it.world_stage }}</div>
         <div class="idea-hook">开篇钩子：{{ it.hook }}</div>
         <div v-if="it.protagonist && (it.protagonist.identity || it.protagonist.golden_finger)" class="idea-meta">
           <span v-if="it.protagonist.identity">{{ it.protagonist.identity }}</span>
@@ -562,6 +563,17 @@ onBeforeUnmount(() => {
               <div v-if="it.protagonist2.relation">与主角关系：{{ it.protagonist2.relation }}</div>
             </div>
           </template>
+          <div v-if="it.world_stage" class="idea-detail-block">
+            <div class="idea-detail-title">世界观格局</div>
+            <div>{{ it.world_stage }}</div>
+          </div>
+          <div v-if="it.story_engine" class="idea-detail-block">
+            <div class="idea-detail-title">故事引擎</div>
+            <div v-if="it.story_engine.central_question">中心问题：{{ it.story_engine.central_question }}</div>
+            <div v-if="it.story_engine.antagonist">对抗轴：{{ it.story_engine.antagonist }}</div>
+            <div v-if="it.story_engine.escalation">赌注升阶：{{ it.story_engine.escalation }}</div>
+            <div v-if="it.story_engine.inner_need">内在需求：{{ it.story_engine.inner_need }}</div>
+          </div>
           <div v-if="it.selling_point && it.selling_point.length" class="idea-detail-block">
             <div class="idea-detail-title">核心卖点</div>
             <div v-for="(sp, i) in it.selling_point" :key="i">{{ sp }}</div>
@@ -769,6 +781,14 @@ onBeforeUnmount(() => {
   color: #374151;
   line-height: 1.7;
   margin-bottom: 6px;
+}
+.idea-world {
+  font-size: 12.5px;
+  color: #64748b;
+  line-height: 1.6;
+  margin-bottom: 6px;
+  padding-left: 8px;
+  border-left: 3px solid #cbd5e1;
 }
 .idea-hook {
   font-size: 13px;

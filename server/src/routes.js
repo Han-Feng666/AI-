@@ -72,7 +72,8 @@ getGenreGuide, getGenreGuides, buildPlanGenreConformity,
   buildGenreSpineBlock,
   GENRE_CONTENT_TAGS,
   HIST_PATH_CATS,
-  buildIdeaExamplesBlock
+  buildIdeaExamplesBlock,
+  buildFunEngineBlock
 } from './prompts.js';
 import {
   createJob, updateJob, getJob, listJobsByNovel, getActiveJobByNovel,
@@ -2259,6 +2260,10 @@ ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM
     : '';
 
   const engineBlock = buildIdeasEngineBlock(genreList, { isSystem, hasTrans });
+  // 看点发动机（v1.4.72 引入，v1.4.103 重新挂载——此前从未注入，用户实报"没看点"）：
+  // 每个创意强制落实一种看点机制（双向信息差/身份错位/规则漏洞玩家…），
+  // 把模型从合规焦虑里拽出来往有趣方向推；伤感基调走情感张力池
+  const funEngineBlock = buildFunEngineBlock(ideaCount, { presets });
   const youthEngineBlock = buildYouthEngineBlock(genreList);
   const xuanhuanCanonBlock = buildXuanhuanCanonBlock(genreList);
   const genreSpineBlock = buildGenreSpineBlock(genreList);
@@ -2273,7 +2278,7 @@ ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM
 注意：用户想法是种子而非枷锁——围绕它做 3 个不同角度的展开（如不同主角立场/不同金手指载体/不同世界切入），仍须满足彼此差异化铁律。`
     : '';
 
-  const userPrompt = `用户选择的题材：${genreList.join('、')}${dualBlock}${channelBlock}${styleBlock}${knowledgeBlock}${presetBlock}${trendBlock}${excludeBlock}${genreConformityBlock}${transmigrationBlock}${engineBlock}${youthEngineBlock}${xuanhuanCanonBlock}${genreSpineBlock}${horrorEraBlock}${coverageBlock}${lockedBlock}${seedBlock}${examplesBlock}
+  const userPrompt = `用户选择的题材：${genreList.join('、')}${dualBlock}${channelBlock}${styleBlock}${knowledgeBlock}${presetBlock}${trendBlock}${funEngineBlock}${excludeBlock}${genreConformityBlock}${transmigrationBlock}${engineBlock}${youthEngineBlock}${xuanhuanCanonBlock}${genreSpineBlock}${horrorEraBlock}${coverageBlock}${lockedBlock}${seedBlock}${examplesBlock}
 
 【差异化执行（防雷同下限，不是创意上限——好创意优先于填满候选方向；已锁定的维度按硬约束执行，其余维度仍须彼此不同）】
 ${axisBlock}
@@ -2341,6 +2346,7 @@ ${axisBlock}
         hook: String(it.hook || ''),
         logline: String(it.logline || ''),
         core_contrast: String(it.core_contrast || ''),
+        world_stage: String(it.world_stage || ''),
         story_engine: (it.story_engine && typeof it.story_engine === 'object') ? it.story_engine : null,
         protagonist: it.protagonist || {},
         protagonist2: it.protagonist2 || null,
@@ -5035,8 +5041,9 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
     // 灵感/金手指注入：concept 只在方案生成阶段使用，正文阶段若不注入，
     // 系统文等金手指设定会随概要断线从第 2 章起淡出。每章强制携带灵感核心。
     const conceptText = String(novel.concept || '').trim();
+    // 上限 900：种子新增世界观格局与故事引擎两段后，600 会切掉尾部的"前五章方向"
     const conceptBlock = conceptText
-      ? `\n【灵感设定（本书设定的真相来源，每章创作都必须遵守）】\n${conceptText.slice(0, 600)}${conceptText.length > 600 ? '…（灵感较长已截断）' : ''}\n- 若灵感含系统/金手指设定，本章必须按其规则自然延续（任务/奖励/惩罚/面板等至少一处体现），不得让金手指本章消失`
+      ? `\n【灵感设定（本书设定的真相来源，每章创作都必须遵守）】\n${conceptText.slice(0, 900)}${conceptText.length > 900 ? '…（灵感较长已截断）' : ''}\n- 若灵感含系统/金手指设定，本章必须按其规则自然延续（任务/奖励/惩罚/面板等至少一处体现），不得让金手指本章消失`
       : '';
 
     // 关键剧情事实锚点：长期连载中防设定冲突与关键信息遗忘（仅取本章之前确立的）

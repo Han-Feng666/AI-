@@ -302,6 +302,18 @@ export function formatIdeaAsConcept(idea = {}) {
   if (genre) lines.push(`题材：${genre}`);
   if (logline) lines.push(`一句话梗概：${logline}`);
   if (hook) lines.push(`开篇钩子：${hook}`);
+  const worldStage = String(it.world_stage || '').trim();
+  if (worldStage) lines.push(`世界观格局：${worldStage}`);
+  const se = it.story_engine && typeof it.story_engine === 'object' ? it.story_engine : null;
+  if (se) {
+    const seBits = [
+      se.central_question && `中心问题：${String(se.central_question).trim()}`,
+      se.antagonist && `对抗轴：${String(se.antagonist).trim()}`,
+      se.escalation && `赌注升阶：${String(se.escalation).trim()}`,
+      se.inner_need && `内在需求：${String(se.inner_need).trim()}`
+    ].filter(Boolean);
+    if (seBits.length) lines.push(`故事引擎：${seBits.join('；')}`);
+  }
   const pBits = [
     p.name && `名${String(p.name).trim()}`,
     p.identity && `身份：${String(p.identity).trim()}`,
