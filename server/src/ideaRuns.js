@@ -50,3 +50,26 @@ export function pruneIdeaRuns() {
     db.prepare("DELETE FROM idea_runs WHERE updated_at < datetime('now','localtime','-" + MAX_AGE_HOURS + " hours')").run();
   } catch { /* 清理失败不阻塞 */ }
 }
+
+// 心跳：生成期间由 /ideas 路由定时刷新 updated_at。读取方据此区分"任务还活着"
+// （updated_at 新鲜）与"任务已死"（进程被杀/软件关闭后心跳停止，updated_at 停留在过去）。
+export function touchIdeaRun(requestId) {
+  if (!requestId) return;
+  try {
+    db.prepare("UPDATE idea_runs SET updated_at = datetime('now','localtime') WHERE request_id = ? AND status = 'running'").run(String(requestId));
+  } catch { /* 心跳失败不阻塞生成 */ }
+}
+
+// 过期僵尸任务：status 仍为 running 但心跳已停止超过阈值的行，标记为 error。
+// 场景：生成中途强制关闭软件/进程被杀，running 行永久残留，前端重启后凭
+// localStorage 里的 request_id 轮询会永远看到"生成中"。阈值默认 5 分钟
+//（心跳间隔 60 秒，5 分钟无心跳基本可断定任务已死）。
+export function expireStaleIdeaRuns(maxIdleSeconds = 300) {
+  const sec = Math.max(60, Number(maxIdleSeconds) || 300);
+  try {
+    db.prepare(
+      `UPDATE idea_runs SET status = 'error', error = '生成中断（软件已关闭或异常退出），请重新生成', updated_at = datetime('now','localtime')
+       WHERE status = 'running' AND updated_at < datetime('now','localtime','-${sec} seconds')`
+    ).run();
+  } catch { /* 清理失败不阻塞读取 */ }
+}

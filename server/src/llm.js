@@ -386,6 +386,7 @@ function buildHeaders(config) {
   const timeoutMs = isStream ? 0 : connectTimeoutMs;
   let timeoutCtrl = null;
   let timer = null;
+  let totalTimer = null; // 流式会话总超时定时器（响应头到达后仍生效）
   let combined = signal;
   let cleanup = () => {};
   if (timeoutMs > 0) {
@@ -406,9 +407,15 @@ function buildHeaders(config) {
     if (signal?.aborted) timeoutCtrl.abort();
     else if (signal) signal.addEventListener('abort', doAbort);
     timer = setTimeout(() => timeoutCtrl.abort(), connectTimeoutMs);
+    // 流式会话总超时：响应头到达后 connect 定时器会被清除（不限制整个流式会话），
+    // 但慢速滴流的模型/网关可能让会话无限拖长（实测可挂 1-2 小时）。给整条流式会话
+    // 设独立总上限（默认 30 分钟），到点中止连接并按超时报错，由上层重试或降级。
+    const streamTotalMs = Number(opts.streamTotalTimeout) > 0 ? Number(opts.streamTotalTimeout) : 1800000;
+    totalTimer = setTimeout(() => timeoutCtrl.abort(), streamTotalMs);
     combined = timeoutCtrl.signal;
     cleanup = () => {
       if (timer) clearTimeout(timer);
+      if (totalTimer) clearTimeout(totalTimer);
       if (signal) signal.removeEventListener('abort', doAbort);
     };
   }
@@ -543,15 +550,16 @@ function buildHeaders(config) {
          r0 = await runStreamOnce(resp);
        } catch (e0) {
          // 启动即过载（零内容时）安全重试：网关 503/529/overload 等瞬时故障，退避后重发
-          if (!emittedAny && isOverloadError(e0) && !signal?.aborted) {
-            await new Promise((resolve) => setTimeout(resolve, 3000));
-            // 原 resp 连接已由 consumeStream finally 内的 reader.cancel 释放，直接重发
-            const retryResp = await fetch(endpoint, {
-             method: 'POST',
-             headers: buildHeaders(cfg),
-             body: JSON.stringify(body),
-             signal: signal ?? undefined
-           });
+           if (!emittedAny && isOverloadError(e0) && !signal?.aborted) {
+             await new Promise((resolve) => setTimeout(resolve, 3000));
+             // 原 resp 连接已由 consumeStream finally 内的 reader.cancel 释放，直接重发
+             // （用 combined 而非裸 signal：让流式总超时定时器继续覆盖重试会话）
+             const retryResp = await fetch(endpoint, {
+              method: 'POST',
+              headers: buildHeaders(cfg),
+              body: JSON.stringify(body),
+              signal: combined ?? undefined
+            });
            if (!retryResp.ok) throw e0;
            r0 = await runStreamOnce(retryResp);
          } else {
@@ -567,22 +575,28 @@ function buildHeaders(config) {
        }
         // 重试：重新发起流式请求（丢弃本次空响应，原连接已由 consumeStream finally 释放）
         const retryResp = await fetch(endpoint, {
-         method: 'POST',
-         headers: buildHeaders(cfg),
-         body: JSON.stringify(body),
-         signal: signal ?? undefined
-       });
+          method: 'POST',
+          headers: buildHeaders(cfg),
+          body: JSON.stringify(body),
+          signal: combined ?? undefined
+        });
        if (!retryResp.ok) {
          // 重试仍失败：保留 original 标 length，交给上层续写兜底
          return { ...r0, content: content0, finishReason: 'length' };
        }
-       const r1 = await runStreamOnce(retryResp);
-       const content1 = unescapeUnicode(r1.content);
-       return { ...r1, content: content1, finishReason: r1.finishReason || 'length' };
-     } finally {
-       cleanup();
-     }
-   }
+        const r1 = await runStreamOnce(retryResp);
+        const content1 = unescapeUnicode(r1.content);
+        return { ...r1, content: content1, finishReason: r1.finishReason || 'length' };
+      } catch (eS) {
+        // 流式总超时（totalTimer 触发的 AbortError，用户未取消）转成可读的超时报错
+        if (eS?.name === 'AbortError' && !signal?.aborted) {
+          throw new Error('流式会话超时，已自动中止：模型响应过慢或连接异常。请重试、更换模型，或检查 API 网关状态。');
+        }
+        throw eS;
+      } finally {
+        cleanup();
+      }
+    }
 
   try {
     const data = await resp.json();

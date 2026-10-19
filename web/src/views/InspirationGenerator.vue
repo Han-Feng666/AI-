@@ -138,14 +138,29 @@ function newRequestId() {
   return id;
 }
 
-// 轮询取回断线前那次生成的结果：running 继续等，done/error/aborted 落回界面
+// 轮询取回断线前那次生成的结果：running 继续等，done/error/aborted 落回界面。
+// 客户端兜底上限（30 分钟）：服务端有心跳+过期机制，这里防任何未知形态的僵尸轮询
+const IDEA_POLL_MAX_MS = 30 * 60 * 1000;
+let recoveryStartTs = 0;
 function pollIdeaRun(requestId) {
   if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+  if (!recoveryStartTs) recoveryStartTs = Date.now();
+  if (Date.now() - recoveryStartTs > IDEA_POLL_MAX_MS) {
+    // 超时仍未取回：放弃恢复，回到可操作状态
+    try { localStorage.removeItem(IDEA_RUN_KEY); } catch { /* ignore */ }
+    activeRequestId = '';
+    recoveryStartTs = 0;
+    generating.value = false;
+    statusText.value = '';
+    ElMessage.error('等待生成结果超时，请重新生成');
+    return;
+  }
   api.getIdeaRun(requestId).then((run) => {
     if (!run || run.status === 'running') {
       recoveryTimer = setTimeout(() => pollIdeaRun(requestId), 4000);
       return;
     }
+    recoveryStartTs = 0;
     try { localStorage.removeItem(IDEA_RUN_KEY); } catch { /* ignore */ }
     activeRequestId = '';
     if (run.status === 'done' && Array.isArray(run.ideas) && run.ideas.length) {
@@ -218,6 +233,7 @@ async function generate() {
   // 失败保留旧创意：生成失败/断线时旧结果仍在界面上，用户可直接重试
   const requestId = newRequestId();
   activeRequestId = requestId;
+  recoveryStartTs = 0; // 新一轮生成：轮询超时计时从零开始
   try {
     const data = await api.generateIdeas({
       genres: genres.value,

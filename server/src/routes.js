@@ -55,7 +55,7 @@ import {
   CHAPTER_BEAT_SYSTEM, PLAN_BEATS_SYSTEM, WRITING_QUALITY_SYSTEM, WRITING_ELEVATE_SYSTEM, AUTO_SUMMARY_SYSTEM, STORY_READABILITY_SYSTEM, STYLE_LEARN_APPLY_SYSTEM, NAMEGEN_SYSTEM,
   ARC_PLAN_SYSTEM, WORLD_EXPAND_SYSTEM, EMOTION_CURVE_SYSTEM,
   ADAPTATION_PLAN_SYSTEM, ADAPTATION_CHAPTER_SYSTEM, LYRICS_TO_NOVEL_SYSTEM,
-  IDEAS_SYSTEM, IDEAS_SUGGESTIONS_SYSTEM,
+  IDEAS_SYSTEM, IDEAS_SUGGESTIONS_SYSTEM, IDEAS_QUALITY_REVIEW_SYSTEM,
   buildNovelContext, buildChapterSystem, buildPolishSystem,
   buildPolishWithIssues, buildPlotFixSystem, buildElevateSystem, extractJson, extractArray, buildReviseSystem,
 getGenreGuide, getGenreGuides, buildPlanGenreConformity,
@@ -86,7 +86,7 @@ import {
   acceptVersion as acceptVersionRow, appendChangeLog,
   saveDraft, getDraft, buildSnapshot
 } from './planVersions.js';
-import { startIdeaRun, finishIdeaRun, getIdeaRun, pruneIdeaRuns } from './ideaRuns.js';
+import { startIdeaRun, finishIdeaRun, getIdeaRun, pruneIdeaRuns, touchIdeaRun, expireStaleIdeaRuns } from './ideaRuns.js';
 import { toolRegistry, getToolSchemas } from './tools.js';
 import { applyPatch, getCurrentVersion } from './updater.js';
 import { randomUUID } from 'node:crypto';
@@ -1945,7 +1945,7 @@ router.post('/ideas', async (req, res) => {
   // 不再中止生成，产物写回 idea_runs，前端凭 requestId 轮询取回，避免正在生成的整批创意丢失。
   const requestId = String((req.body || {}).requestId || '').trim().slice(0, 80);
   if (requestId) {
-    try { pruneIdeaRuns(); } catch { /* 清理失败不阻塞 */ }
+    try { pruneIdeaRuns(); expireStaleIdeaRuns(300); } catch { /* 清理失败不阻塞 */ }
     startIdeaRun(requestId, { genres: genreList, count: ideaCount, seed });
   }
 
@@ -1975,13 +1975,33 @@ ${lockedEntries.map((e) => `- ${e.label}必须为：${e.val}（严禁自行替�
     : '';
 
   const { ctrl, send, end } = startSSE(req, res, { detachOnClose: !!requestId });
+  // v1.4.104 防僵尸：① 心跳——生成期间每 60s 刷新 idea_runs.updated_at，读取方据此
+  // 判断任务死活；② 硬上限看门狗——25 分钟强制终止（流式慢速滴流曾实测挂 1-2 小时）；
+  // ③ 预算——超 10 分钟后跳过补救/评审轮，快速收尾。
+  const genStartTs = Date.now();
+  const elapsedMs = () => Date.now() - genStartTs;
+  const IDEAS_TIME_BUDGET_MS = 10 * 60 * 1000;
+  const IDEAS_HARD_LIMIT_MS = 25 * 60 * 1000;
+  let runHeartbeat = null;
+  let watchdogTimer = null;
+  let hardTimedOut = false;
+  if (requestId) {
+    runHeartbeat = setInterval(() => { try { touchIdeaRun(requestId); } catch { /* 心跳失败不阻塞 */ } }, 60000);
+  }
   // 所有终态都先落盘再结束流：断线后前端才能从 /ideas/result/:requestId 取回结果
   const finishIdea = (obj) => {
+    if (runHeartbeat) { clearInterval(runHeartbeat); runHeartbeat = null; }
+    if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
     if (requestId) {
       try { finishIdeaRun(requestId, obj); } catch { /* 落盘失败不阻塞 */ }
     }
     return end(obj);
   };
+  watchdogTimer = setTimeout(() => {
+    hardTimedOut = true;
+    try { ctrl.abort(); } catch { /* 忽略 */ }
+    finishIdea({ type: 'error', message: `灵感生成超时（${Math.round(IDEAS_HARD_LIMIT_MS / 60000)} 分钟）已自动终止：模型服务响应过慢或连接挂起。请重试，或在设置中更换更快的模型。` });
+  }, IDEAS_HARD_LIMIT_MS);
   send({ type: 'status', message: `正在根据题材与风格构思 ${ideaCount} 个创意…` });
 
   const styles = getStyles(styleIds);
@@ -2318,6 +2338,7 @@ ${axisBlock}
     // 生成+解析自动重试：模型偶发输出坏格式（前缀文字/半截 JSON/引号错配），
     // 正则自愈+截断修复覆盖不了全部形态；直接重发一次比让用户手动点"重新生成"体验好
     for (let attempt = 1; attempt <= 2; attempt++) {
+      if (attempt === 2 && elapsedMs() > IDEAS_TIME_BUDGET_MS) break; // 时间预算耗尽，不再重试
       full = await runIdeaGen(userPrompt);
       send({ type: 'status', message: '创意构思完成，正在解析…' });
       ideas = extractArray(full);
@@ -2810,8 +2831,13 @@ ${axisBlock}
       }));
     };
     // 带反馈补救轮：把门禁剔除原因/覆盖缺口追加进提示词再生成一次，
-    // 新批次过门禁才采用——把"请点击重新生成"变成自动补救
+    // 新批次过门禁才采用——把"请点击重新生成"变成自动补救。
+    // v1.4.104：超时间预算直接跳过（每轮都是全量生成，慢模型下叠加曾拖到 1-2 小时）
     const rescueRound = async (feedback) => {
+      if (elapsedMs() > IDEAS_TIME_BUDGET_MS) {
+        send({ type: 'status', message: '本次生成耗时较长，已跳过自动补救轮，尽快交付现有结果' });
+        return null;
+      }
       send({ type: 'status', message: '正在按违规反馈自动重试一轮…' });
       const roundPrompt = `${userPrompt}\n\n【上一轮违规反馈——本轮必须修正】\n${feedback}`;
       const roundFull = await runIdeaGen(roundPrompt);
@@ -2839,6 +2865,62 @@ ${axisBlock}
       return list;
     };
 
+    // 质量评审轮（v1.4.104）：灵感硬指标（⑧常理/⑨目标量级/⑩世界观格局）prompt 层
+    // 失守时，用挑剔评审员按四维打分兜底。设计原则：评审是增强不是门禁——评审调用
+    // 或重写任一步失败都静默回退原列表交付；弱创意只定向重写（不整批重造）。
+    const reviewAndRewrite = async (list) => {
+      if (!Array.isArray(list) || !list.length) return list;
+      if (elapsedMs() > IDEAS_TIME_BUDGET_MS * 0.6) return list; // 生成已耗 6 分钟以上：评审/重写会显著拖长交付，跳过
+      let review = null;
+      try {
+        const r = await chat({
+          config,
+          task: 'planning',
+          messages: [
+            { role: 'system', content: IDEAS_QUALITY_REVIEW_SYSTEM },
+            { role: 'user', content: `评审以下 ${list.length} 个创意：\n${JSON.stringify(list.map((it, i) => ({ index: i, title: it.title, genre: it.genre, core_contrast: it.core_contrast, world_stage: it.world_stage, hook: it.hook, logline: it.logline, story_engine: it.story_engine, selling_point: (Array.isArray(it.selling_point) ? it.selling_point : []).slice(0, 3) })))}` }
+          ],
+          maxTokens: 2000,
+          temperature: 0.2,
+          timeout: 180000,
+          wantsJson: true
+        });
+        review = extractArray(String(r?.content || ''));
+      } catch { return list; }
+      if (!Array.isArray(review) || !review.length) return list;
+      const weakIdx = [];
+      const reasons = [];
+      for (const rv of review) {
+        const i = Number(rv?.index);
+        if (!Number.isInteger(i) || i < 0 || i >= list.length) continue;
+        const total = Number(rv?.total) || 0;
+        const weak = String(rv?.verdict || '').toLowerCase() === 'weak' || (total > 0 && total <= 24);
+        if (weak) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(list[i].title || '').slice(0, 20)}》：${String(rv?.reason || '质量不达标').slice(0, 120)}`);
+        }
+      }
+      if (!weakIdx.length) return list;
+      send({ type: 'status', message: `质量评审发现 ${weakIdx.length} 个创意不达标，正在定向重写…` });
+      const weakList = weakIdx.map((i) => list[i]);
+      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
+      try {
+        const out = await runIdeaGen(rewritePrompt);
+        const rewritten = extractArray(out);
+        if (!Array.isArray(rewritten) || !rewritten.length) return list;
+        const gatedRewritten = gateIdeas(rewritten).ideas;
+        if (!gatedRewritten.length) return list;
+        const merged = list.slice();
+        for (let k = 0; k < weakIdx.length && k < gatedRewritten.length; k++) {
+          merged[weakIdx[k]] = { ...gatedRewritten[k], id: list[weakIdx[k]].id }; // 保留原 id，前端选中态不丢
+        }
+        return merged;
+      } catch { return list; }
+    };
+
+    // 带创意的 done 终态统一收口：先过评审轮再落盘
+    const finishWithIdeas = async (list) => finishIdea({ type: 'done', data: { ideas: await reviewAndRewrite(list) } });
+
     if (Array.isArray(ideas)) {
       const gated = gateIdeas(ideas);
       // 全部被门禁剔除时：先带反馈自动补一轮，仍全灭才短路报错。短路语义保留（实锤
@@ -2847,7 +2929,7 @@ ${axisBlock}
         const rescued = await rescueRound('上一轮全部创意偏离所选题材或金手指载体跑偏，被题材门禁整批剔除。本轮必须严格贴合所选题材的核心设定与世界观生态，金手指按题材规则写。');
         // v1.4.88：补救轮产物同样过门禁，防跑题创意从补救路径溜进结果
         const gatedRescued = rescued ? gateIdeas(rescued.ideas) : { ideas: [] };
-        if (gatedRescued.ideas.length) return finishIdea({ type: 'done', data: { ideas: await ensureStoryEngine(gatedRescued.ideas) } });
+        if (gatedRescued.ideas.length) return finishWithIdeas(await ensureStoryEngine(gatedRescued.ideas));
         return finishIdea({ type: 'error', message: GATE_BLOCKED_MSG });
       }
       if (gated.ideas.length) {
@@ -2857,7 +2939,7 @@ ${axisBlock}
         // 出的创意有跑题的"，补齐轮是门禁外产出，跑题创意从这里溜进结果集
         let finalIdeas = gated.ideas;
         let backfillRounds = 0;
-        while (finalIdeas.length < ideaCount && backfillRounds < 2) {
+        while (finalIdeas.length < ideaCount && backfillRounds < 2 && elapsedMs() <= IDEAS_TIME_BUDGET_MS) {
           backfillRounds += 1;
           send({ type: 'status', message: `门禁剔除后仅剩 ${finalIdeas.length} 个创意，正在补齐到 ${ideaCount} 个…` });
           const rescued = await rescueRound(`上一轮应输出 ${ideaCount} 个创意，部分因违规被剔除只剩 ${finalIdeas.length} 个。本轮必须完整输出 ${ideaCount} 个创意，每个都同时满足：贴合所选题材与风格基调、story_engine 与 core_contrast 全字段、无违规开局、钩子让人想追问"然后呢"、机构与世界按常理运转（衙门有官吏当值、商号有伙计掌柜）；多个创意的崛起/登顶路径或看点机制必须彼此不同（历史/穿越分属庙堂/军功/商产/种田/文坛等不同路径），严禁整批一条线。数量必须足，但每条创意仍须过"换皮/追问/常理"三问合格线，平钩子平卖点的创意视为不合格。`);
@@ -2873,15 +2955,15 @@ ${axisBlock}
         }
         finalIdeas = await ensureStoryEngine(finalIdeas);
         const uncovered = checkCoverage(finalIdeas);
-        if (!uncovered.length) return finishIdea({ type: 'done', data: { ideas: finalIdeas } });
+        if (!uncovered.length) return finishWithIdeas(finalIdeas);
         // 覆盖缺口：带反馈补一轮，新批次覆盖更全才采用；产物同样必须重新过题材门禁（v1.4.88）
         const coveredRescued = await rescueRound(`上一轮创意未覆盖勾选题材：${uncovered.join('、')}。本轮每个勾选题材至少出一个创意，内容必须贴合该题材的核心设定与生态，题材字段直接标注对应题材。`);
         const gatedCovered = coveredRescued ? gateIdeas(coveredRescued.ideas) : { ideas: [] };
         if (gatedCovered.ideas.length && checkCoverage(gatedCovered.ideas).length < uncovered.length) {
-          return finishIdea({ type: 'done', data: { ideas: gatedCovered.ideas } });
+          return finishWithIdeas(gatedCovered.ideas);
         }
         send({ type: 'status', message: `提示：本次创意未覆盖勾选题材「${uncovered.join('、')}」，可点击重新生成补齐` });
-        return finishIdea({ type: 'done', data: { ideas: finalIdeas } });
+        return finishWithIdeas(finalIdeas);
       }
       // hadCandidates=false 且无产出：全是残缺半成品，落入下方修复路径
     }
@@ -2924,7 +3006,7 @@ ${axisBlock}
           return finishIdea({ type: 'error', message: GATE_BLOCKED_MSG });
         }
         if (gatedRepair.ideas.length) {
-          return finishIdea({ type: 'done', data: { ideas: gatedRepair.ideas } });
+          return finishWithIdeas(gatedRepair.ideas);
         }
         // 修复产物全是残缺半成品 → 继续走下方失败提示
       }
@@ -2941,6 +3023,10 @@ ${axisBlock}
 
     return finishIdea({ type: 'error', message: '创意生成失败：模型返回内容无法解析，请重试。' });
   } catch (e) {
+    // 看门狗强制终止触发的 AbortError：保留超时报错语义，严禁覆盖成"已取消"
+    if (hardTimedOut) {
+      return finishIdea({ type: 'error', message: '灵感生成超时，已自动终止。请重试，或在设置中更换更快的模型。' });
+    }
     if (e.name === 'AbortError' && ctrl.signal.aborted) {
       return finishIdea({ type: 'aborted', message: '已取消' });
     }
@@ -8234,6 +8320,9 @@ router.get('/jobs/active', (req, res) => {
 //   running → 继续等待；done → 取回 ideas 恢复界面；error/aborted → 展示原因可重试；
 //   404 → 该 requestId 无记录（过期或从未生成）。
 router.get('/ideas/result/:requestId', (req, res) => {
+  // 读取前先过期僵尸任务：status 仍是 running 但心跳（updated_at）已停 5 分钟以上的
+  // 行，说明原进程已死（软件被关/进程被杀）——不清理的话前端会永远看到"生成中"
+  try { expireStaleIdeaRuns(300); } catch { /* 过期失败不阻塞读取 */ }
   const run = getIdeaRun(String(req.params.requestId || '').slice(0, 80));
   if (!run) return res.status(404).json({ error: '没有找到该次灵感生成记录' });
   res.json(run);
