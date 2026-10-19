@@ -1425,3 +1425,14 @@ Entries discovered by the Agent during task execution should follow this format:
   - 润色/按要求修改路由注入 factsBlockShort（formatFactsBlock(novel.id, idx+1, 2000)，含本章确立的），buildPolishSystem/buildReviseSystem 支持 opts.factsBlock；buildPolishWithIssues 转发 opts 到 buildPolishSystem。
   - 监控端点 GET /novels/:id/context-report：块体量明细/预算占用/简报健康度/滞后状态/建议清单。
   - 测试注意：routes.js 内部函数（trimUserPromptToBudget）用源码正则提取+new Function('estimateTokens',...) 注入依赖测试；node:test 直跑 SQLite 批量插入用普通循环（无 db.transaction）。
+
+[Project Knowledge Summary]
+- Date: 2026-10-19
+- Context: Discovered by Agent while进行全面前后端体检 (v1.4.113)
+- Category: Troubleshooting & Debugging / Environment Configuration
+- Instructions:
+  - db.js 新表迁移铁律：新列的 CREATE INDEX 必须放在 ensureColumn 之后——schema exec 阶段对新列建索引，在旧库（表已存在无新列）上直接抛 "no such column" 导致应用启动崩溃（v1.4.113 修复 memory_archive novel_id 索引即此坑；/tmp/novel-test-data* 共享目录留有旧 schema，全量测试会暴露此问题）。
+  - chapters.status 枚举只有 planned/draft/done——写涉及章节状态的 SQL 时严禁臆造 'completed' 之类值（v1.4.113 前知识图谱与自动学习摘要队列因错误状态值整体失效）。
+  - 前端 api/index.js streamRequest 契约：服务端 SSE 的 error 事件始终记录，流结束无 done 时 Promise 以真实错误消息 reject（本地生成/聊天/生成统一走 catch 弹错）；调用方按需传 onError 仅做即时提示。
+  - 本机 smoke 端口：上一会话可能遗留服务占用 39999 端口（ss -tlnp | grep 端口 查 pid），每次 smoke 换新端口（如 39998）并先 curl /api/health 确认新实例生效。
+  - 前端 store 契约：editor.js 多书状态切片用 _commit(originId, {...})/_fieldOf(originId, key)，finally 清理时必须用 _fieldOf 读回（直接读 this.busyLabel 会把 A 书状态写进 B 书切片）。
