@@ -1409,3 +1409,19 @@ Entries discovered by the Agent during task execution should follow this format:
     7. routes.js `compressNovelContext`：先注入 `buildHierarchicalContext`（分层摘要树 L1-L5 覆盖全书）再注入章节明细，防止早期章节被 60000 字上限挤出压缩简报（后期生成彻底遗忘开篇设定的根因）；省略提示改口"已由分层摘要树兜底"。
     8. memory.js `buildEnhancedMemoryBlock` 逾期伏笔字段名修复：`foreshadowings` 表列是 chapter_index/content（非 chapter_planted/description），原代码渲染"第undefined章埋下：undefined"。
   - 验证：node --check 三文件全过；verify_rag_new.mjs 6 断言（索引复用/增量追加/重写失效/重建后 beforeIndex 仍过滤）；test_budget.mjs（低优先级块剥离、铁律保留）；全量 114/117 通过（3 失败为环境缺 cheerio）；补丁 update-1.4.99.patch.json（纯后端 --no-build）。
+
+[Project Knowledge Summary]
+- Date: 2026-10-19
+- Context: Discovered by Agent while实施上下文压缩与超长篇质量保障 (v1.4.112)
+- Category: Troubleshooting & Debugging / Build Methods
+- Instructions:
+  - node:sqlite (DatabaseSync) 没有 better-sqlite3 的 db.transaction API——批量写用 db.exec('BEGIN')/'COMMIT'/'ROLLBACK' 显式事务（memory.js prune/archive 已改此模式）。
+  - trimUserPromptToBudget 的 DROP 名单是"新增记忆块的隐性陷阱"：每次在 userPrompt 里新增【块】时必须同步审计该名单，否则超预算时新块会被整块裁掉（v1.4.112 修复简报被裁 bug）。现分两级（TRIM_DROP_TIER1_RE 参考类先裁 / TRIM_DROP_TIER2_RE 记忆类后裁 / TRIM_KEEP_RE 永保简报与状态卡），返回 { text, dropped }。
+  - 压缩简报三要素锚点：COMPRESS_SYSTEM/COMPRESS_UPDATE_SYSTEM 强制末尾【当前状态卡】（主角境界/位置/随身物/活跃悬念/方向）；增量更新用 lib.validateBriefContinuity 校验实体留存率 <0.7 重试、仍低回滚保旧简报（旧简报+buildContinuityBlock 滞后摘要兜底衔接）。
+  - 简报实体提取 lib.extractBriefEntities：滑动 2 字窗(频次>=3)+3 字窗(频次>=2)+书名号内容+包含归属去重；贪婪 {2,4} 正则会把"林渊得到"并成一个词导致专名漏检——必须用定长窗口。
+  - 超长篇预算全部随总章数自适应（memory.js/lib.js）：facts min(10000,4200+4n)、timeline 30+0.1n、keyMoments min(200,80+0.1n)+锚点采样(每50章)、stageMemories min(8,3+n/200)、伏笔 min(150,60+n/20)、角色档案 3500+min(2000,n)、world 6000 按类目优先级截断、分层树 MAX_L2 8/L3 5/L4 4/L5 2(2000章块)+总预算 12000 裁剪。
+  - 千章记忆归档：memory_archive 表；pruneMemoryTables（废弃事实>5000 归档 2000/角色时间线每角色留 40/故事时间线>3000 归档最老 1000），生成后每 50 章触发。
+  - shouldAutoCompress 触发输入改实际注入量（memory.txt+最近3章+摘要链），不再只看最近 3 章。
+  - 润色/按要求修改路由注入 factsBlockShort（formatFactsBlock(novel.id, idx+1, 2000)，含本章确立的），buildPolishSystem/buildReviseSystem 支持 opts.factsBlock；buildPolishWithIssues 转发 opts 到 buildPolishSystem。
+  - 监控端点 GET /novels/:id/context-report：块体量明细/预算占用/简报健康度/滞后状态/建议清单。
+  - 测试注意：routes.js 内部函数（trimUserPromptToBudget）用源码正则提取+new Function('estimateTokens',...) 注入依赖测试；node:test 直跑 SQLite 批量插入用普通循环（无 db.transaction）。
