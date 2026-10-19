@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, computed, onMounted } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useEditorStore } from '../stores/editor';
 import { api } from '../api';
@@ -13,6 +13,8 @@ const closedCount = computed(() => store.foreshadowings.length - openCount.value
 const overdueOpen = ref(false);
 const overdueLoading = ref(false);
 const overdueList = ref([]);
+// v1.4.107 D9/E4：静默预取逾期数据，列表内联"已逾期"催收徽章 + 按钮红点
+const overdueMap = ref(new Map());
 
 async function runOverdueCheck() {
   if (overdueLoading.value) return;
@@ -21,12 +23,28 @@ async function runOverdueCheck() {
     const data = await api.getOverdueForeshadows(store.novelId);
     overdueList.value = data.overdue || [];
     overdueOpen.value = true;
+    refreshOverdueMap(data);
   } catch (e) {
     ElMessage.error(e.message || '逾期检查失败');
   } finally {
     overdueLoading.value = false;
   }
 }
+
+function refreshOverdueMap(data) {
+  const map = new Map();
+  for (const f of data?.overdue || []) map.set(f.id, f.overdue_by || 0);
+  overdueMap.value = map;
+}
+
+onMounted(async () => {
+  if (!store.novelId) return;
+  try {
+    refreshOverdueMap(await api.getOverdueForeshadows(store.novelId));
+  } catch { /* 静默失败：角标属于增强信息 */ }
+});
+
+const overdueBadgeCount = computed(() => overdueMap.value.size);
 
 const addOpen = ref(false);
 const analyzing = ref(false);
@@ -62,6 +80,12 @@ async function toggleStatus(f) {
       status: target,
       note: target === 'closed' ? (f.note || `（第${f.chapter_index}章回收）`) : (f.note || '')
     });
+    // 回收后同步清掉催收角标
+    if (target === 'closed') {
+      const map = new Map(overdueMap.value);
+      map.delete(f.id);
+      overdueMap.value = map;
+    }
     ElMessage.success(target === 'closed' ? '已标记回收' : '已重新打开');
   } catch (e) {
     if (e !== 'cancel' && e?.message !== 'cancel') ElMessage.error(e?.message || '已取消');
@@ -105,9 +129,12 @@ async function runAnalyze() {
       </div>
       <div class="foreshadow-ops">
         <el-tooltip content="找出超过预计回收章节仍未回收的伏笔，避免烂尾" placement="top">
-          <el-button size="small" :loading="overdueLoading" @click="runOverdueCheck">
-            <el-icon style="margin-right:4px"><AlarmClock /></el-icon>逾期检查
-          </el-button>
+          <div class="overdue-btn-wrap">
+            <el-button size="small" :loading="overdueLoading" @click="runOverdueCheck">
+              <el-icon style="margin-right:4px"><AlarmClock /></el-icon>逾期检查
+            </el-button>
+            <span v-if="overdueBadgeCount" class="red-dot" :title="`${overdueBadgeCount} 条伏笔已逾期`"></span>
+          </div>
         </el-tooltip>
         <el-tooltip content="AI 分析最近一章，自动识别新伏笔与已回收伏笔" placement="top">
           <el-button size="small" :loading="analyzing" @click="runAnalyze">
@@ -135,6 +162,10 @@ async function runAnalyze() {
           <div class="foreshadow-content">{{ f.content }}</div>
           <div class="foreshadow-meta">
             <span class="meta-chapter">{{ f.chapter_index ? '第' + f.chapter_index + '章' : '手动添加' }}</span>
+            <!-- v1.4.107 D9：逾期催收内联徽章，点击即回收 -->
+            <el-tooltip v-if="f.status === 'open' && overdueMap.get(f.id)" content="已超过预计回收章节，点击右侧对勾即可标记回收" placement="top">
+              <el-tag size="small" type="danger" effect="plain" class="overdue-inline" @click="runOverdueCheck">已逾期 {{ overdueMap.get(f.id) }} 章</el-tag>
+            </el-tooltip>
             <el-tag v-if="f.status === 'closed'" size="small" type="success" effect="plain">已回收{{ f.note ? ' · ' + f.note : '' }}</el-tag>
           </div>
         </div>
@@ -238,4 +269,18 @@ async function runAnalyze() {
 .overdue-content { font-size: 13px; color: #7f1d1d; line-height: 1.7; }
 .overdue-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11px; color: #b45309; }
 .overdue-plan { margin-top: 4px; font-size: 12px; color: #92400e; line-height: 1.6; }
+/* v1.4.107 D9/E4：逾期催收徽章与红点角标 */
+.overdue-inline { cursor: pointer; }
+.overdue-btn-wrap { position: relative; display: inline-block; }
+.red-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ef4444;
+  border: 1.5px solid #fff;
+  pointer-events: none;
+}
 </style>

@@ -40,7 +40,6 @@ function aiDotCls(score) {
   return 'bad';
 }
 </script>
-
 <template>
   <div class="chapter-list">
     <el-button
@@ -103,6 +102,8 @@ function aiDotCls(score) {
           <span v-if="c.word_count">{{ c.word_count }} 字</span>
           <span v-else-if="c.summary" class="planned-tag">待创作</span>
           <el-icon v-else class="chapter-loading"><Loading /></el-icon>
+          <!-- v1.4.107 E8：高潮章标记（方案强度 ≥4） -->
+          <span v-if="Number(c.intensity) >= 4" class="heat-tag" :title="`方案标记的高潮章（强度 ${c.intensity}）`">高潮</span>
         </div>
       </div>
       <div v-if="c.status === 'planned' && !c.word_count" class="chapter-badge">规划</div>
@@ -194,4 +195,15 @@ function aiDotCls(score) {
   flex-shrink: 0;
 }
 .planned-tag { color: #b45309; }
+/* v1.4.107 E8：高潮章标记 */
+.heat-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 16px;
+  border-radius: 4px;
+  color: #fff;
+  background: linear-gradient(135deg, #f97316, #ef4444);
+}
 </style>

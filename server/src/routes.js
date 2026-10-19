@@ -2952,7 +2952,32 @@ ${axisBlock}
     };
 
     // 带创意的 done 终态统一收口：先过评审轮再落盘
-    const finishWithIdeas = async (list) => finishIdea({ type: 'done', data: { ideas: await reviewAndRewrite(list) } });
+    const finishWithIdeas = async (list) => {
+      const finalList = await reviewAndRewrite(list);
+      // 标题查重（v1.4.107 C9）：同批内互相撞车直接改名；与用户已有小说撞车提示（不拦截）
+      try {
+        const existingTitles = db.prepare("SELECT title FROM novels WHERE title != ''").all()
+          .map((r) => String(r.title || '').trim()).filter(Boolean);
+        const norm = (t) => String(t || '').replace(/[\s《》"']/g, '');
+        const seen = new Set();
+        let renamed = 0;
+        for (const it of finalList) {
+          const t = norm(it.title);
+          if (!t) continue;
+          if (seen.has(t)) {
+            it.title = `${it.title}·${Math.floor(Math.random() * 9) + 1}变`;
+            renamed++;
+          } else {
+            seen.add(t);
+          }
+          if (existingTitles.some((e) => norm(e) === t)) {
+            send({ type: 'status', message: `创意「${it.title}」与书架中已有小说同名，建议采纳前改一个更区分的标题` });
+          }
+        }
+        if (renamed) send({ type: 'status', message: `同批 ${renamed} 个创意标题撞车，已自动加后缀区分` });
+      } catch { /* 标题查重失败不阻塞 */ }
+      return finishIdea({ type: 'done', data: { ideas: finalList } });
+    };
 
     if (Array.isArray(ideas)) {
       const gated = gateIdeas(ideas);
@@ -3349,27 +3374,38 @@ async function applyPlan(novel, plan, opts = {}) {
   // 供正文分型注入（golden_three）、导出卷分隔页（volumes）、伏笔巡检（foreshadow_ledger）使用
   const planExtras = {};
   if (Array.isArray(plan.golden_three)) {
-    const g3 = plan.golden_three.map((s) => String(s || '').trim().slice(200)).filter(Boolean).slice(0, 3);
+    const g3 = plan.golden_three.map((s) => String(s || '').trim().slice(0, 200)).filter(Boolean).slice(0, 3);
     if (g3.length) planExtras.golden_three = g3;
   }
   if (Array.isArray(plan.volumes)) {
     const vols = plan.volumes.filter((v) => v && (v.name || v.goal)).map((v) => ({
-      name: String(v.name || '').slice(50),
-      chapter_range: String(v.chapter_range || '').slice(40),
-      goal: String(v.goal || '').slice(200),
-      end_hook: String(v.end_hook || '').slice(120)
+      name: String(v.name || '').slice(0, 50),
+      chapter_range: String(v.chapter_range || '').slice(0, 40),
+      goal: String(v.goal || '').slice(0, 200),
+      end_hook: String(v.end_hook || '').slice(0, 120)
     })).slice(0, 12);
     if (vols.length) planExtras.volumes = vols;
   }
   if (Array.isArray(plan.foreshadow_ledger)) {
     const ledger = plan.foreshadow_ledger.filter((f) => f && (f.item || f.content)).map((f) => ({
-      item: String(f.item || f.content || '').slice(120),
-      plant: String(f.plant || '').slice(60),
-      payoff: String(f.payoff || '').slice(60),
-      payoff_way: String(f.payoff_way || '').slice(120)
+      item: String(f.item || f.content || '').slice(0, 120),
+      plant: String(f.plant || '').slice(0, 60),
+      payoff: String(f.payoff || '').slice(0, 60),
+      payoff_way: String(f.payoff_way || '').slice(0, 120)
     })).slice(0, 20);
     if (ledger.length) planExtras.foreshadow_ledger = ledger;
   }
+  // 写作备忘（v1.4.107 C17）：从方案提炼一页速览，写作时一眼抓住"该书最重要的几件事"，
+  // 前端概要卡展示，避免写到 50 章后忘了初心
+  const memoLines = [];
+  if (String(plan.selling_point || '').trim()) memoLines.push(`核心卖点：${String(plan.selling_point).trim().slice(0, 100)}`);
+  if (String(plan.title || '').trim()) memoLines.push(`一句话主线：${String(plan.logline || plan.story_engine?.main_line || '').trim().slice(0, 100) || `围绕「${String(plan.title).trim()}」展开的${genreV || ''}故事`}`);
+  const eng = plan.story_engine || {};
+  if (String(eng.antagonist || '').trim()) memoLines.push(`对抗轴：${String(eng.antagonist).trim().slice(0, 80)}`);
+  if (Array.isArray(eng.satisfaction) && eng.satisfaction.length) memoLines.push(`爽点节奏：${eng.satisfaction.slice(0, 3).map((s) => String(s).slice(0, 40)).join(' / ')}`);
+  if (Array.isArray(plan.golden_three) && plan.golden_three.length) memoLines.push(`黄金三章：${plan.golden_three.slice(0, 3).map((g) => String(g).slice(0, 30)).join('；')}`);
+  memoLines.push(`每章目标 ${words} 字 / 全本 ${target} 章；写作时以方案分章概要为纲，偏离概要的章节须先在设定里登记原因`);
+  if (memoLines.length) planExtras.memo = memoLines.slice(0, 7);
   const planExtrasJson = Object.keys(planExtras).length ? JSON.stringify(planExtras) : '';
 
   db.prepare('UPDATE novels SET title = ?, genre = ?, world_view = ?, outline = ?, concept = ?, chapter_word_count = ?, target_chapters = ?, status = ?, story_arcs = ?, protagonist_name = ?, heroine_name = ?, plan_extras = ? WHERE id = ?')
@@ -4031,7 +4067,20 @@ ${parts.join('\n\n')}
           return m && Number(m[1]) >= s - 3 && Number(m[1]) <= e;
         }).slice(0, 5);
         const ledgerBlock = dueLedger.length
-          ? `\n\n【伏笔台账任务（本章批必须落实的埋设项，来自方案伏笔台账）】\n${dueLedger.map((f) => `- 「${String(f.item || '').slice(80)}」应在 ${String(f.plant || '').slice(40)} 埋设（后续 ${String(f.payoff || '').slice(40)} 回收），请在对应章节的 arc_hint 或概要中体现埋设动作`).join('\n')}`
+          ? `\n\n【伏笔台账任务（本章批必须落实的埋设项，来自方案伏笔台账）】\n${dueLedger.map((f) => `- 「${String(f.item || '').slice(0, 80)}」应在 ${String(f.plant || '').slice(0, 40)} 埋设（后续 ${String(f.payoff || '').slice(0, 40)} 回收），请在对应章节的 arc_hint 或概要中体现埋设动作`).join('\n')}`
+          : '';
+        // v1.4.107 C5：本批所属卷注入——让每一批章节规划知道自己在哪一卷、靠什么追读引擎推进
+        const volItems = Array.isArray(skeleton.volumes) ? skeleton.volumes : [];
+        const parseRange = (str) => {
+          const m = String(str || '').match(/(\d+)\s*[-—~至到]\s*(\d+)/);
+          return m ? [Number(m[1]), Number(m[2])] : null;
+        };
+        const curVol = volItems.find((v) => {
+          const r = parseRange(v?.chapter_range);
+          return r && s <= r[1] && e >= r[0];
+        });
+        const volumeBlock = curVol
+          ? `\n\n【本批所属卷：${String(curVol.name || '').slice(0, 30)}】\n本卷目标：${String(curVol.goal || '').slice(0, 60)}\n本卷追读引擎：${String(curVol.page_turner || '（未指定，按升级线推进）').slice(0, 60)}\n本卷卷末钩子（若本批含卷末章节，概要须落在它附近）：${String(curVol.end_hook || '（未指定）').slice(0, 60)}`
           : '';
         const batch = await jsonFrom(
           [
@@ -4051,7 +4100,7 @@ ${brief}
 ${prevBlock || '（无，这是开头章节）'}
 
 ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现这些钩子，不得无视）】\n${prevHooks}\n` : ''}
-第 ${s} 章紧接前情结尾继续推进。每章必须给出 intensity（1-5 冲突强度，与概要内容匹配，整批有起伏曲线）。${ledgerBlock}` }
+第 ${s} 章紧接前情结尾继续推进。每章必须给出 intensity（1-5 冲突强度，与概要内容匹配，整批有起伏曲线）。${ledgerBlock}${volumeBlock}` }
           ],
           `正在规划章节 ${s}-${e}（已完成 ${allChapters.length}/${target}）…`,
           chapterMaxOut,
@@ -4284,6 +4333,21 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
 
     send({ type: 'progress', progress: 96, message: '正在应用方案到小说…' });
     const result = await applyPlan(novel, plan, { words, target, concept, existingIndices: existingChapters.map((e) => e.index) });
+    // intensity 曲线平衡校验（v1.4.107 C14）：全本强度曲线应围绕 3 起伏（均值 2.6-3.5、
+    // 且既有高潮也有低谷）；失衡时提示用户修订方案，不阻塞交付
+    try {
+      const intensities = (result.chapters || []).map((c) => Number(c.intensity) || 0).filter((v) => v > 0);
+      if (intensities.length >= 10) {
+        const avg = intensities.reduce((a, b) => a + b, 0) / intensities.length;
+        const highs = intensities.filter((v) => v >= 4).length;
+        const lows = intensities.filter((v) => v <= 2).length;
+        if (avg > 3.6) {
+          send({ type: 'status', message: `强度曲线提示：全本平均强度 ${avg.toFixed(1)}（偏高）。通篇高潮会让读者疲劳，建议用「调整方案」让部分章节降为铺垫章（强度 2），高潮章才有分量` });
+        } else if (avg < 2.4 || highs === 0 || lows === 0) {
+          send({ type: 'status', message: `强度曲线提示：全本平均强度 ${avg.toFixed(1)}，高潮章 ${highs} 个、低谷章 ${lows} 个（${highs === 0 ? '缺少高潮章' : lows === 0 ? '缺少铺垫章' : '曲线平坦'}）。建议用「调整方案」重新分配章节强度，让节奏有起有伏` });
+        }
+      }
+    } catch { /* 曲线校验失败不阻塞 */ }
     send({ type: 'progress', progress: 100, message: '方案生成完成（细纲转后台生成，稍后自动出现）' });
     updateJob(job.id, { status: 'done', progress: 100, result_ref: String(novel.id) });
     end({ type: 'done', data: { novel: result, jobId: job.id, totalChapters: allChapters.length } });
@@ -4987,7 +5051,7 @@ router.post('/novels/:id/world-conflicts', async (req, res) => {
       if (Array.isArray(arr)) {
         for (const c of arr.slice(0, 10)) {
           if (c && (c.a || c.b) && c.conflict) {
-            conflicts.push({ a: String(c.a || '').slice(60), b: String(c.b || '').slice(60), conflict: String(c.conflict).slice(200) });
+            conflicts.push({ a: String(c.a || '').slice(0, 60), b: String(c.b || '').slice(0, 60), conflict: String(c.conflict).slice(0, 200) });
           }
         }
       }
@@ -5427,6 +5491,15 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       skillsBlock,
       genre: novel.genre
     };
+
+    // 写作备忘注入（v1.4.107 C17）：方案提炼的一页速览，每章生成时随系统提示带入，
+    // 防止写到中后期忘了核心卖点/对抗轴/爽点节奏这些"初心"
+    try {
+      const extras = novel.plan_extras || {};
+      if (Array.isArray(extras.memo) && extras.memo.length) {
+        chapterSysOpts.memoBlock = `【写作备忘（本书速览，每章都须贴合）】\n${extras.memo.map((m) => `- ${m}`).join('\n')}`;
+      }
+    } catch { /* 备忘注入失败不阻塞 */ }
 
     // 场景节拍（beats）：优先使用方案阶段生成的细纲，否则运行时生成
     let beatsBlock = '';
@@ -6905,6 +6978,34 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         wqScore: wqFinalScore
       });
     } catch { /* 指标落库失败不阻塞 */ }
+
+    // 黄金三章完成度校验（v1.4.107 C18）：第 3 章写完后对照方案 golden_three 三条目标，
+    // 用每条目标的核心词（≥2 字实义词片段）在前三章正文中的覆盖度做轻量启发式判定
+    if (idx === 3) {
+      try {
+        const extras = novel.plan_extras || {};
+        const gts = Array.isArray(extras.golden_three) ? extras.golden_three : [];
+        if (gts.length) {
+          const first3 = [1, 2, 3].map((i) => getChapter(novel.id, i)).filter(Boolean);
+          const corpus = first3.map((c) => `${c.title || ''}\n${c.content || ''}`).join('\n');
+          const coreWords = (goal) => {
+            const cleaned = String(goal || '').replace(/[，。；：、""''（）\s]/g, '');
+            return [cleaned.slice(2, 6), cleaned.slice(6, 10), cleaned.slice(10, 14)].filter((w) => w.length >= 2);
+          };
+          const checks = gts.slice(0, 3).map((g, i) => {
+            const words = coreWords(g);
+            const hit = words.some((w) => corpus.includes(w));
+            return { ch: i + 1, ok: hit };
+          });
+          const misses = checks.filter((c) => !c.ok).map((c) => `第${c.ch}章目标`);
+          if (misses.length) {
+            send({ type: 'status', message: `黄金三章提醒：${misses.join('、')}的方案目标关键词未在前三章正文中找到对应（可能换了写法，也可能确实没落实），建议对照创作方案的「黄金三章」核对：${gts.slice(0, 3).map((g, i) => `第${i + 1}章应完成「${String(g).slice(0, 30)}」`).join('；')}` });
+          } else {
+            send({ type: 'status', message: '黄金三章目标已在前三章正文中找到对应，开局落实良好' });
+          }
+        }
+      } catch { /* 黄金三章校验失败不阻塞 */ }
+    }
 
     // 风格 DNA 偏差校验：量化成章与目标文风的差距，超阈值提示一键重润
     try {
@@ -8639,12 +8740,32 @@ router.get('/stats/ai-detect', (req, res) => {
       else buckets[5].n++;
     }
     const bySource = db.prepare('SELECT source, COUNT(*) n, ROUND(AVG(score),1) avg_score FROM ai_detections GROUP BY source').all();
+    // 高频 AI 腔词 Top（v1.4.107 D7）：聚合历次检测记录的 blacklist 命中词，
+    // 让作者一眼看到"自己最容易踩的词"，写作时有意识规避
+    const wordCount = {};
+    try {
+      const blRows = db.prepare('SELECT blacklist FROM ai_detections WHERE blacklist IS NOT NULL AND blacklist != \'[]\'').all();
+      for (const r of blRows) {
+        try {
+          const arr = JSON.parse(r.blacklist);
+          if (Array.isArray(arr)) for (const w of arr) {
+            const key = String(w || '').trim().slice(0, 12);
+            if (key) wordCount[key] = (wordCount[key] || 0) + 1;
+          }
+        } catch { /* 单条解析失败跳过 */ }
+      }
+    } catch { /* 聚合失败不阻塞 */ }
+    const topWords = Object.entries(wordCount)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([word, n]) => ({ word, n }));
     res.json({
       total: all.length,
       passRate: Math.round((pass / all.length) * 1000) / 10,
       threshold: 20,
       buckets,
-      bySource
+      bySource,
+      topWords
     });
   } catch (e) {
     res.status(500).json({ error: e.message });

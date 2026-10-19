@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { Search } from '@element-plus/icons-vue';
 import { useEditorStore } from '../stores/editor';
 import { api } from '../api';
 
@@ -32,13 +33,24 @@ async function runConflictCheck() {
   }
 }
 
+// v1.4.107 D10：设定搜索（名称+内容模糊过滤，大设定集快速定位）
+const searchKey = ref('');
+
 const grouped = computed(() => {
   const map = {};
+  const key = searchKey.value.trim().toLowerCase();
   for (const s of store.worldSettings) {
+    if (key) {
+      const hit = String(s.name || '').toLowerCase().includes(key) || String(s.content || '').toLowerCase().includes(key);
+      if (!hit) continue;
+    }
     (map[s.category || '其他'] = map[s.category || '其他'] || []).push(s);
   }
   return map;
 });
+
+// v1.4.107 D10：搜索无结果时的空态
+const searchEmpty = computed(() => !!searchKey.value.trim() && !Object.keys(grouped.value).length);
 
 function openAdd() {
   editId.value = null;
@@ -102,9 +114,13 @@ async function importFromPlan() {
       <span class="ws-title">世界观设定</span>
       <div class="ws-head-ops">
         <el-tooltip content="AI 逐条比对全部设定，找出互相冲突的硬矛盾" placement="top">
-          <el-button size="small" :loading="conflictsLoading" @click="runConflictCheck">
-            <el-icon style="margin-right:4px"><Warning /></el-icon>矛盾检测
-          </el-button>
+          <div class="conflict-btn-wrap">
+            <el-button size="small" :loading="conflictsLoading" @click="runConflictCheck">
+              <el-icon style="margin-right:4px"><Warning /></el-icon>矛盾检测
+            </el-button>
+            <!-- v1.4.107 E5：上次检测发现矛盾时红点提示 -->
+            <span v-if="conflictList.length && !conflictsLoading" class="red-dot" :title="`上次检测发现 ${conflictList.length} 处矛盾`"></span>
+          </div>
         </el-tooltip>
         <el-button size="small" :loading="importing" @click="importFromPlan">从方案导入</el-button>
         <el-button size="small" type="primary" plain @click="openAdd">
@@ -116,8 +132,14 @@ async function importFromPlan() {
       记录人物、地点、势力、物品等恒定设定，生成章节时自动注入，保证长篇写作前后一致。生成创作方案后会自动导入世界观、人物与势力；「从方案导入」可随时重新同步。
     </div>
 
+    <!-- v1.4.107 D10：设定搜索框 -->
+    <div class="ws-search" v-if="store.worldSettings.length">
+      <el-input v-model="searchKey" size="small" clearable placeholder="搜索设定名称或内容…" :prefix-icon="Search" />
+    </div>
+
     <div v-loading="store.worldSettingsLoading" class="ws-body">
-      <el-empty v-if="!store.worldSettings.length" description="还没有设定。可点击「从方案导入」自动同步创作方案中的人物与势力，或点「新增设定」手动添加" :image-size="54" />
+      <el-empty v-if="searchEmpty" description="没有匹配的设定" :image-size="54" />
+      <el-empty v-else-if="!store.worldSettings.length" description="还没有设定。可点击「从方案导入」自动同步创作方案中的人物与势力，或点「新增设定」手动添加" :image-size="54" />
       <div v-for="(list, cat) in grouped" :key="cat" class="ws-group">
         <div class="ws-cat">{{ cat }}（{{ list.length }}）</div>
         <div v-for="s in list" :key="s.id" class="ws-item">
@@ -182,6 +204,21 @@ async function importFromPlan() {
 .ws-head-ops { display: flex; align-items: center; gap: 8px; }
 .ws-title { font-size: 15px; font-weight: 700; color: #1e1b4b; }
 .ws-tip { font-size: 12px; color: #9ca3af; line-height: 1.6; margin-bottom: 10px; }
+/* v1.4.107 D10：设定搜索 */
+.ws-search { padding: 0 12px 8px; }
+/* v1.4.107 E5：矛盾检测红点 */
+.conflict-btn-wrap { position: relative; display: inline-block; }
+.red-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ef4444;
+  border: 1.5px solid #fff;
+  pointer-events: none;
+}
 .ws-body { flex: 1; overflow-y: auto; }
 .ws-group { margin-bottom: 14px; }
 .ws-cat {

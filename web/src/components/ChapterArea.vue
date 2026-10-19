@@ -584,6 +584,9 @@ watch(
         <div class="edit-footer">
           <span class="edit-count" :class="{ reached: editReached }">{{ editLen }} 字</span>
           <span class="edit-target">目标约 {{ targetLen }} 字{{ editReached ? ' · 已达标，可保存' : '' }}</span>
+          <!-- v1.4.107 E6：字数偏离提醒 -->
+          <span v-if="editLen && editLen < targetLen * 0.5" class="edit-deviant">字数不足目标一半，读者可能觉得内容单薄</span>
+          <span v-else-if="editLen > targetLen * 1.8" class="edit-deviant">字数远超目标，注意情节是否拖沓</span>
           <span class="edit-shortcut">Ctrl + S 保存</span>
         </div>
       </div>
@@ -813,6 +816,9 @@ watch(
 .edit-count.reached { color: #059669; }
 .edit-target { color: #9ca3af; }
 .edit-shortcut { margin-left: auto; color: #c4c8dd; }
+/* v1.4.107 E6：字数偏离提醒 */
+.edit-deviant { color: #d97706; font-size: 12px; }
+.edit-deviant + .edit-shortcut { margin-left: auto; }
 .chapter-content {
   flex: 1;
   overflow-y: auto;

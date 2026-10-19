@@ -58,12 +58,16 @@ const loadingGen = ref(false);
 
 // v1.4.106 C4：章节质量体检（逐章生成质量指标汇总）
 const qStats = ref(null);
+// v1.4.107 D6/D8：逐章指标明细（Top 重写章节、近期趋势对比）
+const qMetrics = ref([]);
+const detectTopWords = ref([]);
 
 async function loadQualityStats() {
   try {
     const data = await api.getQualityMetrics(store.novelId);
     qStats.value = data.stats || null;
-  } catch { qStats.value = null; }
+    qMetrics.value = Array.isArray(data.metrics) ? data.metrics : [];
+  } catch { qStats.value = null; qMetrics.value = []; }
 }
 
 async function loadGenStats() {
@@ -72,9 +76,28 @@ async function loadGenStats() {
     const [g, d] = await Promise.all([api.getGenerationStats(), api.getAiDetectStats()]);
     genStats.value = g;
     detectStats.value = d;
+    detectTopWords.value = Array.isArray(d?.topWords) ? d.topWords : [];
   } catch { genStats.value = null; detectStats.value = null; }
   finally { loadingGen.value = false; }
 }
+
+// D6：重写次数最多的章节 Top3（≥2 次才算"翻车"，0/1 次属正常质检）
+const topRewriteChapters = computed(() =>
+  qMetrics.value
+    .filter((m) => (m.rewrite_count || 0) >= 2)
+    .sort((a, b) => (b.rewrite_count || 0) - (a.rewrite_count || 0))
+    .slice(0, 3)
+);
+
+// D8：近 10 章钩子达标率 vs 全部（判断质量是升是降）
+const hookTrend = computed(() => {
+  const rows = qMetrics.value;
+  if (rows.length < 6) return null;
+  const rate = (list) => Math.round((list.filter((r) => r.hook_ok).length / list.length) * 100);
+  const recent = rate(rows.slice(-10));
+  const all = rate(rows);
+  return { recent, all, delta: recent - all };
+});
 
 const passRate = computed(() => detectStats.value?.passRate ?? null);
 const detectBuckets = computed(() => detectStats.value?.buckets || []);
@@ -250,6 +273,25 @@ onMounted(() => { loadGenStats(); loadQualityStats(); });
             </div>
           </div>
           <div class="block-foot" v-if="qStats.avgRewrites">平均每章重生成 {{ qStats.avgRewrites }} 次（质检不过自动重写）</div>
+          <!-- v1.4.107 D8：钩子达标趋势（近 10 章 vs 全部） -->
+          <div class="block-foot" v-if="hookTrend">
+            近 10 章钩子达标 {{ hookTrend.recent }}%，全书 {{ hookTrend.all }}%
+            <span :style="{ color: hookTrend.delta >= 0 ? '#16a34a' : '#dc2626' }">
+              {{ hookTrend.delta >= 0 ? `↑ 升 ${hookTrend.delta} 个百分点` : `↓ 降 ${Math.abs(hookTrend.delta)} 个百分点，注意章尾钩子质量` }}
+            </span>
+          </div>
+          <!-- v1.4.107 D6：重写最多的章节 -->
+          <div v-if="topRewriteChapters.length" class="q-block">
+            <div class="q-sub">翻车重灾区（重写 ≥2 次的章节）</div>
+            <div class="recent-list">
+              <div v-for="m in topRewriteChapters" :key="m.chapter_index" class="recent-row">
+                <span class="recent-pipe">第 {{ m.chapter_index }} 章</span>
+                <span class="recent-mid">重写 {{ m.rewrite_count }} 次</span>
+                <span class="recent-time">{{ m.duration_ms ? Math.round(m.duration_ms / 1000) + 's' : '' }}</span>
+              </div>
+            </div>
+            <div class="block-foot">这些章生成时反复不过质检，重读时优先检查剧情走向是否别扭</div>
+          </div>
         </template>
       </div>
 
@@ -292,6 +334,14 @@ onMounted(() => { loadGenStats(); loadQualityStats(); });
                 <span class="bucket-n">{{ b.n }}</span>
               </div>
             </div>
+          </div>
+
+          <div v-if="detectTopWords.length" class="q-block">
+            <div class="q-sub">高频 AI 腔词 Top{{ detectTopWords.length }}（历次检测命中）</div>
+            <div class="word-tags">
+              <span v-for="w in detectTopWords" :key="w.word" class="word-tag">{{ w.word }}<i>×{{ w.n }}</i></span>
+            </div>
+            <div class="block-foot">写作与润色时优先规避这些高频词</div>
           </div>
 
           <div v-if="genRecent.length" class="q-block">
@@ -451,6 +501,10 @@ onMounted(() => { loadGenStats(); loadQualityStats(); });
 .bucket-n { width: 22px; flex-shrink: 0; font-size: 11.5px; color: #6b7280; }
 .recent-list { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .recent-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed #f1f3f9; }
+/* v1.4.107 D7：高频 AI 腔词标签 */
+.word-tags { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
+.word-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 10px; background: #fef2f2; color: #b91c1c; font-size: 12px; border: 1px solid #fecaca; }
+.word-tag i { font-style: normal; font-size: 11px; color: #ef4444; opacity: .8; }
 .recent-pipe {
   flex-shrink: 0;
   font-size: 11px;

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount, watch } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import api from '../api';
@@ -8,6 +8,15 @@ import { GENRES, STATUS_MAP, formatWords, formatDate, AVATAR_COLORS, splitGenres
 const router = useRouter();
 const novels = ref([]);
 const loading = ref(false);
+// v1.4.107 D14：书架排序（默认最近更新，后端原始顺序即 updated_at DESC）
+const sortBy = ref('updated');
+const sortedNovels = computed(() => {
+  const list = [...novels.value];
+  if (sortBy.value === 'words') list.sort((a, b) => (b.total_words || 0) - (a.total_words || 0));
+  else if (sortBy.value === 'chapters') list.sort((a, b) => (b.chapter_count || 0) - (a.chapter_count || 0));
+  else if (sortBy.value === 'created') list.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return list;
+});
 // 后台活动 Job（多本并行：Phase 增强后改用 SSE 实时接收，初次加载仍调一次 poll 兜底）
 const activeJobs = ref({});
 let jobsTimer = null;
@@ -311,13 +320,23 @@ onBeforeUnmount(() => { unmounted = true; if (jobsTimer) clearInterval(jobsTimer
       </div>
     </div>
 
+    <div class="shelf-bar" v-if="novels.length > 1">
+      <span class="shelf-label">排序</span>
+      <el-radio-group v-model="sortBy" size="small">
+        <el-radio-button value="updated">最近更新</el-radio-button>
+        <el-radio-button value="words">字数最多</el-radio-button>
+        <el-radio-button value="chapters">章节最多</el-radio-button>
+        <el-radio-button value="created">创建时间</el-radio-button>
+      </el-radio-group>
+    </div>
+
     <div v-loading="loading" class="novel-grid" :style="{ minHeight: loading ? '200px' : 'auto' }">
-      <el-empty v-if="!loading && !novels.length" description="书架空空如也，创建你的第一部作品吧">
+      <el-empty v-if="!loading && !sortedNovels.length" description="书架空空如也，创建你的第一部作品吧">
         <el-button type="primary" @click="dialogOpen = true">开始创作</el-button>
       </el-empty>
 
       <div
-        v-for="n in novels"
+        v-for="n in sortedNovels"
         :key="n.id"
         class="novel-card"
         @click="router.push(`/novel/${n.id}`)"
@@ -576,6 +595,9 @@ onBeforeUnmount(() => { unmounted = true; if (jobsTimer) clearInterval(jobsTimer
   margin-bottom: 20px;
 }
 .head-actions { display: flex; gap: 8px; align-items: center; }
+/* v1.4.107 D14：书架排序条 */
+.shelf-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.shelf-label { font-size: 13px; color: #9ca3af; }
 .import-body { padding: 4px 8px; }
 .import-preview { padding: 4px 8px; }
 .import-preview-list {

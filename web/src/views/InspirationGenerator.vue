@@ -244,6 +244,26 @@ async function loadStyleLibrary() {
   }
 }
 
+// v1.4.107 D15：以某条创意为基础迭代——把它的核心要素回填到想法框，
+// 并自动排除它自己（历史去重签名），点生成即得"同源但不同解"的新创意
+function refineFrom(it) {
+  const parts = [];
+  if (it.title) parts.push(`在创意「${it.title}」的基础上迭代`);
+  if (it.logline) parts.push(`保留主线方向：${it.logline}`);
+  if (it.protagonist?.golden_finger) parts.push(`金手指可保留或换新解：${it.protagonist.golden_finger}`);
+  parts.push('换一个不同角度/不同冲突结构重新构思，避免与原创意雷同');
+  seedIdea.value = parts.join('；');
+  try {
+    historyIdeas.value.push({
+      title: it.title || '',
+      logline: it.logline || '',
+      golden_finger: it.protagonist?.golden_finger || ''
+    });
+  } catch { /* 去重签名补充失败不阻塞 */ }
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  ElMessage.success('已把该创意要素回填到想法框，可补充约束后点「生成创意」');
+}
+
 async function generate() {
   if (!genres.value.length) return ElMessage.warning('请至少选择一个小说题材');
   if (generating.value) return;
@@ -644,6 +664,13 @@ onBeforeUnmount(() => {
           class="idea-toggle"
           @click.stop="it.expanded = !it.expanded"
         >{{ it.expanded ? '收起详情' : '查看详情' }}</el-button>
+        <!-- v1.4.107 D15：以此条为基础迭代重生成（logline 回填想法框，用户可补约束后点生成） -->
+        <el-button
+          text size="small"
+          class="idea-toggle idea-refine"
+          :disabled="generating"
+          @click.stop="refineFrom(it)"
+        >以此迭代</el-button>
         <div v-if="it.expanded" class="idea-detail">
           <template v-if="it.protagonist">
             <div class="idea-detail-block">
@@ -912,9 +939,11 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   margin-bottom: 6px;
 }
-.idea-toggle {
-  margin-top: 4px;
+.idea-toggle {  margin-top: 4px;
 }
+/* v1.4.107 D15：以此迭代按钮弱化显示 */
+.idea-refine { color: #9ca3af; }
+.idea-refine:hover { color: #6366f1; }
 .idea-detail {
   border-top: 1px solid #f1f2f8;
   margin-top: 10px;

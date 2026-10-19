@@ -345,7 +345,7 @@ export function getNovelProgressText(novel, recentChapters) {
 // ---------- AI 高频词黑名单硬过滤 ----------
 // 这些词是 AI 写作的高频指纹。真人小说偶尔也会用个别词，
 // 但同一章出现过多即为"AI 味信号"，作为质量门的硬性判定依据。
-const AI_BLACKLIST = [
+export const AI_BLACKLIST = [
   '仿佛', '宛如', '犹如', '好似', '不禁', '微微一怔', '喃喃自语', '呢喃',
   '心底涌起', '眸底', '眸子', '眼底深处', '五味杂陈', '若有所思', '氤氲',
   '缱绻', '旖旎', '潋滟', '时光荏苒', '岁月如梭', '岁月静好', '感慨万千',
@@ -372,13 +372,17 @@ const AI_BLACKLIST = [
   '这一幕', '这一画面', '镜头拉近', '镜头推进', '特写', '慢镜头',
   '目光落在', '视线落在', '声音响起', '画面定格',
   '这意味着', '这代表着', '这预示着', '这说明他',
-  '年约', '约莫二十', '约莫三十'
+  '年约', '约莫二十', '约莫三十',
+  // 2026-10 二次扩充（v1.4.107）：微动作/笑声/气势反应模板词——AI 让角色用同一套身体反应演戏
+  '浑身一震', '神色一凛', '目光灼灼', '杀意顿生', '心头火起', '眼皮一跳',
+  '眉心紧蹙', '喉头一哽', '冷笑一声', '嗤笑一声', '轻笑一声', '声音一冷',
+  '指腹摩挲', '眸光一闪', '眸色微沉', '眼神一厉', '气息一变', '气势暴涨'
 ];
 
 // ---------- AI 高频句式模板（正则级，比词级黑名单更能抓"AI 腔调"） ----------
 // 这些是中文生成模型最常复用的句式骨架，真人偶尔用但密度绝不会高。
 // 每命中一处计 1 次，纳入质量门判定。
-const AI_SENTENCE_TEMPLATES = [
+export const AI_SENTENCE_TEMPLATES = [
   { re: /不由(?:自主|自|得)?(?:地|的)?(?:\s*)/g, label: '不由自主句式' },
   { re: /仿佛[\s\S]{0,10}?(?:静止|凝固|是个梦|什么也没发生)/g, label: '仿佛凝固句式' },
   { re: /就在(?:这个)?(?:时候|时(?:候)?|这时)/g, label: '就在这个时候' },
@@ -416,7 +420,17 @@ const AI_SENTENCE_TEMPLATES = [
   { re: /(?:那|这)(?:一刻|一瞬).{0,12}(?:注定|改变|扭转|揭开)/g, label: '那一刻注定句式' },
   { re: /(?:一种|一丝|一抹)(?:难以言说|无法言喻|莫名的)的/g, label: '难以言说句式' },
   { re: /(?:嘴角|唇|脸上)(?:带着|挂着|浮现出)(?:一丝|一抹)(?:浅浅的|淡淡地)/g, label: '带着一丝浅笑句式' },
-  { re: /(?:深深地|深深)?(?:看了|望了|瞧了)(?:一眼|两眼).{0,6}(?:仿佛|像是)要/g, label: '深深看了一眼句式' }
+  { re: /(?:深深地|深深)?(?:看了|望了|瞧了)(?:一眼|两眼).{0,6}(?:仿佛|像是)要/g, label: '深深看了一眼句式' },
+  // 2026-10 三次扩充（v1.4.107）：说教对仗/接话反应/状态反应模板
+  { re: /不是[^。！？\n]{1,10}(?:，|,)而是[^。！？\n]{1,18}/g, label: '不是而是对仗句式' },
+  { re: /(?:话音(?:刚|一)?落下?|话语(?:刚)?落下?|声音(?:刚)?)落下/g, label: '话音落下句式' },
+  { re: /(?:四周|周围|整个)(?:的)?(?:空间|空气|世界)(?:都)?(?:安静|静得|死寂|陷入沉默)/g, label: '四周安静句式' },
+  { re: /呼吸(?:都)?(?:为之一?滞|随之一?滞|一?窒)/g, label: '呼吸一滞句式' },
+  { re: /(?:心|心口)(?:里|中|口)?(?:咯噔|猛地一缩|一阵发紧|一凉)/g, label: '心里咯噔句式' },
+  { re: /(?:任谁|换作是谁|换成任何人)(?:看了|听了)?(?:都|也会|也要)/g, label: '任谁都句式' },
+  { re: /越想越(?:觉得|心惊|后怕|来气|不对劲|害怕)/g, label: '越想越句式' },
+  { re: /(?:一|这)(?:声|句话)(?:像|如|仿佛)(?:一)?(?:记|柄|把|道)?(?:闷雷|惊雷|重锤|耳光)/g, label: '如遭重锤句式' },
+  { re: /(?:某种|一丝)(?:微妙|说不清道不明)(?:的)?(?:情绪|意味|气氛|感觉)/g, label: '某种微妙句式' }
 ];
 
 export function scanAiSentenceTemplates(text) {
@@ -706,6 +720,191 @@ export function scanTopicDrift(text, genre) {
   return hits;
 }
 
+// ===== v1.4.107 新增密度型检测器（每千字量化，比"出现即报"更贴合真人写作波动） =====
+
+function densityPer1000(text, n) {
+  return text.length > 0 ? (n * 1000) / text.length : 0;
+}
+
+// A6 承接副词滥用：AI 推进剧情全靠"随即/顿时/旋即/当即"这些机械承接词，
+// 真人靠动作与因果自然衔接。>5 处/千字即机械感明显。
+export function scanConjunctionAbuse(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/随即|顿时|旋即|当即|立时|霎时|立刻之间/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 5) {
+    return [{ word: `承接副词过密(${m.length} 处/${(s.length / 1000).toFixed(1)} 千字)——"随即/顿时/旋即"是 AI 的机械推进器，真人靠动作因果衔接。保留最有力的 1-2 处，其余改成具体动作或直接省略`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A7 时间套话垫场：AI 过渡场景全用"不知过了多久/半晌/片刻之后"，
+// 真人用具体事件锚定时间。>3 处/千字即垫场感明显。
+export function scanTimeFiller(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/不知过了多久|不知多久|半晌|片刻之后|片刻后|许久之后|良久|一炷香(?:的)?(?:时间)?|一盏茶(?:的)?(?:时间)?|过了(?:好)?(?:一)?(?:会儿|阵)/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 3) {
+    return [{ word: `时间套话垫场(${m.length} 处)——"不知过了多久/半晌/片刻之后"是 AI 的万能过渡栓。改用具体事件锚定时间："第二锅水烧开时""等他把三张纸都写完"`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A8 微表情密度：挑眉/勾唇/眯眼是 AI 让角色"演戏"的固定道具，
+// 真人写作一章最多两三次。>2.5 处/千字即面具化。
+export function scanMicroExpressionDensity(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/挑(?:了挑)?眉|皱(?:了皱)?眉|蹙(?:起)?眉|勾(?:起)?(?:了)?唇|扬(?:起)?(?:了)?唇|撇(?:了)?嘴|抿(?:了)?唇|眯(?:起|了)?(?:起)?眼|眨(?:了眨)?眼|挑了挑眉梢/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 2.5) {
+    return [{ word: `微表情过密(${m.length} 处)——挑眉/勾唇/眯眼是 AI 的固定演戏道具，用多了角色像戴面具。保留最关键的 1-2 处，其余用语言与行动刻画情绪`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A9 力量形容词通胀："恐怖的/可怕的/骇人的/无法想象的"是 AI 渲染实力的偷懒法，
+// 真人写力量用具体后果（墙裂了/人飞出去了）。≥3 处即通胀。
+export function scanPowerInflation(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/恐怖的|可怕的|骇人的|惊人的|无法想象的|难以想象的|不可名状的|毁灭性的/g) || [];
+  if (m.length >= 3) {
+    return [{ word: `力量形容通胀(${m.length} 处)——"恐怖的/可怕的/无法想象的"是空转形容词，说了等于没说。改成具体后果：墙裂了几道缝、人被气浪掀出几步、铜壶被捏成了饼`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A10 情绪直告密度："心中一喜/暗惊/大惊失色"直接报情绪名词，
+// 真人写情绪用行为泄露。>3 处/千字即报告腔。
+export function scanEmotionLabeling(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/心中一喜|暗暗心惊|大惊失色|又惊又喜|悲喜交加|心中暗道不好|心里发虚|心里发慌|心中冷笑|暗自庆幸/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 3) {
+    return [{ word: `情绪直告过密(${m.length} 处)——"心中一喜/暗道不好"是把情绪贴标签念给读者听。改成动作泄露：手指停了半拍、把刚拿起的茶碗又放下了`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A12 模糊限定词密度："似乎/仿佛/好像/大概/也许"是 AI 的免责声明，
+// 全章用多了叙述会失去笃定感。>5 处/千字即虚浮。
+export function scanHedgeDensity(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/似乎|仿佛|好像|像是|大概|也许|或许|约莫|估摸着/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 5) {
+    return [{ word: `模糊限定词过密(${m.length} 处)——"似乎/仿佛/好像"是 AI 的免责声明，叙述失去笃定感。砍掉一半：确定的观察直接写结论，不确定的让角色去验证`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A14 被字句密度：AI 中文输出"被"字句比例远超真人（英语被动语态迁移）。
+// >4 处/千字翻译腔明显。
+export function scanBeiPassive(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/被[^，。！？\n]{1,8}(?:了|着|住)/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 4) {
+    return [{ word: `被动句过密(${m.length} 处)——"被…了"句式密度像翻译腔。中文叙事多用主动与意念被动："碗被他摔了"改"他把碗摔了"或"碗摔了"`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// B5 对话标签单调：连续 ≥3 个对话都用"XX说/XX道"引导，
+// 真人会让动作接管说话人指示。
+export function scanDialogueTagMonotony(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const hits = [];
+  const re = /(?:[\u4e00-\u9fff]{1,4})(?:说|道|开口|问道|答道|笑道|说道)[:：，]?/g;
+  let m;
+  let run = 0;
+  let lastTag = null;
+  while ((m = re.exec(s)) !== null) {
+    if (m[0] === lastTag) { run++; } else { run = 1; lastTag = m[0]; }
+    if (run >= 3) { hits.push({ word: `对话标签单调（"${lastTag}"连续 ${run} 次）——连续用同一"说/道"引导对话像剧本。让动作接管说话人指示：把茶碗一磕"……"，或干脆省略`, count: run, template: true }); break; }
+  }
+  return hits;
+}
+
+// B6 破折号密度："——"是 AI 中文输出的高频标点癖，真人一章最多两三处。
+export function scanEmDashDensity(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const m = s.match(/——/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 3) {
+    return [{ word: `破折号过密(${m.length} 处)——"——"是 AI 的标点口头禅。改用逗号、句号或省略号，保留真正需要声音延宕的 1-2 处`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// B7 排比反问说教："何为…？何为…？不过是…"是 AI 议论文腔渗入小说的标志。
+export function scanRhetoricalStack(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const hits = [];
+  const m = s.match(/(?:何为|什么才是|什么叫做|难道说)[^。！？\n]{2,20}？/g) || [];
+  if (m.length >= 2) {
+    hits.push({ word: `排比反问说教(${m.length} 处，如"${m[0].slice(0, 14)}")——连续反问+自答是议论文腔，小说里只在人物真正质问时用一次`, count: m.length, template: true });
+  }
+  return hits;
+}
+
+// A13 句长均匀度：AI 的句子长度分布极窄（多数 15-35 字），
+// 真人会有 5 字短句也有 60 字长句。连续 10 句都落在 12-35 字区间即均匀异常。
+export function scanSentenceLengthUniform(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return [];
+  const body = stripDialogue(s);
+  const sentences = body.split(/[。！？；]/).map((x) => x.trim()).filter((x) => x.length >= 2);
+  if (sentences.length < 12) return [];
+  let maxRun = 0;
+  let run = 0;
+  for (const sent of sentences) {
+    if (sent.length >= 12 && sent.length <= 35) { run++; if (run > maxRun) maxRun = run; }
+    else run = 0;
+  }
+  if (maxRun >= 10) {
+    return [{ word: `句长过于均匀(连续 ${maxRun} 句都在 12-35 字)——句长分布像流水线。插几个三五字的短句（"没有。""他停了。"）和一个一口气读完的长句，让节奏有呼吸`, count: maxRun, template: true }];
+  }
+  return [];
+}
+
+// B15 引号闭合校验：LLM 输出偶发引号不闭合（引号奇数），后续章节会把上一章的
+// 悬念风格带偏。检查全章直角引号与弯引号各自是否成对；不成对标记问题。
+export function scanQuoteBalance(text) {
+  const s = String(text || '');
+  if (s.length < 300) return [];
+  const hits = [];
+  const curlyOpen = (s.match(/[\u201c\u300c\u300e]/g) || []).length;
+  const curlyClose = (s.match(/[\u201d\u300d\u300f]/g) || []).length;
+  if (curlyOpen !== curlyClose) {
+    hits.push({ word: `引号不闭合(开 ${curlyOpen} 个 / 闭 ${curlyClose} 个)——存在未闭合的对话引号，会串到下一段。检查对话起止，把引号配平`, count: Math.abs(curlyOpen - curlyClose), template: true });
+  }
+  return hits;
+}
+
+// A11 章头景物开场检测：CHAPTER_SYSTEM 明令禁止天气/景物开场，
+// 这里做自动兜底——前 150 字若以天气/天色/光线描写起笔且无人物动作即报。
+export function scanWeatherOpening(text) {
+  const s = String(text || '').trim();
+  if (s.length < 300) return [];
+  const head = s.slice(0, 150);
+  const hasScenery = /(?:天空|天色|晨光|朝阳|夕阳|阳光|月光|夜色|乌云|细雨|大雨|风|雾|雪)[\u4e00-\u9fff]{0,8}(?:洒|照|照进|落|铺|弥漫|笼罩|吹|掠|倾泻)/.test(head);
+  const hasAction = /(?:他|她|它|我)[\u4e00-\u9fff]{0,6}(?:跑|走|冲|抓|推|踢|砸|喊|叫|翻|爬|跳|挥|拽|坐|站|蹲|躺|迈|闯|撞|掀|拧|拍|敲|蹬)/.test(head);
+  if (hasScenery && !hasAction) {
+    return [{ word: `章头景物开场——前 150 字以天气/光线描写起笔且无人物动作，是 AI 开场模板。删掉景物铺垫，第一句就让主角在一个具体动作或异常事件里出场`, count: 1, template: true }];
+  }
+  return [];
+}
+
 export function scanAiPatterns(text) {
   if (!text) return [];
   const hits = [];
@@ -768,6 +967,18 @@ export function scanAiPatterns(text) {
   hits.push(...scanSuddenAdverb(text));
   hits.push(...scanNegationParallel(text));
   hits.push(...scanDeParticleMisuse(text));
+  // v1.4.107 新增密度型检测器
+  hits.push(...scanConjunctionAbuse(text));
+  hits.push(...scanTimeFiller(text));
+  hits.push(...scanMicroExpressionDensity(text));
+  hits.push(...scanPowerInflation(text));
+  hits.push(...scanEmotionLabeling(text));
+  hits.push(...scanHedgeDensity(text));
+  hits.push(...scanBeiPassive(text));
+  hits.push(...scanDialogueTagMonotony(text));
+  hits.push(...scanEmDashDensity(text));
+  hits.push(...scanRhetoricalStack(text));
+  hits.push(...scanSentenceLengthUniform(text));
   // 段落碎片化检测：一段文字超过 5 个段落且平均每段 < 50 字，判定为碎片化
   // 剥离对话段（对话短段是正常写法），只统计叙述段
   const allParas = text.split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p.length > 0);
@@ -2418,7 +2629,7 @@ export function scanLaboredSimile(text) {
 // 老套比喻库：AI 的喻体总落在"公共高频款"上——眼神像寒潭、时间如流水、命运像大网、
 // 心如刀割、如坠冰窟、笑容像春风、声音如天籁、泪如断线珍珠。私人化、古怪但贴切的独创比喻
 // 才是真人手笔；撞上这个公共库 ≥2 处即报（单处可能真是恰当地用了老比喻）。
-const CLICHE_SIMILES = [
+export const CLICHE_SIMILES = [
   { re: /(?:眼神|目光|眸(?:子|光|色)|眼底)[^。！？\n]{0,6}(?:像|如|似|仿佛|宛如|如同)[^。！？\n]{0,4}(?:寒潭|深潭|潭水|一潭|刀子|利刃|利剑|鹰隼?|寒星)/g, label: '眼神像寒潭/刀子' },
   { re: /(?:时间|光阴|岁月|时光)[^。！？\n]{0,4}(?:如同|犹如|好像|像|如|似)[^。！？\n]{0,6}(?:流水|白驹过隙|沙漏|手中沙|指间沙|指尖沙|一江春水)/g, label: '时间如流水' },
   { re: /(?:命运|宿命)[^。！？\n]{0,4}(?:如同|犹如|好像|像|如|似)[^。！？\n]{0,6}(?:大网|巨网|一张网|网一样|齿轮|丝线|棋局|漩涡|巨手)/g, label: '命运像大网/齿轮' },
@@ -2427,7 +2638,14 @@ const CLICHE_SIMILES = [
   { re: /(?:笑容|微笑|笑脸|嘴角)[^。！？\n]{0,3}(?:如同|犹如|好像|像|如|似)[^。！？\n]{0,6}(?:春风|暖阳|阳光|春日|花朵|花朵般)/g, label: '笑容像春风/暖阳' },
   { re: /(?:声音|嗓音|语气)[^。！？\n]{0,3}(?:如同|犹如|好像|像|如|似)[^。！？\n]{0,6}(?:天籁|黄莺|清泉|泉水|山泉|春风|银铃)/g, label: '声音如天籁/清泉' },
   { re: /(?:泪水|眼泪|泪珠)[^。！？\n]{0,3}(?:如同|犹如|好像|像|如|似)[^。！？\n]{0,8}(?:断线|珍珠|决堤|断了线的珠子|断了线的珍珠)/g, label: '泪如断线珍珠' },
-  { re: /(?:眼睛|眼前|眸子|双眸)[^。！？\n]{0,3}(?:像|如|似|仿佛)[^。！？\n]{0,6}(?:星星|星辰|星子|繁星|夜空)/g, label: '眼睛像星星' }
+  { re: /(?:眼睛|眼前|眸子|双眸)[^。！？\n]{0,3}(?:像|如|似|仿佛)[^。！？\n]{0,6}(?:星星|星辰|星子|繁星|夜空)/g, label: '眼睛像星星' },
+  // v1.4.107 扩充：身体反应公共款比喻
+  { re: /脑袋(?:里)?(?:嗡的一声|嗡地一声|炸开|一片浆糊)/g, label: '脑袋嗡响' },
+  { re: /像(?:被)?(?:人)?(?:抽走|抽空)了(?:全身)?(?:的)?力气/g, label: '像被抽走力气' },
+  { re: /像(?:过电|触电)(?:一般|一样|似的)/g, label: '像过电一样' },
+  { re: /心(?:脏|口)?像被(?:一只|无形(?:的)?)?(?:手|钳|铁钳)(?:攥|捏|拽|抓)住/g, label: '心像被手攥住' },
+  { re: /(?:像|如同)一(?:块|颗|枚)石头(?:一样|般)?(?:砸|落|沉|坠)/g, label: '像石头砸落' },
+  { re: /(?:血|血液)(?:好像|仿佛)?(?:都)?(?:凝固|冻住|停止(?:了)?流淌)(?:了)?/g, label: '血液凝固' }
 ];
 
 export function scanClicheSimile(text) {
@@ -2450,11 +2668,15 @@ export function scanClicheSimile(text) {
 // 情绪台词模板库：AI 生气/冷淡/震惊时的固定反应句——"你可知你在说什么""与我无关""怎么会这样"
 // "这不科学""你疯了吗""别怪我没提醒你"。真人台词有潜台词、有回避，不会撞这些现成句。
 // 只扫引号内对白，≥2 句才报。
-const STOCK_LINES = [
+export const STOCK_LINES = [
   /你可知(?:道)?你在(?:说)?什么/, /与我无关|与你无关|跟你(有|没)关(系|系吗)/, /怎么会(?:这样|变成这样)/,
   /这不(?:可能|科学|是真的)/, /你是不是?疯(?:了|了吧)|你疯了/, /住口|放肆|大胆/, /别怪我没(?:提醒|说过)|那就别怪我了/,
   /你以为你是谁|你以为你算(?:什么|老几)/, /你不要?逼我|别逼我/, /我(?:发誓|保证|对天发誓)|我向你保证/,
-  /你想多了|你想多了吧/, /这就是?命|命该如此|认命吧/, /你别无选择|你没得选/
+  /你想多了|你想多了吧/, /这就是?命|命该如此|认命吧/, /你别无选择|你没得选/,
+  // v1.4.107 扩充：对峙/告别/和解套路台词
+  /就凭(?:你也?配|你\？)/, /我们走着瞧|咱们走着瞧/, /你到底(?:想|要)(?:干|做)什么/,
+  /我(?:才不|根本不)(?:在|稀)乎/, /一切(?:都)?会好起来(?:的)?/, /对不起，?我来晚了/,
+  /你最好(?:给我)?说到做到/, /这是你(?:自己)?(?:找|逼|选)的/
 ];
 
 export function scanStockDialogueLine(text) {
@@ -2482,10 +2704,12 @@ export function scanStockDialogueLine(text) {
 // 高频网文套词检测：AI 训练库里高频复用的"氛围词"（冷浸浸/惨白/黑黢黢/死寂/水银似的月光等）。
 // 单个出现一次正常（真人也偶尔用），但同一章复用 3 处以上或同一意象反复垫场即 AI 味。
 // 只对这些"固定氛围搭配"计数，避免误伤普通词。
-const CLICHE_MOOD_WORDS = [
+export const CLICHE_MOOD_WORDS = [
   '冷浸浸', '惨白', '黑黢黢', '白森森', '阴恻恻', '死寂', '死气沉沉',
   '水银', '泼了一地', '泼洒', '倾泻而下', '如银', '银辉', '惨白的光',
-  '兽吼', '狼嚎', '荒林', '密林深处', '林间沙沙', '风声鹤唳'
+  '兽吼', '狼嚎', '荒林', '密林深处', '林间沙沙', '风声鹤唳',
+  // v1.4.107 扩充：环境拟声/氛围垫词——AI 高频复用的"声音垫场"固定款
+  '窸窸窣窣', '簌簌', '猎猎作响', '呼啸而过', '嗡鸣', '淅淅沥沥', '沙沙作响', '低沉地响起'
 ];
 // 氛围词组合场景：穿越/异界/荒野开局打包出现（紫月+荒林+水银月光+兽吼 一次凑齐 3 种即素材包）
 const WILD_OPENING_PACK = ['紫月', '荒林', '水银', '兽吼', '狼嚎', '瘴气', '枯枝'];
@@ -2652,6 +2876,13 @@ export function scanAiPunctuation(text) {
   // 波浪号冒充标点
   const wave = s.match(/[~～]{1,}/g) || [];
   if (wave.length) hits.push({ word: '波浪号(～)', count: wave.length });
+  // v1.4.107 B4：问号句号连用（"？。"）/ 顿号堆叠（、、）/ 空引号
+  const qMark = s.match(/[？?][。]/g) || [];
+  if (qMark.length) hits.push({ word: '问号句号连用(？。)', count: qMark.length });
+  const dunStack = s.match(/、、+/g) || [];
+  if (dunStack.length) hits.push({ word: '顿号堆叠(、、)', count: dunStack.length });
+  const emptyQuote = s.match(/[""][""]|「」|『』/g) || [];
+  if (emptyQuote.length) hits.push({ word: '空引号("")', count: emptyQuote.length });
   // 全角文本中夹杂半角句末标点（如句号用. 逗号用, 未被 .net 误判）
   const half = s.match(/[\u4e00-\u9fff][,.!?][\u4e00-\u9fff]/g) || [];
   if (half.length) hits.push({ word: '半角标点混入', count: half.length });
@@ -2701,6 +2932,14 @@ export function cleanAiText(text) {
   if (!s) return s;
   // 0) 剥离 markdown 代码围栏：模型可能把正文包在 ```...``` 或 ```json...``` 里
   s = s.replace(/^```[a-zA-Z]*\s*\n?/g, '').replace(/\n?```\s*$/g, '').replace(/^\s*```\s*$/gm, '');
+  // 0a) v1.4.107 B1：剥章尾残留套话（"本章完/未完待续/求收藏"类）与作者插入语
+  s = s.replace(/\n\s*[（(【\[]?\s*(?:本章完|本章结束|未完待续|欲知后事(?:如何)?且听下回分解|求(?:收藏|推荐|月票|追读|订阅|鲜花|评价)[^）】\]]*|先更到这|今天先到这里|作者的话[:：][^）】\]]*)\s*[）)】\]]?\s*$/g, '\n');
+  s = s.replace(/\n[-—─=＝*_]{2,}\s*(?:完|END|End|本章完)\s*[-—─=＝*_]{2,}\s*$/gi, '\n');
+  s = s.replace(/\n\s*[（(【\[]?\s*(?:注|PS|ps|备注|作者按)[:：][^\n]{0,80}[）)】\]]?\s*$/g, '\n');
+  // 0b) v1.4.107 B2：剥章内 markdown 残留（加粗/标题/列表符），正文不应出现任何 markdown 标记
+  s = s.replace(/\*\*([^*\n]{1,60})\*\*/g, '$1').replace(/\*([^*\n]{1,40})\*/g, '$1');
+  s = s.replace(/^#{1,6}\s+/gm, '');
+  s = s.replace(/^[ \t]*[-*+][ \t]+(?=[\u4e00-\u9fff])/gm, '');
   // 1) 英文标点一律转全角（仅处理中文相邻的半角标点，保留句子中真正的英文内容）
   s = s
     .replace(/([\u4e00-\u9fff\u3000-\u303f])[ \t]*,[ \t]*(?=[\u4e00-\u9fff\u201c\u2018])/g, '$1，')

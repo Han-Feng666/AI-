@@ -26,6 +26,8 @@
         placeholder="章节数"
         class="count-input"
       />
+      <!-- v1.4.107 D5：按历史每章耗时估算预计用时 -->
+      <div v-if="etaText" class="eta-tip">预计耗时约 {{ etaText }}（按历史平均每章 {{ Math.round(avgChapterSec / 60) }} 分钟估算，仅供参考）</div>
     </div>
 
     <div v-else class="batch-running">
@@ -66,7 +68,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, computed, onMounted } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useEditorStore } from '../stores/editor';
 import api from '../api';
@@ -76,6 +78,27 @@ const props = defineProps({
 });
 const emit = defineEmits(['update:visible']);
 const store = useEditorStore();
+
+// v1.4.107 D5：历史每章平均耗时（quality-metrics 的 duration_ms 均值）
+const avgChapterSec = ref(0);
+onMounted(async () => {
+  try {
+    const data = await api.getQualityMetrics(store.novelId);
+    const rows = (data.metrics || []).filter((m) => m.duration_ms > 0);
+    if (rows.length) {
+      avgChapterSec.value = Math.round(rows.reduce((s, m) => s + m.duration_ms, 0) / rows.length / 1000);
+    }
+  } catch { /* 估算失败不影响功能 */ }
+});
+
+const etaText = computed(() => {
+  if (!avgChapterSec.value) return '';
+  const n = mode.value === 'all' ? Math.max(0, target.value - written.value) : count.value;
+  if (!n) return '';
+  const totalMin = Math.round((n * avgChapterSec.value) / 60);
+  if (totalMin < 60) return `${totalMin} 分钟`;
+  return `${Math.floor(totalMin / 60)} 小时 ${totalMin % 60} 分`;
+});
 
 const mode = ref('count');
 const count = ref(5);
@@ -163,8 +186,10 @@ function abortAll() {
 .batch-form {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 10px;
 }
+/* v1.4.107 D5：预计耗时提示 */
+.eta-tip { font-size: 12px; color: #9ca3af; line-height: 1.6; }
 .count-input {
   width: 100%;
 }

@@ -797,11 +797,13 @@ async function test() {
   if (needKey.value && !cfg.apiKey.trim()) return ElMessage.warning('请填写 API Key');
   testing.value = true;
   testResult.value = null;
+  const t0 = Date.now();
   try {
     const r = await api.testLLM({ ...cfg });
-    testResult.value = { ok: true, text: r.reply };
+    const ms = Date.now() - t0;
+    testResult.value = { ok: true, text: `${r.reply}（连通正常，本次往返 ${ms}ms）` };
   } catch (e) {
-    testResult.value = { ok: false, text: e.message };
+    testResult.value = { ok: false, text: `${e.message}（${Date.now() - t0}ms 后失败）` };
   } finally {
     testing.value = false;
   }
