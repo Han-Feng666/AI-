@@ -368,12 +368,15 @@ CREATE INDEX IF NOT EXISTS idx_facts ON novel_facts(novel_id, subject_type, subj
 -- v1.4.112: 千章记忆归档 — prune 时被移出的旧记忆行（JSON 全量），可恢复、可审计
 CREATE TABLE IF NOT EXISTS memory_archive (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  novel_id INTEGER,
   source_table TEXT NOT NULL,
   source_id INTEGER NOT NULL,
   payload TEXT NOT NULL,
   archived_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_memory_archive ON memory_archive(source_table, source_id);
+-- v1.4.113：novel_id 索引移到 ensureColumn 迁移之后创建——
+-- 旧库的 memory_archive 没有 novel_id 列，在 schema 阶段建索引会直接抛错导致启动失败
 
 -- P1-2: 角色时间线 — 每章角色变化 diff
 CREATE TABLE IF NOT EXISTS character_timeline (
@@ -441,6 +444,8 @@ ensureColumn('chapters', 'hook', "hook TEXT DEFAULT ''");
 ensureColumn('novels', 'style_ids', "style_ids TEXT DEFAULT '[]'");
 ensureColumn('novels', 'compressed_context', "compressed_context TEXT DEFAULT ''");
 ensureColumn('novels', 'context_compressed', "context_compressed INTEGER DEFAULT 0");
+ensureColumn('memory_archive', 'novel_id', 'novel_id INTEGER');
+db.exec('CREATE INDEX IF NOT EXISTS idx_memory_archive_novel ON memory_archive(novel_id)');
 ensureColumn('novels', 'style_baseline', "style_baseline TEXT DEFAULT ''");
 ensureColumn('novels', 'compressed_upto_chapter', "compressed_upto_chapter INTEGER DEFAULT 0");
 ensureColumn('manager_memory', 'novel_id', "novel_id INTEGER");

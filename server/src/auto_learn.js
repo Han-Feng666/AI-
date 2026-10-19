@@ -303,7 +303,7 @@ function autoEnqueuePendingTasks() {
     SELECT c.id, c.novel_id, c.chapter_index 
     FROM chapters c 
     LEFT JOIN chapter_summaries cs ON cs.novel_id = c.novel_id AND cs.level = 0 AND cs.start_chapter = c.chapter_index 
-    WHERE cs.id IS NULL AND c.status = 'completed' AND c.content != ''
+    WHERE cs.id IS NULL AND c.content != ''
     LIMIT 5
   `).all();
   for (const ch of chapters) {

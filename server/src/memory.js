@@ -727,12 +727,12 @@ export function buildStoryLogBlock(novel, beforeIdx, budgetTokens) {
 
 // ---------- v1.4.112: 千章记忆归档（防表膨胀拖慢查询，删除前先归档可恢复） ----------
 
-function archiveRows(table, rows) {
+function archiveRows(table, novelId, rows) {
   if (!rows.length) return 0;
-  const ins = db.prepare('INSERT INTO memory_archive (source_table, source_id, payload, archived_at) VALUES (?,?,?,?)');
+  const ins = db.prepare('INSERT INTO memory_archive (novel_id, source_table, source_id, payload, archived_at) VALUES (?,?,?,?,?)');
   db.exec('BEGIN');
   try {
-    for (const r of rows) ins.run(table, r.id, JSON.stringify(r), new Date().toISOString());
+    for (const r of rows) ins.run(novelId, table, r.id, JSON.stringify(r), new Date().toISOString());
     db.exec('COMMIT');
   } catch (e) {
     db.exec('ROLLBACK');
@@ -759,7 +759,7 @@ export function pruneSupersededFacts(novelId) {
   const cnt = db.prepare("SELECT COUNT(*) c FROM novel_facts WHERE novel_id = ? AND superseded_by IS NOT NULL").get(novelId)?.c || 0;
   if (cnt <= 5000) return 0;
   const rows = db.prepare("SELECT * FROM novel_facts WHERE novel_id = ? AND superseded_by IS NOT NULL ORDER BY id LIMIT 2000").all(novelId);
-  const n = archiveRows('novel_facts', rows);
+  const n = archiveRows('novel_facts', novelId, rows);
   deleteRows('novel_facts', rows);
   return n;
 }
@@ -773,7 +773,7 @@ export function pruneCharacterTimeline(novelId, keep = 40) {
     if (cnt <= keep) continue;
     const rows = db.prepare('SELECT * FROM character_timeline WHERE novel_id = ? AND character_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?')
       .all(novelId, character_id, keep);
-    total += archiveRows('character_timeline', rows);
+    total += archiveRows('character_timeline', novelId, rows);
     deleteRows('character_timeline', rows);
   }
   return total;
@@ -784,7 +784,7 @@ export function pruneNovelTimeline(novelId) {
   const cnt = db.prepare('SELECT COUNT(*) c FROM novel_timeline WHERE novel_id = ?').get(novelId)?.c || 0;
   if (cnt <= 3000) return 0;
   const rows = db.prepare('SELECT * FROM novel_timeline WHERE novel_id = ? ORDER BY id LIMIT 1000').all(novelId);
-  const n = archiveRows('novel_timeline', rows);
+  const n = archiveRows('novel_timeline', novelId, rows);
   deleteRows('novel_timeline', rows);
   return n;
 }

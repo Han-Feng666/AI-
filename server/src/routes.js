@@ -7372,19 +7372,24 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
             const cont = validateBriefContinuity(currentBrief, upd);
             if (cont.coverage < 0.7) {
               send({ type: 'status', message: `简报实体留存率偏低（${Math.round(cont.coverage * 100)}%），正在重试…` });
-              const r2 = await chat({
-                config,
-                messages: [
-                  { role: 'system', content: COMPRESS_UPDATE_SYSTEM },
-                  { role: 'user', content: `【当前故事状态简报】\n${currentBrief}\n\n【新增章节】\n${updInput}\n\n注意：上一版合并结果丢失了以下关键名词，本次必须全部保留：\n${cont.lost.slice(0, 20).join('、')}` }
-                ],
-                maxTokens: 3000
-              });
-              const upd2 = (r2.content || '').trim();
+              let upd2 = '';
+              try {
+                const r2 = await chat({
+                  config,
+                  messages: [
+                    { role: 'system', content: COMPRESS_UPDATE_SYSTEM },
+                    { role: 'user', content: `【当前故事状态简报】\n${currentBrief}\n\n【新增章节】\n${updInput}\n\n注意：上一版合并结果丢失了以下关键名词，本次必须全部保留：\n${cont.lost.slice(0, 20).join('、')}` }
+                  ],
+                  maxTokens: 3000
+                });
+                upd2 = (r2.content || '').trim();
+              } catch { upd2 = ''; }
               const cont2 = upd2 ? validateBriefContinuity(currentBrief, upd2) : { coverage: 0 };
-              if (upd2 && cont2.coverage >= cont.coverage) { upd = upd2; }
-              else if (upd2 && cont2.coverage < cont.coverage) {
-                send({ type: 'status', message: '简报更新连续两次实体留存率偏低，已保留旧简报（滞后章节摘要将兜底衔接）' });
+              if (upd2 && cont2.coverage >= cont.coverage) {
+                upd = upd2;
+              } else {
+                // 重试失败/更差：丢弃本批低留存率结果，保留旧简报（滞后章节摘要兜底衔接）
+                send({ type: 'status', message: '简报更新两次实体留存率偏低，已保留旧简报（滞后章节摘要将兜底衔接）' });
                 break;
               }
             }
@@ -7393,6 +7398,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
           }
           if (currentBrief && currentBrief !== novel.compressed_context) {
             db.prepare("UPDATE novels SET compressed_context = ?, compressed_upto_chapter = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(currentBrief, coveredUpto, novel.id);
+            compressFailCounts.delete(`compress_fail_${novel.id}`); // 成功即清零失败计数
             const health = estimateBriefHealth(currentBrief);
             if (health.score < 60) send({ type: 'status', message: `简报健康度偏低（${health.score} 分）：${health.issues[0] || ''}，建议手动重新压缩` });
           }
@@ -7764,11 +7770,11 @@ router.get('/novels/:id/character-timeline', (req, res) => {
 });
 
 // v1.4.112: 上下文装配报告 — 各记忆块体量明细 + 简报健康度 + 滞后状态（用户可查）
+// v1.4.113: 诊断端点不再要求已配置 LLM（contextBudget 用默认值即可估算）
 router.get('/novels/:id/context-report', (req, res) => {
   const novel = getNovel(req.params.id);
   if (!novel) return res.status(404).json({ error: '小说不存在' });
-  const { config, error } = requireLLM();
-  if (error) return res.status(400).json({ error: error.message });
+  const config = (() => { try { return getLLMConfig(); } catch { return {}; } })();
   const idx = (getMaxChapterIndex(novel.id) || 0) + 1;
   const totalCh = getMaxChapterIndex(novel.id) || 0;
   const useCompressed = novel.context_compressed == 1 && novel.compressed_context;
@@ -7779,15 +7785,15 @@ router.get('/novels/:id/context-report', (req, res) => {
   }
   try { parts.push(['全书剧情日志', buildStoryLogBlock(novel, idx, Math.floor(contextBudget(config) * (useCompressed ? 0.28 : 0.2)))]); } catch { /* 忽略 */ }
   try {
+    // v1.4.113：增强记忆块已内含硬事实/时间线/伏笔警告，单独再列会重复计数——只补关键剧情事实
     const eb = buildEnhancedMemoryBlock(novel.id, idx, { skipHier: useCompressed });
     parts.push(['增强记忆块（事实/时间线/伏笔/漂移）', eb]);
   } catch { /* 忽略 */ }
-  try { parts.push(['硬事实库', formatFactsBlock(novel.id, idx)]); } catch { /* 忽略 */ }
   try { parts.push(['关键剧情事实', formatKeyMoments(getKeyMoments(novel.id, Math.min(200, 80 + Math.floor(totalCh / 10)), idx))]); } catch { /* 忽略 */ }
   const report = summarizeContextParts(parts);
   const briefHealth = useCompressed ? estimateBriefHealth(novel.compressed_context) : null;
   const lag = useCompressed ? totalCh - (Number(novel.compressed_upto_chapter) || 0) : null;
-  const archiveCount = db.prepare('SELECT COUNT(*) c FROM memory_archive WHERE source_id IN (SELECT id FROM novels WHERE id = ?)').get(novel.id)?.c || 0;
+  const archiveCount = db.prepare('SELECT COUNT(*) c FROM memory_archive WHERE novel_id = ?').get(novel.id)?.c || 0;
   res.json({
     novelId: novel.id,
     totalChapters: totalCh,
@@ -7961,6 +7967,8 @@ router.post('/novels/:id/chapters/:idx/revise', async (req, res) => {
 
   // v1.4.111 参考作品人物隔离黑名单（按要求修改路由自算）
   const reviseBorrowedNamesBlock = buildBorrowedNamesBlock(getNovelBorrowedNames(novel));
+  // v1.4.112 改写防漂移：注入角色硬事实（截断 2000，含本章确立的）
+  const reviseFactsBlock = (() => { try { return String(formatFactsBlock(novel.id, idx + 1, 2000) || ''); } catch { return ''; } })();
 
   const { ctrl, send, end } = startSSE(req, res);
   send({ type: 'status', message: `正在按您的要求修改「${chapter.title}」…` });
@@ -7976,10 +7984,10 @@ router.post('/novels/:id/chapters/:idx/revise', async (req, res) => {
       const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
       const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
     await runLLMStream(config, [
-      { role: 'system', content: buildReviseSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: reviseBorrowedNamesBlock, factsBlock: factsBlockShort, ...buildStyleInjection(novel, instructions + ' ' + String(chapter.content || '').slice(0, 1500)) }) },
+      { role: 'system', content: buildReviseSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: reviseBorrowedNamesBlock, factsBlock: reviseFactsBlock, ...buildStyleInjection(novel, instructions + ' ' + String(chapter.content || '').slice(0, 1500)) }) },
       { role: 'user', content: `以下是第 ${idx} 章《${chapter.title}》原稿与作者的修改要求。请只按修改要求改写，未被要求的段落保持原样，输出改写后的完整正文。改写时硬事实（境界/能力/物品/时间线）必须与原稿一致，不得漂移。
 
-${factsBlockShort ? `【硬事实参考（改写不得与之冲突）】\n${factsBlockShort}\n\n` : ''}【作者的修改要求】
+${reviseFactsBlock ? `【硬事实参考（改写不得与之冲突）】\n${reviseFactsBlock}\n\n` : ''}【作者的修改要求】
 ${instructions}
 
 【原稿】
@@ -9154,7 +9162,16 @@ router.get('/stats/ai-detect', (req, res) => {
 });
 router.get('/novels/:id/job', (req, res) => {
   const job = getActiveJobByNovel(req.params.id);
-  res.json({ job });
+  // v1.4.113：由服务端计算任务年龄（分钟，基于心跳 updated_at），避免前端按 UTC 解析
+  // localtime 字符串造成时区错配（西八区用户会把 1 分钟前的任务看成几小时前而误杀活任务）
+  let ageMinutes = null;
+  if (job) {
+    try {
+      const r = db.prepare("SELECT (julianday('now','localtime') - julianday(?)) * 1440 AS age").get(job.updated_at);
+      ageMinutes = Number(r?.age) || 0;
+    } catch { /* 忽略，前端回退本地解析 */ }
+  }
+  res.json({ job, age_minutes: ageMinutes });
 });
 
 router.get('/jobs/active', (req, res) => {
@@ -9885,13 +9902,21 @@ router.delete('/import/fanqie/jobs/:id', (req, res) => {
 // 书源（Legado 兼容）：导入 / 管理 / 聚合搜索 / 整本导入
 // ---------------------------------------------------------------------------
 
+// 容错解析 JSON 数组字段：脏数据返回 []，不让单条坏记录炸掉整个列表接口
+function safeParseJsonArray(text) {
+  try {
+    const v = JSON.parse(text || '[]');
+    return Array.isArray(v) ? v : [];
+  } catch { return []; }
+}
+
 function sourceRowToItem(row) {
   return {
     id: row.id,
     name: row.name,
     sourceUrl: row.source_url,
     host: (() => { try { return new URL(row.source_url).host; } catch { return ''; } })(),
-    partial: JSON.parse(row.partial_json || '[]'),
+    partial: safeParseJsonArray(row.partial_json),
     status: row.status,
     createdAt: row.created_at
   };
@@ -9905,8 +9930,8 @@ function getSourceById(id) {
     name: row.name,
     sourceUrl: row.source_url,
     searchUrl: row.search_url,
-    rules: JSON.parse(row.rules_json),
-    partial: JSON.parse(row.partial_json || '[]'),
+    rules: (() => { try { return JSON.parse(row.rules_json); } catch { return {}; } })(),
+    partial: safeParseJsonArray(row.partial_json),
     status: row.status
   };
 }

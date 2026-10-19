@@ -295,8 +295,10 @@ export function buildKnowledgeGraph(text) {
 // ===== 从小说构建知识图谱并存入数据库 =====
 
 export function buildNovelKnowledgeGraph(novelId) {
-  const chapters = db.prepare('SELECT chapter_index, content FROM chapters WHERE novel_id = ? AND status = ? ORDER BY chapter_index').all(novelId, 'completed');
-  if (!chapters.length) throw new Error('小说没有已完成的章节');
+  // v1.4.113 修复：章节状态实际取值为 planned/draft/done，原查询用 'completed' 永远匹配不到任何章节，导致知识图谱功能整体失效。
+  // 改为按「有正文内容」筛选，与该功能的实际用途（分析已有文本）一致
+  const chapters = db.prepare("SELECT chapter_index, content FROM chapters WHERE novel_id = ? AND content != '' ORDER BY chapter_index").all(novelId);
+  if (!chapters.length) throw new Error('小说没有可分析的章节');
   
   const fullText = chapters.map((c) => c.content).join('\n').slice(0, 200000);
   const graph = buildKnowledgeGraph(fullText);

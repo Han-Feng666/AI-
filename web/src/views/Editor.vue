@@ -36,14 +36,27 @@ const novelId = computed(() => Number(route.params.id));
 const totalWords = computed(() => store.totalWords);
 const hasLLM = computed(() => settings.isConfigured);
 
-// 上下文估算：当前生成一章时注入模型的记忆量（字符数）
+// 上下文估算：优先用后端 context-report 的真实装配统计（v1.4.113），
+// 接口不可用时回退到前端粗估（最近 3 章字数 + 8000）
+const ctxReport = ref(null);
+async function refreshContextReport() {
+  if (!novelId.value) return;
+  try {
+    ctxReport.value = await api.getContextReport(novelId.value);
+  } catch { ctxReport.value = null; }
+}
 const contextChars = computed(() => {
+  if (ctxReport.value && ctxReport.value.total) return ctxReport.value.total;
   if (!store.novel) return 0;
   if (store.novel.context_compressed) return store.novel.compressed_context?.length || 0;
   const recent = store.chapters.filter((c) => c.word_count).slice(-3);
   const wc = recent.reduce((s, c) => s + (c.word_count || 0), 0);
   return wc + 8000;
 });
+// 预算占用与告警（压缩模式显示简报健康度与滞后）
+const ctxUsagePct = computed(() => ctxReport.value?.budgetUsagePct ?? null);
+const ctxAdvisories = computed(() => ctxReport.value?.advisory || []);
+const briefLag = computed(() => ctxReport.value?.briefLagChapters ?? null);
 
 // 生成完成询问弹窗
 const askOpen = ref(false);
@@ -156,7 +169,9 @@ async function polishAndClose() {
   closeAsk();
   if (ch) {
     try {
-      await store.polishChapter();
+      const data = await store.polishChapter();
+      // v1.4.113：busy 时 store 静默返回 null（无操作），避免假成功提示
+      if (!data) { ElMessage.warning('当前有任务进行中，本次润色未执行'); return; }
       ElMessage.success('已按人类写作风格完成润色');
     } catch (e) {
       ElMessage.error(e.message);
@@ -179,11 +194,11 @@ async function compressContext() {
   try {
     await store.compressContext();
     ElMessage.success('上下文已压缩，后续生成将使用故事状态简报，显著节省 tokens');
+    refreshContextReport();
   } catch (e) {
     ElMessage.error(e.message);
   }
 }
-
 async function restoreContext() {
   try {
     await ElMessageBox.confirm(
@@ -195,19 +210,20 @@ async function restoreContext() {
   try {
     await store.restoreContext();
     ElMessage.success('已恢复完整上下文');
+    refreshContextReport();
   } catch (e) {
     ElMessage.error(e.message);
   }
 }
 
 onMounted(() => {
-  store.switchTo(novelId.value).then(() => { checkGenDraft(); checkAutoAdapt(); }).catch((e) => ElMessage.error(e.message));
+  store.switchTo(novelId.value).then(() => { checkGenDraft(); checkAutoAdapt(); refreshContextReport(); }).catch((e) => ElMessage.error(e.message));
   if (!settings.loaded) settings.load();
 });
 
 // 同组件内切换到另一 novel 时切 slice（防止两本状态串扰）
 watch(novelId, (nid) => {
-  if (nid) store.switchTo(nid).then(() => { checkGenDraft(); checkAutoAdapt(); }).catch((e) => ElMessage.error(e.message));
+  if (nid) store.switchTo(nid).then(() => { checkGenDraft(); checkAutoAdapt(); refreshContextReport(); }).catch((e) => ElMessage.error(e.message));
 });
 
 // 从导入页跳转而来且带 adapt 标记时，自动打开改编对话框询问怎么改
@@ -365,15 +381,27 @@ async function deleteNovel() {
           <span class="stat-chip" title="已写章节">
             <el-icon><Notebook /></el-icon>{{ store.chapters.filter(c => c.word_count).length }} / {{ store.chapters.length }} 章
           </span>
-          <span
-            class="stat-chip"
-            :class="{ 'ctx-compressed': store.novel.context_compressed }"
-            :title="store.novel.context_compressed ? '已启用压缩上下文，点击可恢复' : '当前生成参考的上下文记忆量（前情摘要+最近3章全文）'"
+          <el-tooltip
+            placement="bottom"
+            :disabled="!ctxAdvisories.length"
           >
-            <el-icon><ScaleToOriginal /></el-icon>
-            上下文约 {{ Math.round(contextChars / 1000) }}k 字
-            <el-tag v-if="store.novel.context_compressed" size="small" type="success" effect="plain" style="margin-left:2px">已压缩</el-tag>
-          </span>
+            <template #content>
+              <div style="max-width:320px">
+                <div v-for="(a, i) in ctxAdvisories" :key="i" style="margin-bottom:4px">· {{ a }}</div>
+              </div>
+            </template>
+            <span
+              class="stat-chip"
+              :class="{ 'ctx-compressed': store.novel.context_compressed }"
+              :title="store.novel.context_compressed ? '已启用压缩上下文，点击可恢复' : '当前生成参考的上下文记忆量（前情摘要+最近3章全文）'"
+            >
+              <el-icon><ScaleToOriginal /></el-icon>
+              上下文约 {{ Math.round(contextChars / 1000) }}k 字
+              <el-tag v-if="ctxUsagePct !== null && ctxUsagePct > 80" size="small" type="warning" effect="plain" style="margin-left:2px">占用 {{ ctxUsagePct }}%</el-tag>
+              <el-tag v-if="briefLag !== null && briefLag > 8" size="small" type="danger" effect="plain" style="margin-left:2px">简报滞后 {{ briefLag }} 章</el-tag>
+              <el-tag v-if="store.novel.context_compressed" size="small" type="success" effect="plain" style="margin-left:2px">已压缩</el-tag>
+            </span>
+          </el-tooltip>
         </div>
 
         <div class="tool-config">

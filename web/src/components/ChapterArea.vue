@@ -146,6 +146,8 @@ async function polishByDNA() {
   polishingByDNA.value = true;
   try {
     const data = await store.polishByDNA();
+    // v1.4.113：busy 时 store 静默返回 null（无操作），避免假"重润完成"
+    if (!data) { ElMessage.warning('当前有任务进行中，请稍后再重润'); return; }
     if (data?.chapter) {
       detect.value = {
         score: data?.detect?.score ?? detect.value?.score ?? 0,
@@ -276,6 +278,8 @@ async function polish() {
   } catch { return; }
   try {
     const data = await store.polishChapter();
+    // v1.4.113：busy 时 store 静默返回 null（无操作），必须跳过而非伪造 0 偏差报告成功
+    if (!data) { ElMessage.warning('当前有任务进行中，请稍后再润色'); return; }
     detect.value = {
       score: data?.detect?.score ?? 0,
       issues: data?.detect?.issues || [],
@@ -301,6 +305,8 @@ async function revise() {
     });
     if (!String(value).trim()) return;
     const data = await store.reviseChapter(String(value).trim());
+    // v1.4.113：busy 时 store 静默返回 null（无操作），避免假"修改完成"
+    if (!data) { ElMessage.warning('当前有任务进行中，请稍后再修改'); return; }
     detect.value = {
       score: data?.detect?.score ?? 0,
       issues: data?.detect?.issues || [],
@@ -375,8 +381,9 @@ async function localGenerate() {
       onStatus: (msg) => { store.busyLabel = msg; },
       onDelta: (chunk) => {
         if (chunk) store.genStream = (store.genStream || '') + chunk;
-      },
-      onError: (msg) => ElMessage.error(msg)
+      }
+      // v1.4.113：不传 onError——streamRequest 现在会把服务端 error 事件转为 Promise 拒绝，
+      // 由下方 catch 统一弹错，避免失败后既弹错误又走成功提示
     });
     await store.refresh();
     await store.selectChapter(idx);

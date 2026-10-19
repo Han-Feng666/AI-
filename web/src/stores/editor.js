@@ -144,8 +144,14 @@ export const useEditorStore = defineStore('editor', {
       try {
         const job = await api.getActiveJob(this.novelId);
         if (job && job.status === 'running') {
-          const createdAt = new Date(job.created_at + 'Z').getTime();
-          const elapsed = (Date.now() - createdAt) / 60000;
+          // v1.4.113：优先用服务端计算的年龄（基于心跳 updated_at，与服务器时区一致）。
+          // 前端本地解析只是兜底——created_at 是服务器 localtime 字符串（无时区后缀），
+          // 不能加 'Z' 当 UTC 解析（曾导致西半球用户刷新页面就误杀活任务）
+          let elapsed = Number(job.age_minutes);
+          if (!Number.isFinite(elapsed)) {
+            const createdAt = new Date(String(job.created_at).replace(' ', 'T')).getTime();
+            elapsed = Number.isFinite(createdAt) ? (Date.now() - createdAt) / 60000 : 0;
+          }
           // 后端已带心跳（heartbeatJob）+ 30 分钟无进展清理，这里只拦极端僵尸（1 小时）
           if (elapsed > 60) {
             api.abortJob(this.novelId).catch(() => {});
@@ -528,10 +534,13 @@ export const useEditorStore = defineStore('editor', {
       if (!activeIdx) {
         throw new Error('请先选择章节');
       }
-      // 如果当前选中章节未生成正文，用 regenerate 模式生成当前章节
+      // 如果当前选中章节未生成正文，用 regenerate 模式生成当前章节。
+      // v1.4.113 修复：TXT 导入/改编的章节 status 是 'done' 且有正文，原判断只认 'draft'
+      // 会把它们当成未生成，点"生成下一章"结果覆盖了当前章已有内容
       const currentChapter = this.chapters.find((c) => c.chapter_index === activeIdx);
-      const isGenerated = currentChapter && currentChapter.status === 'draft' && currentChapter.word_count > 0;
-      if (!isGenerated) {
+      const hasContent = currentChapter && String(currentChapter.content || '').trim().length > 0;
+      const isGenerated = currentChapter && (currentChapter.status === 'done' || (currentChapter.status === 'draft' && currentChapter.word_count > 0));
+      if (!isGenerated && !hasContent) {
         return this.generateChapter({ mode: 'regenerate', chapterIndex: activeIdx, ...params });
       }
       // 当前章已生成，用 next 模式生成下一章（后端有空内容检测逻辑）
@@ -716,7 +725,7 @@ export const useEditorStore = defineStore('editor', {
         if (e.message === '已停止') return null;
         throw e;
       } finally {
-        this._commit(originId, { busy: false, busyLabel: this.busyLabel || '', genStream: this.genStream || '', genProgress: this.genProgress || 0, _genAbort: null });
+        this._commit(originId, { busy: false, busyLabel: this._fieldOf(originId, 'busyLabel') || '', genStream: this._fieldOf(originId, 'genStream') || '', genProgress: this._fieldOf(originId, 'genProgress') || 0, _genAbort: null });
       }
     },
 
@@ -754,7 +763,7 @@ export const useEditorStore = defineStore('editor', {
         if (e.message === '已停止') return null;
         throw e;
       } finally {
-        this._commit(originId, { busy: false, busyLabel: this.busyLabel || '', genStream: this.genStream || '', genProgress: this.genProgress || 0, _genAbort: null });
+        this._commit(originId, { busy: false, busyLabel: this._fieldOf(originId, 'busyLabel') || '', genStream: this._fieldOf(originId, 'genStream') || '', genProgress: this._fieldOf(originId, 'genProgress') || 0, _genAbort: null });
       }
     },
 
@@ -793,7 +802,7 @@ export const useEditorStore = defineStore('editor', {
         if (e.message === '已停止') return null;
         throw e;
       } finally {
-        this._commit(originId, { busy: false, busyLabel: this.busyLabel || '', genStream: this.genStream || '', genProgress: this.genProgress || 0, _genAbort: null });
+        this._commit(originId, { busy: false, busyLabel: this._fieldOf(originId, 'busyLabel') || '', genStream: this._fieldOf(originId, 'genStream') || '', genProgress: this._fieldOf(originId, 'genProgress') || 0, _genAbort: null });
       }
     },
 

@@ -57,6 +57,7 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
   let buffer = '';
   let doneReceived = false;
   let errorReceived = false;
+  let lastErrorMessage = '';
   const cleanup = () => clearTimeout(timer);
 
   const parse = async () => {
@@ -90,7 +91,9 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
           if (obj.type === 'status' && onStatus) onStatus(obj.message);
           else if (obj.type === 'delta' && onDelta) onDelta(obj.content);
           else if (obj.type === 'progress' && onProgress) onProgress(obj.progress, obj.message);
-          else if (obj.type === 'error' && onError) { onError(obj.message); errorReceived = true; }
+          // v1.4.113：错误事件必须始终记录（无论调用方是否传 onError），流结束没有 done 时要抛真实原因，
+          // 否则失败会被上层当成功处理（本地模型失败仍提示"生成完成"、聊天报"连接中断"掩盖真实原因）
+          else if (obj.type === 'error') { errorReceived = true; if (obj.message) lastErrorMessage = obj.message; if (onError) onError(obj.message); }
           else if (obj.type === 'reset' && onReset) onReset();
           else if (obj.type === 'aborted') throw new Error('已停止');
           else if (onEvent) onEvent(obj);
@@ -105,7 +108,7 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
           if (obj.type === 'status' && onStatus) onStatus(obj.message);
           else if (obj.type === 'delta' && onDelta) onDelta(obj.content);
           else if (obj.type === 'progress' && onProgress) onProgress(obj.progress, obj.message);
-          else if (obj.type === 'error' && onError) { onError(obj.message); errorReceived = true; }
+          else if (obj.type === 'error') { errorReceived = true; if (obj.message) lastErrorMessage = obj.message; if (onError) onError(obj.message); }
           else if (obj.type === 'reset' && onReset) onReset();
           else if (obj.type === 'aborted') throw new Error('已停止');
           else if (onEvent) onEvent(obj);
@@ -113,7 +116,7 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
       }
       if (!doneReceived) {
         if (ctrl.signal.aborted) throw new Error(idleAborted ? '请求超时，请重试' : '已停止');
-        if (errorReceived) return;
+        if (errorReceived) throw new Error(lastErrorMessage || '生成失败');
         throw new Error('连接中断');
       }
     } finally {
@@ -153,7 +156,7 @@ export const api = {
   savePlanDraft: (id, data) => http.put(`/novels/${id}/plan/draft`, data),
 
   // 生成任务 Job（Phase 2）
-  getActiveJob: (id) => http.get(`/novels/${id}/job`).then((r) => r.job),
+  getActiveJob: (id) => http.get(`/novels/${id}/job`).then((r) => ({ ...r.job, age_minutes: r.age_minutes })),
   listActiveJobs: () => http.get('/jobs/active').then((r) => r.jobs),
   abortJob: (id) => http.post(`/novels/${id}/job/abort`).then((r) => r.job),
 
@@ -259,6 +262,7 @@ export const api = {
   // 上下文压缩
   compressContext: (id, handlers) => streamRequest(`/novels/${id}/compress`, {}, handlers),
   restoreContext: (id) => http.post(`/novels/${id}/compress/restore`),
+  getContextReport: (id) => http.get(`/novels/${id}/context-report`),
 
   // 风格库
   listStyles: () => http.get('/styles'),
