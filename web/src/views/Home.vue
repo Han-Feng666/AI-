@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import api from '../api';
-import { GENRES, STATUS_MAP, formatWords, formatDate, AVATAR_COLORS, splitGenres, PRESET_STYLES, readTxtFile } from '../utils/format';
+import { GENRES, HOT_GENRES, filterGenres, STATUS_MAP, formatWords, formatDate, AVATAR_COLORS, splitGenres, PRESET_STYLES, readTxtFile } from '../utils/format';
 
 const router = useRouter();
 const novels = ref([]);
@@ -179,6 +179,15 @@ const form = ref({
   targetChapters: 20,
   knowledgeCorpusIds: []
 });
+
+// 题材搜索与热门快捷（v1.4.108）
+const genreSearch = ref('');
+const shownGenres = computed(() => filterGenres(genreSearch.value));
+const hotGenreList = computed(() => HOT_GENRES.filter((g) => GENRES.includes(g)));
+function toggleGenre(g) {
+  const cur = form.value.genre;
+  form.value.genre = cur.includes(g) ? cur.filter((x) => x !== g) : [...cur, g];
+}
 
 const styleLibrary = ref([]);
 const styleLibsLoading = ref(false);
@@ -398,8 +407,26 @@ onBeforeUnmount(() => { unmounted = true; if (jobsTimer) clearInterval(jobsTimer
           <el-input v-model="form.title" placeholder="给作品起一个名字" maxlength="40" show-word-limit />
         </el-form-item>
         <el-form-item label="小说类型（可多选）">
+          <div class="genre-hot">
+            <span class="genre-hot-label">热门：</span>
+            <el-checkbox
+              v-for="g in hotGenreList"
+              :key="'hot-' + g"
+              :value="g"
+              :model-value="form.genre.includes(g)"
+              class="hot-genre-item"
+              @change="toggleGenre(g)"
+            >{{ g }}</el-checkbox>
+          </div>
+          <el-input
+            v-model="genreSearch"
+            size="small"
+            clearable
+            placeholder="搜索题材（如：年代 / 直播 / 御兽 / 赶海）"
+            class="genre-search"
+          />
           <el-checkbox-group v-model="form.genre" class="check-grid">
-            <el-checkbox v-for="g in GENRES" :key="g" :value="g" class="check-item">{{ g }}</el-checkbox>
+            <el-checkbox v-for="g in shownGenres" :key="g" :value="g" class="check-item">{{ g }}</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
         <el-form-item label="创作风格（可多选）">
@@ -762,6 +789,29 @@ onBeforeUnmount(() => { unmounted = true; if (jobsTimer) clearInterval(jobsTimer
   grid-template-columns: repeat(auto-fill, minmax(105px, 1fr));
   gap: 4px 10px;
   width: 100%;
+}
+.genre-hot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 2px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
+  width: 100%;
+}
+.genre-hot-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.hot-genre-item {
+  margin-right: 10px;
+}
+.genre-search {
+  max-width: 320px;
+  margin-bottom: 8px;
+  display: block;
 }
 .check-item { margin-right: 0; min-width: 0; }
 .check-item :deep(.el-checkbox__label) {

@@ -3,13 +3,16 @@ import { ref, computed, reactive, onMounted, onBeforeUnmount } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import api from '../api';
-import { GENRES, PRESET_STYLES, formatIdeaAsConcept } from '../utils/format';
+import { GENRES, HOT_GENRES, filterGenres, PRESET_STYLES, formatIdeaAsConcept } from '../utils/format';
 
 defineOptions({ name: 'InspirationGenerator' });
 
 const router = useRouter();
 
 const genres = ref(['玄幻']);
+const genreSearch = ref('');
+const shownGenres = computed(() => filterGenres(genreSearch.value));
+const hotGenreList = computed(() => HOT_GENRES.filter((g) => GENRES.includes(g)));
 const channel = ref('');
 const stylePresets = ref([]);
 const styleIds = ref([]);
@@ -216,13 +219,13 @@ function applyIdeas(list) {
 
 const selectedIdea = computed(() => ideas.value.find((it) => it.id === selectedId.value) || null);
 
-function toggleGenre(g) {
-  const cur = genres.value;
-  genres.value = cur.includes(g) ? cur.filter((x) => x !== g) : [...cur, g];
-}
 function togglePreset(s) {
   const cur = stylePresets.value;
   stylePresets.value = cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s];
+}
+function toggleGenre(g) {
+  const cur = genres.value;
+  genres.value = cur.includes(g) ? cur.filter((x) => x !== g) : [...cur, g];
 }
 function toggleStyleLib(id) {
   const cur = styleIds.value;
@@ -532,8 +535,26 @@ onBeforeUnmount(() => {
           <span class="channel-hint">男频侧重成长逆袭主线，女频侧重情感线与女性视角</span>
         </el-form-item>
         <el-form-item label="选择题材（可多选）">
+          <div class="genre-hot">
+            <span class="genre-hot-label">热门：</span>
+            <el-checkbox
+              v-for="g in hotGenreList"
+              :key="'hot-' + g"
+              :value="g"
+              :model-value="genres.includes(g)"
+              class="hot-genre-item"
+              @change="toggleGenre(g)"
+            >{{ g }}</el-checkbox>
+          </div>
+          <el-input
+            v-model="genreSearch"
+            size="small"
+            clearable
+            placeholder="搜索题材（如：年代 / 直播 / 御兽 / 赶海）"
+            class="genre-search"
+          />
           <el-checkbox-group v-model="genres" class="check-grid">
-            <el-checkbox v-for="g in GENRES" :key="g" :value="g" class="check-item">{{ g }}</el-checkbox>
+            <el-checkbox v-for="g in shownGenres" :key="g" :value="g" class="check-item">{{ g }}</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
         <el-form-item label="期望风格基调（可多选）">
@@ -817,6 +838,28 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 2px;
+}
+.genre-hot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 2px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
+}
+.genre-hot-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.hot-genre-item {
+  margin-right: 10px;
+}
+.genre-search {
+  max-width: 320px;
+  margin-bottom: 8px;
+  display: block;
 }
 .check-item {
   margin-right: 14px;

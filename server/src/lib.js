@@ -376,7 +376,13 @@ export const AI_BLACKLIST = [
   // 2026-10 二次扩充（v1.4.107）：微动作/笑声/气势反应模板词——AI 让角色用同一套身体反应演戏
   '浑身一震', '神色一凛', '目光灼灼', '杀意顿生', '心头火起', '眼皮一跳',
   '眉心紧蹙', '喉头一哽', '冷笑一声', '嗤笑一声', '轻笑一声', '声音一冷',
-  '指腹摩挲', '眸光一闪', '眸色微沉', '眼神一厉', '气息一变', '气势暴涨'
+  '指腹摩挲', '眸光一闪', '眸色微沉', '眼神一厉', '气息一变', '气势暴涨',
+  // 2026-10 三次扩充（v1.4.108 形容词专项）：套版形容修饰——AI 凑描写密度的招牌搭配
+  '说不清道不明', '难以言喻', '无与伦比', '死一般的寂静', '落针可闻',
+  '眼底闪过一抹', '眼中闪过一丝讶异', '如释重负', '若有所思地看着',
+  '意味深长地看', '恰到好处的', '职业化的笑容', '标准的假笑',
+  '锋利的棱角', '坚毅的轮廓', '冷峻的面容', '苍白的纸', '刺骨的寒意',
+  '钻心的疼', '森然的杀意', '狰狞的伤疤', '黝黑的肌肤', '白皙修长的手指'
 ];
 
 // ---------- AI 高频句式模板（正则级，比词级黑名单更能抓"AI 腔调"） ----------
@@ -979,6 +985,17 @@ export function scanAiPatterns(text) {
   hits.push(...scanEmDashDensity(text));
   hits.push(...scanRhetoricalStack(text));
   hits.push(...scanSentenceLengthUniform(text));
+  // v1.4.108 形容词专项
+  hits.push(...scanDeAdjChain(text));
+  hits.push(...scanErPairDensity(text));
+  hits.push(...scanShiAdjJudge(text));
+  hits.push(...scanAdjNounCliche(text));
+  hits.push(...scanDiAdverbChain(text));
+  hits.push(...scanAdjDensity(text));
+  hits.push(...scanFeelAdjTemplate(text));
+  hits.push(...scanTripleEr(text));
+  hits.push(...scanYouPairDensity(text));
+  hits.push(...scanAdjSimileStack(text));
   // 段落碎片化检测：一段文字超过 5 个段落且平均每段 < 50 字，判定为碎片化
   // 剥离对话段（对话短段是正常写法），只统计叙述段
   const allParas = text.split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p.length > 0);
@@ -1118,7 +1135,60 @@ export function scanPunchlineExpand(text) {
 
 // 模糊量词「一X」堆叠检测：一丝/一抹/一股/一阵/一缕 是 AI 垫描写的标志性拐杖，
 // 真人也用但密度远低。整章密度超过每千字 3.5 处且总量足够大时判 AI 腔。
-const QUANTIFIER_WORDS = ['一丝', '一抹', '一股', '一阵', '一缕', '一丝丝', '一缕缕'];
+const QUANTIFIER_WORDS = ['一丝', '一抹', '一股', '一阵', '一缕', '一丝丝', '一缕缕',
+  '几分', '些许', '少许', '些许的', '半点', '一点', '一点点', '某种'];
+
+// v1.4.108 形容词专项：AI 高频"形容词+名词"惯用搭配（网文腔的重灾区）。
+// 真人也用这些词，但密度远低；超过阈值说明整章都在贴标签式描写。
+const ADJ_NOUN_CLICHES = [
+  /深邃的(?:目光|眼神|眼眸|眼睛|眼底|眸光)/, /冰冷的(?:目光|语气|声音|手指|笑意|视线)/,
+  /温暖的(?:笑容|阳光|怀抱|目光|话语|掌心)/, /沉重的(?:步伐|脚步|心情|叹息|呼吸)/,
+  /锐利的(?:目光|眼神|视线|刀锋|目光如炬)/, /修长的(?:手指|手指白皙|身形|双腿|指节)/,
+  /清冷的(?:嗓音|声音|气质|目光|眉眼)/, /凌厉的(?:气势|目光|眼神|杀意|攻势)/,
+  /苍白的(?:脸色|面孔|嘴唇|纸|脸)/, /精致的(?:眉眼|五官|侧脸|下巴|妆容)/,
+  /锋利的(?:目光|眼神|刀锋|爪子|棱角)/, /沙哑的(?:声音|嗓音|开口|嗓)/,
+  /低沉的(?:声音|嗓音|嗓|语调)/, /急促的(?:呼吸|脚步|心跳|喘息)/,
+  /缓慢的(?:动作|步伐|转身|睁眼|摇头)/, /颤抖的(?:声音|手指|身体|肩膀|指尖)/,
+  /温柔的(?:目光|笑容|声音|注视|语气)/, /冰凉的(?:触感|指尖|金属|手|河水)/,
+  /滚烫的(?:泪水|眼泪|血液|呼吸|掌心)/, /坚硬的(?:地面|墙壁|冰面|石壁|桌沿)/,
+  /复杂的(?:情绪|神色|目光|心情|意味)/, /莫名的(?:情绪|感觉|心慌|熟悉|不安)/,
+  /说不清(?:道不明)?的(?:情绪|感觉|滋味|意味)/, /说不出的(?:诡异|怪异|压抑|滋味|感觉)/,
+  /难以言喻的(?:感觉|情绪|压迫感|恐惧)/, /无与伦比的(?:力量|美丽|气势)/,
+  /炽热的(?:目光|眼神|信念|感情|目光)/, /疯狂地?(?:生长|蔓延|涌动|翻涌)/,
+  /浓烈的?(?:血腥味|血腥气|消毒水味|火药味)/, /刺鼻的(?:气味|血腥味|味道)/,
+  /刺骨的(?:寒意|寒冷|冷|疼痛)/, /钻心的(?:疼|疼痛|痛)/,
+  /压抑的(?:气氛|空气|沉默|低吼)/, /诡异的(?:气氛|寂静|安静|微笑)/,
+  /死一般的?(?:寂静|沉默)/, /落针可闻的(?:安静|寂静)/,
+  /坚毅的(?:面容|侧脸|轮廓|目光)/, /冷峻的(?:面容|脸庞|轮廓|目光)/,
+  /疏离的(?:语气|声音|目光|态度)/, /礼貌的(?:微笑|点头|笑容)/,
+  /标准的(?:微笑|营业假笑|笑容)/, /职业化的?(?:笑容|假笑)/,
+  /恰到好处的?(?:距离|微笑|时机)/, /如释重负地?(?:松了?口?气|叹)/,
+  /若有所思地?(?:看|望|盯着?)/, /意味深长地?(?:看|笑|瞥)/,
+  /眼底闪过一(?:丝|抹|股|瞬)?(?:精光|异色|复杂)/, /眼中(?:闪过|划过|掠过)一(?:丝|抹)(?:讶异|惊讶|了然|嘲弄)/,
+  /清瘦的(?:身影|背影|轮廓)/, /单薄的(?:身影|肩膀|背脊|衣衫)/,
+  /挺拔的(?:身姿|身影|背影)/, /佝偻的(?:背影|身形|身躯)/,
+  /干裂的(?:嘴唇|唇)/, /通红的(?:眼眶|眼睛|眼)/,
+  /泛白的(?:指节|指关节|手背|脸)/, /青筋暴起的手?(?:背|臂)/,
+  /凌乱的(?:头发|桌面|房间|思绪)/, /拥挤的(?:人群|街道|车厢)/,
+  /嘈杂的(?:人声|环境|背景音)/, /刺眼的(?:白光|阳光|灯光|红色)/
+];
+
+// 形容词总表（v1.4.108）：高频修饰词，用于密度总控——真人写作每千字 6-10 个，
+// AI 密度常到 15-25。只统计出现次数，配合密度阈值判定
+const ADJ_DENSITY_WORDS = [
+  '深邃', '冰冷', '温暖', '沉重', '锐利', '修长', '清冷', '凌厉', '苍白', '精致',
+  '锋利', '沙哑', '低沉', '急促', '缓慢', '颤抖', '温柔', '冰凉', '滚烫', '坚硬',
+  '炽热', '压抑', '诡异', '坚毅', '冷峻', '疏离', '刺骨', '刺鼻', '刺眼', '嘈杂',
+  '拥挤', '凌乱', '单薄', '挺拔', '佝偻', '干裂', '通红', '泛白', '复杂', '莫名',
+  '森然', '狰狞', '嶙峋', '皲裂', '黝黑', '白皙', '清瘦', '憔悴', '倦怠',
+  '慵懒', '漫不经心', '若无其事', '不动声色', '小心翼翼', '如释重负', '意味深长',
+  // v1.4.108 扩充：通用高频修饰词（正文+创意文案共用密度统计）
+  '残酷', '孤独', '坚韧', '神秘', '漫长', '艰难', '绝望', '疯狂', '冷漠', '深沉',
+  '隐秘', '浩瀚', '渺小', '庞大', '荒凉', '破碎', '扭曲', '沸腾', '咆哮', '阴冷',
+  '潮湿', '干燥', '闷热', '灼热', '刺耳', '轰鸣', '死寂', '安静', '破旧', '崭新',
+  '陌生', '熟悉', '诡异莫测', '深不见底', '高不可攀', '遥不可及', '万籁俱寂',
+  '无处可逃', '无可挽回', '不寒而栗', '毛骨悚然'
+];
 
 export function scanQuantifierStack(text) {
   const s = String(text || '');
@@ -1141,6 +1211,175 @@ export function scanQuantifierStack(text) {
     });
   }
   return hits;
+}
+
+// ===== v1.4.108 形容词专项（用户重点：AI 频繁密集使用形容词）=====
+
+// A-dj1 "的"字定语链：单句内 ≥3 个"的"字修饰（"冰冷的锋利的刀"/"高大的苍白的沉默的背影"）。
+// 真人单句定语一般 ≤2 层，AI 靠堆定语凑描写密度。
+export function scanDeAdjChain(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const hits = [];
+  // 按"X的Y的Z的N"形式抓 ≥3 连定语（每个定语 1-6 字）
+  const chains = s.match(/[\u4e00-\u9fff]{1,6}的[\u4e00-\u9fff]{1,6}的[\u4e00-\u9fff]{1,6}的[\u4e00-\u9fff]{1,4}/g) || [];
+  if (chains.length >= 2) {
+    hits.push({
+      word: `定语链×${chains.length}（如"${chains[0]}"）——单句堆三层"的"字修饰是 AI 凑密度的招牌。每个名词最多留一层定语，其余改动作/环境/后果（"刀口卷了刃，血顺着指缝淌"比"锋利的冰冷的刀"有力）`,
+      count: chains.length, template: true
+    });
+  }
+  return hits;
+}
+
+// A-dj2 "X而Y" 形容词并列密度：'温暖而明亮'/'冰冷而坚硬' 式连体形容。
+// 真人偶尔用；AI 每段来一对。>3.5 处/千字即密集。
+export function scanErPairDensity(text) {
+  const s = String(text || '');
+  if (s.length < 1000) return [];
+  const raw = s.match(/[\u4e00-\u9fff]{2}而[\u4e00-\u9fff]{2}/g) || [];
+  // 排除"而是/而非/反而/因而/从而/然而/进而/继而"等虚词连接（Y 为虚词首字的连词不算形容并列）
+  const m = raw.filter((w) => !/^(?:.){2}而(?:是|非|反|因|从|然|进|继|立|言|已|来|去|上|下|论|后|前|且|不|又|再|无|更|尤|未|且)/.test(w));
+  const d = densityPer1000(s, m.length);
+  if (d > 3.5) {
+    return [{ word: `"X而Y"式形容词并列×${m.length}（如"${m[0] || ''}"，每千字 ${d.toFixed(1)} 处）——对偶形容是修饰脸面，删掉一半，靠动词与细节立画面`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A-dj3 "是……的"判断式形容：'目光是深邃的'/'声音是沙哑的'。
+// 真人极少这样说话，AI 爱用。≥4 处/千字即判定。
+// 用形容词词表锚定"的"前的核心词，避免"这碗面是家里最热的"这类正常句误伤
+export function scanShiAdjJudge(text) {
+  const s = String(text || '');
+  if (s.length < 1000) return [];
+  const adjAlt = ADJ_DENSITY_WORDS.filter((w) => w.length <= 4).join('|');
+  const m = s.match(new RegExp(`(?:是|显得)[\u4e00-\u9fff]{0,2}(?:${adjAlt})(?:的)(?=[。，！？\\s]|$)`, 'g')) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 4) {
+    return [{ word: `"是……的"判断句×${m.length}（如"${(m[0] || '').slice(0, 16)}"，每千字 ${d.toFixed(1)} 处）——"目光是深邃的"要改成动作："他盯着人看，不眨眼"`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A-dj4 形容词+名词惯用搭配命中（ADJ_NOUN_CLICHES 60+ 条）。
+// ≥4 处/千字或总数 ≥8 即密集——这些词组真人偶尔用，AI 高频复用。
+export function scanAdjNounCliche(text) {
+  const s = String(text || '');
+  if (s.length < 1000) return [];
+  let total = 0;
+  const found = [];
+  for (const re of ADJ_NOUN_CLICHES) {
+    const m = s.match(new RegExp(re.source, 'g'));
+    if (m) { total += m.length; found.push(m[0]); }
+  }
+  const d = densityPer1000(s, total);
+  if (total >= 8 || d > 4) {
+    return [{ word: `套版修饰×${total}（如"${[...new Set(found)].slice(0, 3).join('、')}"，每千字 ${d.toFixed(1)} 处）——"深邃的目光/修长的手指"这类搭配是模型肌肉记忆。换具体化写法：谁的眼睛、多大年纪的手指、什么场合让它显眼`, count: total, template: true }];
+  }
+  return [];
+}
+
+// A-dj5 "X地" 副词状语密度：'慢慢地走''冷冷地说''缓缓地开口'。
+// 白名单法：只统计"副词/形容词+地"（避免"贴着地皮""地板"等名词性"地"误伤）。
+// >3 处/千字即动作被修饰词架空。
+const DI_ADVERBS = [
+  '缓缓', '慢慢', '轻轻', '狠狠', '冷冷', '淡淡', '静静', '默默', '紧紧', '死死',
+  '稳稳', '微微', '悄悄', '匆匆', '仔细', '认真', '熟练', '机械', '平静', '温和',
+  '警惕', '试探', '迟疑', '利落', '干脆', '利索', '不耐烦', '下意识', '不由自主',
+  '意味深长', '若有所思', '小心翼翼', '漫不经心', '如释重负', '心不在焉', '鬼使神差'
+];
+export function scanDiAdverbChain(text) {
+  const s = String(text || '');
+  if (s.length < 1000) return [];
+  const m = s.match(new RegExp(`(?:${DI_ADVERBS.join('|')})地[\u4e00-\u9fff]{1,4}`, 'g')) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 3) {
+    return [{ word: `"地"字状语×${m.length}（如"${(m[0] || '').slice(0, 12)}"，每千字 ${d.toFixed(1)} 处）——状语堆多了动作变软。删掉大半，让动词自己站住："他站起来"优于"他缓缓地站了起来"`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A-dj6 形容词总密度（ADJ_DENSITY_WORDS 词表）：>14/千字即修饰过载。
+// 这是形容词专项的总阀门——单项检测可以漏，总量不会。
+export function scanAdjDensity(text) {
+  const s = String(text || '');
+  if (s.length < 1200) return [];
+  let total = 0;
+  for (const w of ADJ_DENSITY_WORDS) {
+    let from = 0;
+    while ((from = s.indexOf(w, from)) !== -1) { total++; from += w.length; }
+  }
+  const d = densityPer1000(s, total);
+  if (d > 14) {
+    return [{ word: `形容词密度超标（${total} 处，每千字 ${d.toFixed(1)}）——修饰词过载。目标：每千字 ≤10。每段留 1 个最准的形容词，其余全部换成动作、数字、后果（"墙皮剥落"优于"破旧的墙"）`, count: total, template: true }];
+  }
+  return [];
+}
+
+// A-dj7 "感到/觉得/似乎+形容词" 直告变体：'感到一阵莫名的慌乱'。
+// scanToldEmotion 覆盖情绪词，这里抓"感到+修饰"结构。>3/千字即判定。
+export function scanFeelAdjTemplate(text) {
+  const s = String(text || '');
+  if (s.length < 1000) return [];
+  const m = s.match(/(?:感到|觉得|感觉到)(?:一阵|一种|些许|几分)?[\u4e00-\u9fff]{2,8}/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 3) {
+    return [{ word: `"感到+修饰"×${m.length}（如"${(m[0] || '').slice(0, 14)}"，每千字 ${d.toFixed(1)} 处）——内心直告。改成身体反应与行为变化：手心出汗、把话咽回去、站的位置退了半步`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A-dj8 三连"而"：'冰冷而坚硬而锋利'。出现即报（真人几乎不这样写）。
+export function scanTripleEr(text) {
+  const s = String(text || '');
+  if (s.length < 600) return [];
+  const m = s.match(/[\u4e00-\u9fff]{2}而[\u4e00-\u9fff]{2}而[\u4e00-\u9fff]{2}/g) || [];
+  if (m.length) {
+    return [{ word: `三连"而"形容（如"${m[0]}"）——形容词叠罗汉，留一个就够`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A-dj9 "对仗形容对"：'又X又Y'/'越X越Y' 密度。>3/千字即判定。
+export function scanYouPairDensity(text) {
+  const s = String(text || '');
+  if (s.length < 1000) return [];
+  const m = s.match(/又[\u4e00-\u9fff]{1,4}又[\u4e00-\u9fff]{1,4}/g) || [];
+  const d = densityPer1000(s, m.length);
+  if (d > 3) {
+    return [{ word: `"又X又Y"×${m.length}（每千字 ${d.toFixed(1)} 处）——对举形容模板化，删一半改成具体单点`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// A-dj11 创意文案形容词超标：hook/logline 是给用户扫一眼的卖点句，
+// 应该是动词驱动的实体句。形容词字数占比 >15% 且命中 ≥3 处即判"形容堆砌创意"。
+export function scanIdeaAdjHeavy(text) {
+  const s = String(text || '').trim();
+  if (s.length < 10) return null;
+  let count = 0;
+  for (const w of ADJ_DENSITY_WORDS) {
+    let from = 0;
+    while ((from = s.indexOf(w, from)) !== -1) { count++; from += w.length; }
+  }
+  const ratio = count / Math.max(1, s.length);
+  if (count >= 3 && ratio > 0.15) {
+    return { count, ratio: Math.round(ratio * 100) / 100 };
+  }
+  return null;
+}
+
+// A-dj10 比喻中的形容词过载：'像X般Y的Z'。与 scanLaboredSimile 互补，抓
+// "如同/仿佛/像 + 形容词堆叠" 结构。≥3 处即判定。
+export function scanAdjSimileStack(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const m = s.match(/(?:像|如同|仿佛|宛如|犹如)(?:[\u4e00-\u9fff]{1,4}的?){2,}[\u4e00-\u9fff]{1,6}般?的?[\u4e00-\u9fff]{1,6}/g) || [];
+  if (m.length >= 3) {
+    return [{ word: `比喻内堆形容词×${m.length}（如"${(m[0] || '').slice(0, 18)}"）——比喻本体喻体各留一个词，把形容词删干净："像被人掐住脖子"优于"像被一只冰冷的看不见的大手狠狠地掐住脖子"`, count: m.length, template: true }];
+  }
+  return [];
 }
 
 // 句号过度切割检测：连续多个超短句以句号分隔（如"疼。不是某个地方疼，是整架骨头散了架那种疼。"），
@@ -2185,6 +2424,12 @@ export function scanAdjectivePileup(text) {
   if (hits.length >= 2) {
     fixes.push(`定语堆叠×${hits.length}（如"${hits[0]}"）——连排三个"X的"定语是 AI 凑描写密度的典型手法，真人极少这样写。每个名词最多保留一层最有信息量的定语，其余靠动作与环境带出（"地面泛着铁锈味"而不是"冰冷的、坚硬的、带着铁锈味的地面"）`);
   }
+  // v1.4.108 增强："X而Y而Z"以外的双形容连环（"冰冷而坚硬，锋利而阴冷"）——
+  // 同段内两处以上成对形容也是修饰脸面
+  const pairHits = s.match(/[\u4e00-\u9fff]{2}而[\u4e00-\u9fff]{2}的?[\u4e00-\u9fff]{0,4}[，。][^。]{0,12}[\u4e00-\u9fff]{2}而[\u4e00-\u9fff]{2}/g) || [];
+  if (pairHits.length >= 2) {
+    fixes.push(`成对形容连环×${pairHits.length}（如"${pairHits[0].slice(0, 20)}"）——"冰冷而坚硬"式对偶形容连用是修饰脸面，拆成单一形容或直接写事实`);
+  }
   return fixes;
 }
 
@@ -3005,6 +3250,27 @@ export function cleanAiText(text) {
   // 15) 连续"深吸一口气"/"呼出一口气"（一页内多次深呼吸是 AI 紧张戏模板），把重复的第二处及以后改为轻量动作提示不删语义
   //     保守：仅当同一句内连续出现两次（"深吸一口气，又深吸一口气"）时合并。
   s = s.replace(/(深吸一口气|呼出一口气|轻叹一声|长叹一口气)[，,]?(?:又|再次)?(?:\s*)(\1)/g, '$1');
+  // 16) v1.4.108 形容词专项：相邻重复形容（"冰冷的冰冷的手"/"苍白的苍白脸色"）→ 保留一个
+  s = s.replace(/([\u4e00-\u9fff]{2})(?:地|的)(\1)(?:地|的)/g, '$1的');
+  // 17) v1.4.108 套版修饰具体化：高置信替换表——"X的Y"模板搭配换成更具体的动作/物件描述
+  //     只处理高置信组合（保留语感，避免误伤）
+  s = s.replace(/深邃的(目光|眼神|眼眸)/g, '沉静的$1')
+    .replace(/修长的手指/g, '指节分明的手')
+    .replace(/修长的双腿/g, '长腿')
+    .replace(/清冷的嗓音/g, '淡声')
+    .replace(/凌厉的(目光|眼神)/g, '逼人的$1')
+    .replace(/难以言喻的/g, '一种说不上来的')
+    .replace(/死一般的寂静/g, '没人出声')
+    .replace(/落针可闻/g, '静得能听见钟走')
+    .replace(/如释重负地?(松了?口?气|叹了?口?气)/g, '呼了口气')
+    .replace(/无与伦比的/g, '少见的');
+  // 18) v1.4.108 定语链压缩："冰冷的锋利的刀"→"冰冷的刀"（保留第一层最有信息量的修饰）
+  //     只压缩 ≥3 连"的"字链，双"的"留给真人语感
+  for (let i = 0; i < 2; i++) {
+    const before = s;
+    s = s.replace(/([\u4e00-\u9fff]{1,4})的[\u4e00-\u9fff]{1,4}的([\u4e00-\u9fff]{1,4}的[\u4e00-\u9fff]{1,4}(?:的[\u4e00-\u9fff]{1,4})?)/g, '$1的$2');
+    if (s === before) break;
+  }
   return s;
 }
 
@@ -3020,7 +3286,16 @@ export function blacklistFlagWords(hits, textLen = 0) {
       return density >= 2;
     }
     return true;
-  }).map((h) => h.word);
+  }).map((h) => {
+    // 检测器 word 可能是长说明句（如"定语链×3（如…）——单句堆三层…"），
+    // 黑名单展示区只留短标签：取"（"或"×N（"前的词头
+    const w = String(h.word);
+    if (w.length > 24) {
+      const cut = w.split(/[（(]/)[0].replace(/×\d+$/, '');
+      return cut.length >= 2 && cut.length <= 24 ? cut : w.slice(0, 24);
+    }
+    return w;
+  });
 }
 
 // 惩罚分只对"高频复用"的词计分；偶尔出现的修饰词不加罚

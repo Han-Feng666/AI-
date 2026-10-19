@@ -1,5 +1,5 @@
 import { db } from './db.js';
-import { getNovel, getCharacters, getRelationships, getChapters, getChapter, getMaxChapterIndex, scanAiPatterns, scanAiPunctuation } from './lib.js';
+import { getNovel, getCharacters, getRelationships, getChapters, getChapter, getMaxChapterIndex, scanAiPatterns, scanAiPunctuation, scanAdjDensity } from './lib.js';
 import { getQualityStats } from './db.js';
 import { getOverdueForeshadowStats } from './memory.js';
 import { getActiveJobByNovel } from './jobs.js';
@@ -352,6 +352,21 @@ export const toolRegistry = {
           const recent = calc(rows.slice(0, 10));
           const older = calc(rows.slice(10));
           aiTrend = { recent_avg_hits: recent, older_avg_hits: older, note: recent > older * 1.3 && recent > 5 ? '近期章节 AI 味命中率明显上升，建议检查最近使用的文风样本或调高自动润色强度' : '近期 AI 味稳定' };
+          // 形容词趋势（v1.4.108）：近 10 章 vs 更早章节的形容词密度
+          const adjD = (list) => {
+            let n = 0, len = 0;
+            for (const r of list) {
+              const c = String(r.content);
+              len += c.length;
+              n += (scanAdjDensity(c) || []).reduce((s, h) => s + (h.count || 0), 0);
+            }
+            return len > 0 ? Math.round((n / len) * 1000 * 10) / 10 : 0;
+          };
+          aiTrend.adj_density_recent_per_k = adjD(rows.slice(0, 10));
+          aiTrend.adj_density_older_per_k = adjD(rows.slice(10));
+          if (aiTrend.adj_density_recent_per_k > aiTrend.adj_density_older_per_k * 1.3 && aiTrend.adj_density_recent_per_k > 8) {
+            aiTrend.note += `；形容词密度上升（近 10 章 ${aiTrend.adj_density_recent_per_k}/千字），建议做形容词瘦身`;
+          }
         }
       } catch { /* 趋势计算失败不影响巡检主体 */ }
       return {
@@ -536,11 +551,24 @@ export const toolRegistry = {
         const recent = written.slice(-5);
         let hits = 0;
         let punctHits = 0;
+        const adjBreakdown = {};
         for (const c of recent) {
-          hits += (scanAiPatterns(String(c.content)) || []).length;
+          const chHits = scanAiPatterns(String(c.content)) || [];
+          hits += chHits.length;
           punctHits += (scanAiPunctuation(String(c.content)) || []).length;
+          // 形容词专项分类统计（v1.4.108）：识别修饰过载的重灾区
+          for (const h of chHits) {
+            const m = String(h.word).match(/形容词密度|定语链|套版修饰|"是……的"|"地"字状语|"X而Y"|"又X又Y"|"感到\+修饰"|三连"而"/);
+            if (m) adjBreakdown[m[0]] = (adjBreakdown[m[0]] || 0) + h.count;
+          }
         }
-        report.aiFlavor = { sampled_chapters: recent.map((c) => c.chapter_index), pattern_hits: hits, punctuation_hits: punctHits, note: hits > 20 ? '抽检命中偏多，建议对高命中章节做"去AI味润色"' : '抽检命中在正常范围' };
+        const adjTop = Object.entries(adjBreakdown).sort((a, b) => b[1] - a[1]);
+        report.aiFlavor = {
+          sampled_chapters: recent.map((c) => c.chapter_index), pattern_hits: hits, punctuation_hits: punctHits,
+          adjective_breakdown: adjTop.slice(0, 4).map(([k, v]) => `${k}×${v}`),
+          note: hits > 20 ? '抽检命中偏多，建议对高命中章节做"去AI味润色"' : '抽检命中在正常范围',
+          adj_note: adjTop.length && adjTop[0][1] >= 6 ? `形容词修饰过载明显（${adjTop[0][0]}×${adjTop[0][1]}），建议对相关章节做"形容词瘦身"润色` : undefined
+        };
       }
 
       const alerts = [];

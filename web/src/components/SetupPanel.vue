@@ -4,7 +4,7 @@ import { ElMessage } from 'element-plus';
 import { useRouter } from 'vue-router';
 import { useEditorStore } from '../stores/editor';
 import api from '../api';
-import { GENRES, PRESET_STYLES, LENGTH_CLASSES, splitGenres, planStreamPreview, readTxtFile } from '../utils/format';
+import { GENRES, HOT_GENRES, filterGenres, PRESET_STYLES, LENGTH_CLASSES, splitGenres, planStreamPreview, readTxtFile } from '../utils/format';
 import { diffLines } from 'diff';
 
 const store = useEditorStore();
@@ -118,6 +118,15 @@ const planForm = ref({
   heroineName: '',
   existingChapterContent: ''
 });
+
+// 题材搜索与热门快捷（v1.4.108）
+const genreSearch = ref('');
+const shownGenres = computed(() => filterGenres(genreSearch.value));
+const hotGenreList = computed(() => HOT_GENRES.filter((g) => GENRES.includes(g)));
+function toggleGenre(g) {
+  const cur = planForm.value.genre;
+  planForm.value.genre = cur.includes(g) ? cur.filter((x) => x !== g) : [...cur, g];
+}
 const EXISTING_MIN_LEN = 200;
 const showExistingInput = ref(false);
 const styleIds = ref([]);
@@ -486,8 +495,26 @@ function closePlanDialog() {
         </el-form-item>
       </div>
       <el-form-item label="小说类型（可多选）">
+        <div class="genre-hot">
+          <span class="genre-hot-label">热门：</span>
+          <el-checkbox
+            v-for="g in hotGenreList"
+            :key="'hot-' + g"
+            :value="g"
+            :model-value="planForm.genre.includes(g)"
+            class="hot-genre-item"
+            @change="toggleGenre(g)"
+          >{{ g }}</el-checkbox>
+        </div>
+        <el-input
+          v-model="genreSearch"
+          size="small"
+          clearable
+          placeholder="搜索题材（如：年代 / 直播 / 御兽 / 赶海）"
+          class="genre-search"
+        />
         <el-checkbox-group v-model="planForm.genre" class="check-grid">
-          <el-checkbox v-for="g in GENRES" :key="g" :value="g" class="check-item">{{ g }}</el-checkbox>
+          <el-checkbox v-for="g in shownGenres" :key="g" :value="g" class="check-item">{{ g }}</el-checkbox>
         </el-checkbox-group>
       </el-form-item>
       <el-form-item label="篇幅分级">
@@ -914,6 +941,29 @@ function closePlanDialog() {
   grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
   gap: 4px 10px;
   width: 100%;
+}
+.genre-hot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 2px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
+  width: 100%;
+}
+.genre-hot-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.hot-genre-item {
+  margin-right: 10px;
+}
+.genre-search {
+  max-width: 320px;
+  margin-bottom: 8px;
+  display: block;
 }
 .check-item { margin-right: 0; min-width: 0; }
 .check-item :deep(.el-checkbox__label) {

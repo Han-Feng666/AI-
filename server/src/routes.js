@@ -10,7 +10,7 @@ import {
   getKeyMoments, formatKeyMoments, addKeyMomentUnique,
   getStageMemories, formatStageMemories, upsertStageMemory,
   getCharacterProfiles, upsertCharacterProfile, formatCharacterProfiles,
-  scanAiPatterns, blacklistPenalty, blacklistFlagWords, cleanAiText, scanTopicDrift,
+  scanAiPatterns, blacklistPenalty, blacklistFlagWords, cleanAiText, scanTopicDrift, scanIdeaAdjHeavy,
   scanStructureBalance, scanCrossChapterRepeats, longestDuplicateLength, findDuplicateDialogues,
   scanDialogueRatio, scanParagraphUniformity, scanChapterEndHook,
   scanTimelineContradiction, scanKinshipTitleConflict, scanSceneElementMismatch,
@@ -580,7 +580,9 @@ async function iteratePolish(config, novel, text, { onStatus, maxRounds = AI_MAX
           getStyles(parseStyleIds(novel)),
           novel.style_baseline,
           novel.style_samples,
-          round === 0 ? (opts.extraIssues || []) : lastDetect.issues,
+          round === 0
+            ? (opts.extraIssues || [])
+            : [...(lastDetect.issues || []), ...(rounds[rounds.length - 1]?.adjIssues || [])],
           flagWords,
           parseStylePresets(novel),
           opts
@@ -600,7 +602,12 @@ async function iteratePolish(config, novel, text, { onStatus, maxRounds = AI_MAX
     const hitsAfter = scanAiPatterns(current);
     blacklist = blacklistFlagWords(hitsAfter, current.length);
     const total = Math.min(100, det.score + blacklistPenalty(hitsAfter, current.length));
-    rounds.push({ round: round + 1, detectScore: det.score, blacklistPenalty: blacklistPenalty(hitsAfter, current.length), score: total, blacklist });
+    // 形容词专项：把修饰过载类命中转成定向问题清单，下一轮润色逐条处理
+    const adjIssues = hitsAfter
+      .filter((h) => /形容词密度|定语链|套版修饰|"是……的"|"地"字状语|"X而Y"|"又X又Y"|"感到\+修饰"|"地"字状语|三连"而"/.test(String(h.word)))
+      .slice(0, 4)
+      .map((h) => ({ category: '形容词过载', quote: '', problem: String(h.word), suggestion: '按提示删减修饰词，改用动作/细节/后果' }));
+    rounds.push({ round: round + 1, detectScore: det.score, blacklistPenalty: blacklistPenalty(hitsAfter, current.length), score: total, blacklist, adjIssues: adjIssues.length });
 
     // 收敛保护：与上一轮比较，无改善即停（保留更好的上一版）
     if (prevScore != null && total >= prevScore) {
@@ -2401,6 +2408,15 @@ ${axisBlock}
         return tokens.every((tok) => genreList.some((sel) => tok.includes(sel) || sel.includes(tok)));
       };
       const before = list.length;
+      // 创意文案形容词门禁（v1.4.108）：hook/logline 是卖点句，形容词堆砌的创意
+      // 生成的正文必然修饰过载——命中即剔除并提示补齐
+      list = list.filter((it) => {
+        const blob = [it.hook, it.logline].filter(Boolean).join('。');
+        const adjHeavy = scanIdeaAdjHeavy(blob);
+        if (!adjHeavy) return true;
+        send({ type: 'status', message: `已剔除形容堆砌的创意「${it.title}」（卖点句 ${adjHeavy.count} 处修饰词，占比 ${Math.round(adjHeavy.ratio * 100)}%），可点击重新生成补齐` });
+        return false;
+      });
       list = list.filter((it) => {
         if (genreAllowed(it.genre)) return true;
         send({ type: 'status', message: `已剔除偏离所选题材的创意「${it.title}」（题材：${it.genre || '空'}），可点击重新生成补齐` });
@@ -6181,6 +6197,11 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
           // 软档位：评分未到重生成线但黑名单词已现苗头 → 定向润色替换，避免整章重生成洗掉语感
           structureFixes.push(`AI 腔词复用（${regexTotal} 分）：${bl.join('、')}——请把这些词的复用处改写为具体动作/细节描写，一词一章最多出现 1 次`);
           total = regexTotal;
+        }
+        // 形容词专项软门：密度超标但整体达标时，注入定向修饰瘦身指令（不触发整章重生成）
+        const adjHits = hits.filter((h) => /形容词密度|定语链|套版修饰|"是……的"|"地"字状语|"X而Y"|"又X又Y"|"感到\+修饰"|三连"而"/.test(String(h.word)));
+        if (adjHits.length >= 2 && problems.length === 0) {
+          structureFixes.push(`形容词密集（${adjHits.length} 类超标）：${adjHits.slice(0, 3).map((h) => String(h.word).split(/[（(]/)[0]).join('、')}——请按每段最多 2 个形容词、单句最多 1 层"的"字定语收敛，多余修饰换成动作与后果`);
         } else {
           // 正则检测通过，再做 LLM 深度检测
           // 采样策略：长文分四段均匀覆盖（前+前中+后中+后），减少中段盲区
