@@ -3,6 +3,7 @@
  * 基于 N-gram 语言模型、句子长度分布、标点频率、词频、段落节奏、情绪曲线、角色对话风格等统计特征
  */
 import { db } from './db.js';
+import { AI_BLACKLIST } from './lib.js';
 
 function splitSentences(text) {
   return String(text || '')
@@ -649,6 +650,22 @@ export function analyzeStyleStats(text) {
   // 高频 2-gram 词（DNA 摘要展示用）
   const topBigrams = topN(bigramFreq(clean), 10).map((b) => b.word);
 
+  // v1.4.109 新维度：形容词密度与 AI 词污染度（衔接形容词专项治理）
+  // 形容词/千字：文风华丽度指标；AI 黑名单词/千字：文本干净度指标
+  // 两者都来自 lib.js 已有词表，保证与正文质检同源
+  let adjCount = 0;
+  for (const w of ADJ_DENSITY_WORDS_LOCAL) {
+    let from = 0;
+    while ((from = clean.indexOf(w, from)) !== -1) { adjCount++; from += w.length; }
+  }
+  const perK = (n) => Math.round((n / Math.max(1, clean.length)) * 1000 * 10) / 10;
+  let aiWordCount = 0;
+  for (const w of AI_BLACKLIST) {
+    if (w.length < 2) continue;
+    let from = 0;
+    while ((from = clean.indexOf(w, from)) !== -1) { aiWordCount++; from += w.length; }
+  }
+
   return {
     avg_sentence_length: sentLen.avg,
     sentence_variance: sentLen.variance,
@@ -668,7 +685,26 @@ export function analyzeStyleStats(text) {
     sense_auditory_per_1k: wordPatterns.perThousand.sense_auditory,
     time_words_per_1k: wordPatterns.perThousand.time,
     cognition_words_per_1k: wordPatterns.perThousand.cognition,
+    adjectives_per_1k: perK(adjCount),
+    ai_blacklist_per_1k: perK(aiWordCount),
     top_bigrams: topBigrams
   };
 }
+
+// 形容词密度统计词表（v1.4.109）：与 lib.js scanAdjDensity 使用同源词表。
+// 这里用本地副本避免 lib.js → offline_learn → lib.js 的循环依赖风险
+// （lib.js 体积大且包含 LLM 工具函数，仅复制纯数据词表，与 scanAdjDensity 保持同步）
+const ADJ_DENSITY_WORDS_LOCAL = [
+  '深邃', '冰冷', '温暖', '沉重', '锐利', '修长', '清冷', '凌厉', '苍白', '精致',
+  '锋利', '沙哑', '低沉', '急促', '缓慢', '颤抖', '温柔', '冰凉', '滚烫', '坚硬',
+  '炽热', '压抑', '诡异', '坚毅', '冷峻', '疏离', '刺骨', '刺鼻', '刺眼', '嘈杂',
+  '拥挤', '凌乱', '单薄', '挺拔', '佝偻', '干裂', '通红', '泛白', '复杂', '莫名',
+  '森然', '狰狞', '嶙峋', '皲裂', '黝黑', '白皙', '清瘦', '憔悴', '倦怠',
+  '慵懒', '漫不经心', '若无其事', '不动声色', '小心翼翼', '如释重负', '意味深长',
+  '残酷', '孤独', '坚韧', '神秘', '漫长', '艰难', '绝望', '疯狂', '冷漠', '深沉',
+  '隐秘', '浩瀚', '渺小', '庞大', '荒凉', '破碎', '扭曲', '沸腾', '咆哮', '阴冷',
+  '潮湿', '干燥', '闷热', '灼热', '刺耳', '轰鸣', '死寂', '安静', '破旧', '崭新',
+  '陌生', '熟悉', '诡异莫测', '深不见底', '高不可攀', '遥不可及', '万籁俱寂',
+  '无处可逃', '无可挽回', '不寒而栗', '毛骨悚然'
+];
 

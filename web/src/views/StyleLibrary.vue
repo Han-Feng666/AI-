@@ -44,7 +44,17 @@ const DNA_LABELS = {
   exclaim_per_1k: '感叹号/千字',
   question_per_1k: '问号/千字',
   action_words_per_1k: '动作词/千字',
-  emotion_words_per_1k: '情绪词/千字'
+  emotion_words_per_1k: '情绪词/千字',
+  sense_visual_per_1k: '视觉词/千字',
+  sense_auditory_per_1k: '听觉词/千字',
+  time_words_per_1k: '时间词/千字',
+  cognition_words_per_1k: '认知词/千字',
+  ellipsis_per_1k: '省略号/千字',
+  paragraph_pace: '段落节奏',
+  paragraph_variance: '段落方差',
+  sentence_variance: '句长方差',
+  adjectives_per_1k: '形容词/千字',
+  ai_blacklist_per_1k: 'AI词/千字'
 };
 
 function parseDNA(s) {
@@ -353,7 +363,10 @@ onMounted(load);
             <div class="dna-label">{{ label }}</div>
           </div>
         </div>
-        <el-empty v-else description="该风格还没有风格 DNA，点击下方按钮基于原文补建" :image-size="60" />
+        <div v-if="dnaData?.ai_blacklist_per_1k > 5" class="dna-warn">
+          该风格样本本身含较多 AI 高频词（{{ dnaData.ai_blacklist_per_1k }}/千字）——它反映作者的真实用词习惯，正文学习时会保留其特色，但 AI 词堆积的段落仍会被质检拦截。
+        </div>
+        <el-empty v-else-if="!dnaData" description="该风格还没有风格 DNA，点击下方按钮基于原文补建" :image-size="60" />
         <div v-if="dnaData?.top_bigrams?.length" class="field">
           <div class="field-label">高频词</div>
           <div class="field-text">{{ dnaData.top_bigrams.join('、') }}</div>
@@ -461,6 +474,7 @@ onMounted(load);
 .dna-cell { background: #fafbff; border: 1px solid #eef0f8; border-radius: 10px; padding: 10px 8px; text-align: center; }
 .dna-val { font-size: 16px; font-weight: 700; color: #4f46e5; }
 .dna-label { font-size: 11px; color: #9ca3af; margin-top: 3px; }
+.dna-warn { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 12px; line-height: 1.6; border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
 .slice-head { display: flex; justify-content: space-between; align-items: center; margin: 20px 0 8px; }
 .retag-status { font-size: 12px; color: #4f46e5; margin-bottom: 8px; }
 .tag-filter { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }

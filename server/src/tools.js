@@ -578,6 +578,79 @@ export const toolRegistry = {
       if (report.worldSettings.total === 0) alerts.push('世界设定为空');
       return { ok: true, novel: { id: novel.id, title: novel.title }, alerts, report };
     }
+  },
+  style_match: {
+    needsAuth: false,
+    schema: {
+      type: 'function',
+      function: {
+        name: 'style_match',
+        description: '把某本书最近正文的文风 DNA 与该小说绑定的启用的目标风格 DNA 逐维对比，输出偏差最大的维度和具体调整建议。用于"这本书像不像目标风格/文风偏了哪里/怎么调"。需要小说已绑定风格库且正文至少 3 章。',
+        parameters: {
+          type: 'object',
+          properties: {
+            novel_id: { type: 'integer', description: '小说 ID' },
+            chapter_count: { type: 'integer', description: '取最近 N 章正文做样本，默认 5' }
+          },
+          required: ['novel_id']
+        }
+      }
+    },
+    executor: async ({ novel_id, chapter_count }) => {
+      const novel = getNovel(novel_id);
+      if (!novel) return { ok: false, error: '小说不存在' };
+      // 绑定检查在前：先告诉用户缺什么配置，再谈样本量。
+      // style_ids 存量数据可能是 '' 或 '3,7' 逗号串（级联清理路径），都要兼容
+      const rawStyleIds = String(novel.style_ids || '').trim();
+      const styleIds = rawStyleIds.startsWith('[')
+        ? (() => { try { return JSON.parse(rawStyleIds); } catch { return []; } })()
+        : rawStyleIds.split(',').map((x) => Number(x.trim())).filter(Boolean);
+      if (!Array.isArray(styleIds) || !styleIds.length) return { ok: false, error: '该小说未绑定风格库。先在"风格库"页面分析并绑定至少一个风格' };
+      // styles 表无 status 列：以 style_dna 是否已产出判断"学习完成"
+      const targetDnaList = styleIds
+        .map((sid) => db.prepare('SELECT id, name, style_dna FROM styles WHERE id = ? AND style_dna IS NOT NULL AND style_dna != ?').get(Number(sid), ''))
+        .filter(Boolean);
+      if (!targetDnaList.length) return { ok: false, error: '绑定的风格还没有学习完成（或风格已删除），等风格分析完成后再试' };
+
+      const n = Math.max(1, Math.min(20, Number(chapter_count) || 5));
+      const written = db.prepare("SELECT content FROM chapters WHERE novel_id = ? AND content != '' ORDER BY chapter_index DESC LIMIT ?").all(novel_id, n);
+      if (written.length < 3) return { ok: false, error: `正文不足 3 章（当前 ${written.length} 章），DNA 对比没有统计意义，先多写几章` };
+
+      const { computeStyleDNA, mergeDNA, compareDNA, buildDNAPolishInstructions } = await import('./style_dna.js');
+      const targets = targetDnaList.map((s) => ({ ...JSON.parse(s.style_dna || '{}'), _name: s.name })).filter((d) => d.avg_sentence_length != null);
+      if (!targets.length) return { ok: false, error: '绑定风格的 DNA 数据为空，请重新分析风格' };
+      const merged = targets.length === 1 ? targets[0] : mergeDNA(targets);
+      const targetName = targets.map((t) => t._name).join(' + ');
+
+      const actualText = written.reverse().map((c) => c.content).join('\n');
+      const actual = computeStyleDNA(actualText);
+      if (!actual) return { ok: false, error: '正文样本无法计算 DNA' };
+
+      const comparison = compareDNA(merged, actual);
+      const similarity = comparison.summary?.similarity ?? comparison.similarity ?? null;
+      const topDeviations = (comparison.details || [])
+        .filter((d) => d.deviation >= 20)
+        .sort((a, b) => b.deviation - a.deviation)
+        .slice(0, 5);
+
+      return {
+        ok: true,
+        novel: { id: novel.id, title: novel.title },
+        target_style: targetName,
+        sampled_chapters: n,
+        similarity,
+        verdict: similarity == null ? '无法计算相似度' : similarity >= 75 ? '文风贴合度较高，维持现状即可' : similarity >= 60 ? '文风大体接近，以下维度需要微调' : '文风偏差明显，按下列建议调整后重跑对比',
+        top_deviations: topDeviations.map((d) => ({
+          dimension: d.label,
+          target: d.target,
+          actual: d.actual,
+          deviation: d.deviation,
+          direction: d.direction,
+          suggestion: buildDNAPolishInstructions({ details: [d] }) || ''
+        })),
+        polish_instructions: buildDNAPolishInstructions(comparison) || ''
+      };
+    }
   }
 };
 

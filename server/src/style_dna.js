@@ -25,7 +25,11 @@ export const DNA_DIMS = [
   { key: 'time_words_per_1k', label: '时间过渡词/千字', weight: 0.04, unit: '', relative: true },
   { key: 'cognition_words_per_1k', label: '认知词/千字', weight: 0.04, unit: '', relative: true },
   { key: 'ellipsis_per_1k', label: '省略号/千字', weight: 0.03, unit: '', relative: false },
-  { key: 'sentence_variance', label: '句长方差', weight: 0.03, unit: '', relative: true }
+  { key: 'sentence_variance', label: '句长方差', weight: 0.03, unit: '', relative: true },
+  // v1.4.109 扩充：形容词密度（文风华丽度）与 AI 黑名单词密度（文本干净度）——
+  // 与正文质检同源，成章这两项超标时 style_deviation 直接上涨
+  { key: 'adjectives_per_1k', label: '形容词/千字', weight: 0.05, unit: '', relative: false },
+  { key: 'ai_blacklist_per_1k', label: 'AI词/千字', weight: 0.06, unit: '', relative: false }
 ];
 
 export function computeStyleDNA(text) {
@@ -114,6 +118,15 @@ export function formatDNABlock(dna) {
   if (Array.isArray(dna.top_bigrams) && dna.top_bigrams.length) {
     lines.push(`[高频词] ${dna.top_bigrams.slice(0, 8).join('、')}。`);
   }
+  // v1.4.109：修饰与干净度——目标 DNA 的形容词密度与 AI 词密度直接决定成章风格
+  const adj = Number(dna.adjectives_per_1k);
+  const aiW = Number(dna.ai_blacklist_per_1k);
+  if (Number.isFinite(adj)) {
+    lines.push(`[修饰] 形容词${adj.toFixed(1)}/千字——${adj > 14 ? '目标文风偏华丽（但正文仍须遵守每段最多2个形容词的配额）' : adj < 5 ? '目标文风白描克制，形容词能删则删' : '目标文风修饰适中'}。`);
+  }
+  if (Number.isFinite(aiW) && aiW > 0) {
+    lines.push(`[干净度] 该风格样本本身含${aiW.toFixed(1)}/千字的 AI 高频词——这是作者本人的用词习惯，正文可少量保留其特色用词，但不得模仿成串堆砌。`);
+  }
   return `【目标文风量化指标（本作风格 DNA，写作时按这些数值控制语感）】
 ${lines.join('\n')}
 写作后请自查：句子长短、对话密度、段落节奏、感官密度、标点习惯应向上述数值靠拢。`;
@@ -145,8 +158,15 @@ export function buildDNAPolishInstructions(comparison) {
     else if (d.dim === 'cognition_words_per_1k') action = direction === '偏高' ? '减少内心独白，改为行动展现' : '增加内心活动（想/回忆/意识到）';
     else if (d.dim === 'ellipsis_per_1k') action = direction === '偏高' ? '减少省略号，改为明确叙述' : '适当用省略号制造留白';
     else if (d.dim === 'sentence_variance') action = direction === '偏高' ? '句长差异过大，适当统一句式' : '长短句差异不够，增加长短交错';
+    else if (d.dim === 'adjectives_per_1k') action = direction === '偏高'
+      ? '形容词密度超标：每段最多留 2 个，删掉定语链和"X而Y"式成对形容，改用动作与后果'
+      : '适当增加画面修饰，但单句仍只留一层定语';
+    else if (d.dim === 'ai_blacklist_per_1k') action = direction === '偏高'
+      ? 'AI 高频词超标：把命中的"仿佛/眸子/嘴角勾起"类词逐个换成具体动作或白描'
+      : '';
     else action = `向目标值调整`;
+    if (!action) return null;
     return `- ${d.label}${direction}（${delta}）：${action}`;
-  });
+  }).filter(Boolean);
   return `【文风偏差修正（基于风格 DNA 对比，请按以下维度改写）】\n${lines.join('\n')}`;
 }

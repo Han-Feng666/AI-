@@ -1,6 +1,38 @@
 import { db } from './db.js';
 import { tokenize, buildTfIdf, cosineSim } from './rag.js';
 
+// 切片质量降权词表（v1.4.109）：与 lib.js scanAdjDensity/形容词专项同源的高频
+// AI 修饰词。切片库的作用是给正文当范文——套版修饰密集的片段当范文会把坏习惯
+// 传染给正文。命中过多（每千字 >8）的片在检索时降权 50%
+const SLICE_ADJ_WORDS = [
+  '深邃', '冰冷', '温暖', '沉重', '锐利', '修长', '清冷', '凌厉', '苍白', '精致',
+  '锋利', '沙哑', '低沉', '急促', '缓慢', '颤抖', '温柔', '冰凉', '滚烫', '坚硬',
+  '炽热', '压抑', '诡异', '坚毅', '冷峻', '疏离', '刺骨', '刺鼻', '刺眼', '嘈杂',
+  '凌乱', '单薄', '挺拔', '复杂', '莫名', '森然', '狰狞', '憔悴', '慵懒', '残酷',
+  '孤独', '坚韧', '神秘', '漫长', '艰难', '绝望', '疯狂', '冷漠', '深沉', '破碎'
+];
+const SLICE_AI_WORDS = [
+  '仿佛', '宛如', '犹如', '不禁', '眸子', '眸底', '眼底深处', '若有所思',
+  '嘴角勾起', '闪过一丝', '眼底闪过', '心中一惊', '心头一紧', '下意识地',
+  '不由自主地', '深深吸了?一口气', '空气仿佛', '时间仿佛', '这一刻', '下一刻'
+];
+
+// 计算"AI 味污染度"：每千字 AI 特征词命中数
+function slicePollution(text) {
+  const s = String(text || '');
+  if (s.length < 50) return 0;
+  let hits = 0;
+  for (const w of SLICE_ADJ_WORDS) {
+    let from = 0;
+    while ((from = s.indexOf(w, from)) !== -1) { hits++; from += w.length; }
+  }
+  for (const w of SLICE_AI_WORDS) {
+    let from = 0;
+    while ((from = s.indexOf(w, from)) !== -1) { hits += 2; from += w.length; }
+  }
+  return (hits / s.length) * 1000;
+}
+
 /**
  * 样本切片库 — 风格库 / 知识库共用的切片存储与检索
  * - sliceText: 按段落聚合切片，超限按 40/30/30 抽样
@@ -159,6 +191,12 @@ export function retrieveFromSlices(table, ownerIds, query, { topK = 4, maxChars 
 
   const { index, docs } = built;
   const docById = new Map(docs.map((d) => [d.id, d]));
+  // 污染度缓存：同批检索内对每片只算一次
+  const pollutionCache = new Map();
+  const pollutionOf = (id) => {
+    if (!pollutionCache.has(id)) pollutionCache.set(id, slicePollution(docById.get(id)?.row?.text || ''));
+    return pollutionCache.get(id);
+  };
 
   const scored = (rows) => {
     const idx = buildTfIdf(rows.map((r) => ({ id: r.id, text: r.text + ' ' + (r.keywords || '') })));
@@ -179,6 +217,9 @@ export function retrieveFromSlices(table, ownerIds, query, { topK = 4, maxChars 
     return idx.vectors
       .map((v) => ({ id: v.id, score: cosineSim(qVec, v.vec) }))
       .filter((s) => s.score > 0.01)
+      // 质量降权：AI 特征词密集的片段（污染度 >8/千字）相关性打五折，
+      // 让干净的范文优先被召回——范文质量直接影响正文模仿方向
+      .map((s) => ({ id: s.id, score: pollutionOf(s.id) > 8 ? s.score * 0.5 : s.score }))
       .sort((a, b) => b.score - a.score);
   };
 

@@ -8314,11 +8314,18 @@ router.post('/styles', async (req, res) => {
   const { name, notes, sourceText } = req.body || {};
   if (!name || !String(name).trim()) return res.status(400).json({ error: '请填写风格名称' });
   if (!sourceText || !String(sourceText).trim()) return res.status(400).json({ error: '请粘贴要分析的小说文本' });
+  // v1.4.109：超短文本校验（与知识库导入一致）
+  if (String(sourceText).replace(/\s/g, '').length < 300) {
+    return res.status(400).json({ error: '文本太短（不足 300 字），无法有效分析文风。请粘贴完整章节或更长的文本。' });
+  }
+  // 同名风格提示（不阻断，但让前端能提醒用户避免重复导入）
+  const dup = db.prepare('SELECT id, name FROM styles WHERE name = ?').get(String(name).trim());
   const { config, error } = requireLLM();
   if (error) return res.status(400).json({ error: error.message });
 
   const { ctrl, send, end } = startSSE(req, res);
   try {
+    if (dup) send({ type: 'status', message: `注意：已存在同名风格「${dup.name}」，本次将创建一个新的独立风格条目。` });
     const result = await runStyleAnalysisPipeline({
       config,
       ctrl,
@@ -8329,7 +8336,7 @@ router.post('/styles', async (req, res) => {
       onStatus: (message) => send({ type: 'status', message }),
       onDelta: (content) => send({ type: 'delta', content })
     });
-    return end({ type: 'done', data: { style: result.style, slices: result.sliceCount } });
+    return end({ type: 'done', data: { style: result.style, slices: result.sliceCount, duplicateName: !!dup } });
   } catch (e) {
     if (e.name === 'AbortError') return end({ type: 'aborted', message: '已停止' });
     return end({ type: 'error', message: e.message });
@@ -8356,7 +8363,19 @@ router.put('/styles/:id', (req, res) => {
 });
 
 router.delete('/styles/:id', (req, res) => {
-  db.prepare('DELETE FROM styles WHERE id = ?').run(req.params.id);
+  const s = getStyle(req.params.id);
+  if (!s) return res.status(404).json({ error: '风格不存在' });
+  // 级联清理：切片表孤儿数据 + 各小说 style_ids 里的失效引用（否则 RAG 检索扫死数据、
+  // parseStyleIds 拿到不存在 id 每次都空查）
+  db.prepare('DELETE FROM style_slices WHERE style_id = ?').run(s.id);
+  const novels = db.prepare("SELECT id, style_ids FROM novels WHERE style_ids != '' AND style_ids IS NOT NULL").all();
+  for (const n of novels) {
+    const ids = String(n.style_ids || '').split(',').filter((x) => x && Number(x) !== Number(s.id));
+    if (ids.join(',') !== String(n.style_ids)) {
+      db.prepare('UPDATE novels SET style_ids = ? WHERE id = ?').run(ids.join(','), n.id);
+    }
+  }
+  db.prepare('DELETE FROM styles WHERE id = ?').run(s.id);
   res.json({ ok: true });
 });
 
@@ -9305,6 +9324,11 @@ router.post('/knowledge/import', async (req, res) => {
   const { title, genre, author, content } = req.body || {};
   if (!content || !content.trim()) return res.status(400).json({ error: '小说内容不能为空' });
   if (!genre) return res.status(400).json({ error: '请选择小说题材' });
+  // v1.4.109：超短文本校验——不足 300 字的文本统计特征失真、切片不够，
+  // 学习产出的分析没有参考价值，直接拒绝并说明
+  if (String(content).replace(/\s/g, '').length < 300) {
+    return res.status(400).json({ error: '文本太短（不足 300 字），无法有效学习文风特征。请导入完整章节或更长的文本。' });
+  }
 
   const { ctrl, send, end } = startSSE(req, res);
   try {
@@ -9400,6 +9424,14 @@ router.delete('/knowledge/corpora/:id', (req, res) => {
   const id = Number(req.params.id);
   if (!getCorpus(id)) return res.status(404).json({ error: '知识库不存在' });
   deleteCorpus(id);
+  // 级联清理各小说 knowledge_corpus_ids 里的失效引用（v1.4.109）
+  const novels = db.prepare("SELECT id, knowledge_corpus_ids FROM novels WHERE knowledge_corpus_ids != '' AND knowledge_corpus_ids IS NOT NULL").all();
+  for (const n of novels) {
+    const ids = String(n.knowledge_corpus_ids || '').split(',').filter((x) => x && Number(x) !== id);
+    if (ids.join(',') !== String(n.knowledge_corpus_ids)) {
+      db.prepare('UPDATE novels SET knowledge_corpus_ids = ? WHERE id = ?').run(ids.join(','), n.id);
+    }
+  }
   res.json({ ok: true });
 });
 
@@ -9716,6 +9748,73 @@ router.post('/knowledge/corpora/:id/offline-learn', (req, res) => {
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
+});
+
+// 重新深入学习（v1.4.109）：连接 LLM 后，把离线学习/失败过的知识库从样本切片
+// 拼回文本，重跑 LLM 分块分析+综合，产出更精细的分析报告。复用已有切片不重建。
+router.post('/knowledge/corpora/:id/relearn', async (req, res) => {
+  const corpus = db.prepare('SELECT * FROM knowledge_corpora WHERE id = ?').get(Number(req.params.id));
+  if (!corpus) return res.status(404).json({ error: '知识库不存在' });
+  const { config, error } = requireLLM();
+  if (error) return res.status(400).json({ error: error.message });
+  const samples = db.prepare('SELECT text FROM knowledge_samples WHERE corpus_id = ? ORDER BY chunk_index').all(Number(req.params.id));
+  if (!samples.length) return res.status(400).json({ error: '该知识库没有文本样本，无法重新学习' });
+
+  const { ctrl, send, end } = startSSE(req, res);
+  try {
+    resetLimiter();
+    const fullText = samples.map((s) => s.text).join('\n');
+    const chunks = chunkWholeText(fullText);
+    updateCorpusStatus(corpus.id, 'learning');
+    send({ type: 'status', message: `重新深入学习：全文 ${fullText.length} 字，分成 ${chunks.length} 块分析…` });
+
+    const partialResults = await analyzeChunksRateLimited({
+      config,
+      ctrl,
+      chunks,
+      sse: { send },
+      buildUserMessage: (chunk, chunkIndex) => `以下是${corpus.genre || ''}题材小说《${corpus.title || '未命名'}》的第 ${chunkIndex + 1} 段文本：\n\n${chunk}`
+    });
+    if (!partialResults.length) {
+      updateCorpusStatus(corpus.id, 'failed');
+      return end({ type: 'error', message: '所有段落分析均失败，请稍后重试或检查模型状态。' });
+    }
+
+    send({ type: 'progress', progress: 75, message: '正在综合各段分析结果…' });
+    const r = await synthesizeWithRateLimit({
+      config,
+      ctrl,
+      system: FINAL_SYNTHESIS_SYSTEM,
+      user: `以下是对同一部${corpus.genre || ''}题材小说《${corpus.title || '未命名'}》不同段落的分析结果，请综合为一份完整报告：\n\n${JSON.stringify(partialResults, null, 2)}`,
+      sse: { send }
+    });
+    const parsed = extractJson(r?.content || '');
+    if (!parsed) {
+      updateCorpusStatus(corpus.id, 'failed');
+      return end({ type: 'error', message: '综合分析结果无法解析，请重试或更换模型。' });
+    }
+
+    updateCorpusStatus(corpus.id, 'learned', { analysis: JSON.stringify(parsed, null, 2), learnedAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
+    send({ type: 'progress', progress: 100, message: '重新学习完成！' });
+    end({ type: 'done', data: { corpus: getCorpus(corpus.id), analysis: parsed } });
+  } catch (e) {
+    try { updateCorpusStatus(corpus.id, 'failed'); } catch { /* 忽略 */ }
+    if (e.name === 'AbortError') return end({ type: 'aborted', message: '已停止' });
+    end({ type: 'error', message: e.message });
+  }
+});
+
+// 知识库分析导出（v1.4.109）：下载学习报告 JSON，供备份/迁移/在别的机器导入
+router.get('/knowledge/corpora/:id/export', (req, res) => {
+  const corpus = db.prepare('SELECT id, title, genre, author, analysis, total_words, status, learned_at FROM knowledge_corpora WHERE id = ?').get(Number(req.params.id));
+  if (!corpus) return res.status(404).json({ error: '知识库不存在' });
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="knowledge-${corpus.id}.json"`);
+  res.json({
+    exported_at: new Date().toISOString(),
+    version: 1,
+    corpus
+  });
 });
 
 // 本地对话（管家离线模式）

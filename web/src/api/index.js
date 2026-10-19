@@ -318,6 +318,8 @@ export const api = {
   retagKnowledge: (id, handlers) => streamRequest(`/knowledge/corpora/${id}/retag`, {}, handlers),
   deleteKnowledge: (id) => http.delete(`/knowledge/corpora/${id}`),
   listKnowledgeByGenres: (genres) => http.get('/knowledge/by-genres', { params: { genres } }),
+  relearnKnowledge: (id, handlers) => streamRequest(`/knowledge/corpora/${id}/relearn`, {}, handlers),
+  exportKnowledgeUrl: (id) => `${http.defaults.baseURL}/knowledge/corpora/${id}/export`,
 
   // 番茄小说批量导入
   parseFanqieInputs: (inputs) => http.post('/import/fanqie/parse', { inputs }, { timeout: 120000 }),

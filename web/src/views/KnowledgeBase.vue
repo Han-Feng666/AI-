@@ -133,6 +133,71 @@ function statusLabel(s) {
   return { learned: '已学习', learning: '学习中', pending: '待学习', failed: '学习失败' }[s] || s;
 }
 
+// v1.4.109：重新深入学习——把已有样本切片拼回文本，重跑 LLM 精细分析。
+// 适合两类场景：离线学习的库想在连上模型后升级为精细分析；之前 LLM 学习失败的库重试
+const relearning = ref(false);
+const relearnStatus = ref('');
+async function relearnCorpus() {
+  if (!current.value) return;
+  const c = current.value;
+  try {
+    await ElMessageBox.confirm(
+      `对「${c.title}」重新深入学习？将用 AI 模型重新分析全部样本切片（约 1-3 分钟），学习期间知识库暂时不可用于正文参考。`,
+      '重新深入学习',
+      { type: 'info', confirmButtonText: '开始学习' }
+    );
+  } catch { return; }
+  relearning.value = true;
+  relearnStatus.value = '准备中…';
+  try {
+    await api.relearnKnowledge(c.id, {
+      onStatus: (m) => { relearnStatus.value = m; },
+      onProgress: (p, m) => { relearnStatus.value = m || `${p}%`; }
+    });
+    ElMessage.success('重新学习完成');
+    detailOpen.value = false;
+    await load();
+  } catch (e) {
+    ElMessage.error(e.message || '重新学习失败');
+  } finally {
+    relearning.value = false;
+    relearnStatus.value = '';
+  }
+}
+
+// v1.4.109：导出学习报告 JSON
+function exportCorpus() {
+  if (!current.value) return;
+  window.open(api.exportKnowledgeUrl(current.value.id), '_blank');
+}
+
+// v1.4.109：离线快速学习（规则引擎+统计，不依赖 LLM；未连模型时的兜底入口）
+const offlineLearningId = ref(0);
+async function offlineLearn(c) {
+  try {
+    await ElMessageBox.confirm(
+      `对「${c.title}」离线学习？将用本地统计引擎分析文风特征（无需 AI 模型，秒级完成），分析精细度低于 AI 学习。`,
+      '离线学习',
+      { type: 'info', confirmButtonText: '开始' }
+    );
+  } catch { return; }
+  offlineLearningId.value = c.id;
+  try {
+    const res = await api.offlineLearnCorpus(c.id);
+    ElMessage.success('离线学习完成');
+    const idx = corpora.value.findIndex((x) => x.id === c.id);
+    if (idx >= 0) corpora.value[idx] = { ...corpora.value[idx], status: 'learned', learned_at: new Date().toISOString(), analysis: res.analysis };
+    if (current.value?.id === c.id) {
+      current.value = { ...current.value, status: 'learned' };
+      currentAnalysis.value = res.analysis;
+    }
+  } catch (e) {
+    ElMessage.error(e.message || '离线学习失败');
+  } finally {
+    offlineLearningId.value = 0;
+  }
+}
+
 const analysisFields = [
   ['writing_style', '文笔风格'],
   ['plot_patterns', '剧情套路'],
@@ -157,7 +222,7 @@ async function loadSlices(corpusId) {
   try {
     const r = await api.getKnowledgeSlices(corpusId, activeTag.value || undefined);
     slices.value = r.slices || [];
-    tagStats.value = r.tag_stats || [];
+    tagStats.value = r.distribution || [];
   } catch (e) {
     ElMessage.error(e.message);
   } finally {
@@ -263,6 +328,9 @@ onMounted(load);
         <div class="card-foot">
           <span class="card-time">{{ formatDate(c.learned_at || c.created_at) }}</span>
           <span class="card-ops" @click.stop>
+            <el-tooltip content="离线快速学习（不依赖 AI 模型，统计规则分析，适合未配置模型时使用）" placement="top">
+              <el-icon class="op" @click="offlineLearn(c)"><Cpu /></el-icon>
+            </el-tooltip>
             <el-icon class="op danger" @click="removeCorpus(c)"><Delete /></el-icon>
           </span>
         </div>
@@ -354,10 +422,17 @@ onMounted(load);
           <el-button size="small" type="primary" plain @click="openSlices(current)">
             <el-icon style="margin-right:4px"><DataAnalysis /></el-icon>场景切片与分布
           </el-button>
+          <el-button size="small" type="success" plain :loading="relearning" @click="relearnCorpus">
+            <el-icon v-if="!relearning" style="margin-right:4px"><MagicStick /></el-icon>重新深入学习
+          </el-button>
+          <el-button size="small" plain @click="exportCorpus">
+            <el-icon style="margin-right:4px"><Download /></el-icon>导出报告
+          </el-button>
           <el-button size="small" type="danger" plain @click="removeCorpus(current)">
             <el-icon style="margin-right:4px"><Delete /></el-icon>删除知识库
           </el-button>
         </div>
+        <div v-if="relearning" class="retag-status">{{ relearnStatus || '学习中…' }}</div>
       </div>
     </el-drawer>
 

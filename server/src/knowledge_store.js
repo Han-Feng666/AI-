@@ -33,6 +33,9 @@ export function listCorpora(genre) {
 }
 
 export function deleteCorpus(id) {
+  // 级联清理样本切片：只删 corpora 行会留下孤儿 samples，
+  // 之后 getCorpusTagStats/retrieveFromSlices 按 corpus_id 检索会扫到死数据
+  db.prepare('DELETE FROM knowledge_samples WHERE corpus_id = ?').run(id);
   db.prepare('DELETE FROM knowledge_corpora WHERE id = ?').run(id);
 }
 
@@ -111,8 +114,9 @@ export function getKnowledgeByGenres(genres, limit = 3) {
 /**
  * 组装知识注入块（供方案生成/章节生成 prompt 使用）
  * 输出具体可操作的写作规则，而非抽象分析
+ * v1.4.109：加 maxChars 上限——多库同时注入时全量 analysis 会撑爆上下文
  */
-export function formatKnowledgeBlock(corporaIds) {
+export function formatKnowledgeBlock(corporaIds, maxChars = 4000) {
   if (!corporaIds || !corporaIds.length) return '';
   const ids = Array.isArray(corporaIds) ? corporaIds : String(corporaIds).split(',').filter(Boolean);
   if (!ids.length) return '';
@@ -125,8 +129,12 @@ export function formatKnowledgeBlock(corporaIds) {
     let analysis = r.analysis || '';
     let examples = '';
     try {
-      const parsed = JSON.parse(analysis);
-      if (parsed && typeof parsed.object === 'object') analysis = parsed = parsed.object;
+      let parsed = JSON.parse(analysis);
+      // 兼容 {"object": {...}} 包装结构；注意 typeof null === 'object'，
+      // 必须显式排除 null，否则 parsed 被置 null 后所有字段读取失败
+      if (parsed && typeof parsed === 'object' && parsed.object && typeof parsed.object === 'object') {
+        parsed = parsed.object;
+      }
       if (parsed && typeof parsed === 'object') {
         const parts = [];
         if (parsed.writing_style) parts.push(`文笔：${parsed.writing_style}`);
@@ -143,17 +151,40 @@ export function formatKnowledgeBlock(corporaIds) {
     } catch { /* analysis 本身就是纯文本 */ }
     return `【参考作品 ${i+1}】《${r.title}》（${r.genre}）\n${analysis}${examples ? '\n' + examples : ''}`;
   });
-  return `\n\n【学习库：参考作品写作经验（模仿其写法，禁止照搬人物/情节）】\n${blocks.join('\n\n')}`;
+  // v1.4.109：总长上限控制——按库顺序逐个装入，超出 maxChars 的库截断尾块
+  const out = [];
+  let total = 0;
+  for (const block of blocks) {
+    const room = maxChars - total;
+    if (room <= 0) break;
+    out.push(block.length > room ? block.slice(0, room) + '…' : block);
+    total += Math.min(block.length, room);
+  }
+  return `\n\n【学习库：参考作品写作经验（模仿其写法，禁止照搬人物/情节）】\n${out.join('\n\n')}`;
 }
 
 /**
  * 获取知识库样本片段（供文风样本注入的回退路径）：按顺序填充至 maxChars
+ * v1.4.109：支持 query 关键词加权——按样本 keywords 字段命中数降序取样，
+ * 让回退注入也带上场景相关性（原来是纯顺序取样，命中场景与本章无关）
  */
-export function getSampleSnippets(corpusId, maxChars = 6000) {
+export function getSampleSnippets(corpusId, maxChars = 6000, query = '') {
   const rows = getSamples(corpusId);
   if (!rows.length) return '';
+  const kw = String(query || '').replace(/\s+/g, ' ').split(' ').filter((w) => w.length >= 2);
+  let ordered = rows;
+  if (kw.length) {
+    const scored = rows.map((r) => {
+      const blob = r.text + ' ' + (r.keywords || '');
+      let hits = 0;
+      for (const w of kw) { let from = 0; while ((from = blob.indexOf(w, from)) !== -1) { hits++; from += w.length; } }
+      return { r, hits };
+    });
+    scored.sort((a, b) => b.hits - a.hits);
+    if (scored[0].hits > 0) ordered = scored.map((s) => s.r);
+  }
   let result = '';
-  for (const r of rows) {
+  for (const r of ordered) {
     if (result.length >= maxChars) break;
     const t = String(r.text || '');
     result += t.slice(0, maxChars - result.length) + '\n\n';
@@ -163,6 +194,8 @@ export function getSampleSnippets(corpusId, maxChars = 6000) {
 
 /**
  * 知识库场景标签分布统计（详情页展示用）
+ * v1.4.109：返回降序数组 [{tag, count}]，前端直接按序渲染；
+ * （此前曾误改为对象形态导致前端 tagStats.length 判断失效、分布块永不显示）
  */
 export function getCorpusTagStats(corpusId) {
   const rows = db.prepare('SELECT scene_tags FROM knowledge_samples WHERE corpus_id = ?').all(corpusId);
@@ -175,7 +208,10 @@ export function getCorpusTagStats(corpusId) {
       for (const t of tags) stats[t] = (stats[t] || 0) + 1;
     } catch { /* 忽略损坏数据 */ }
   }
-  return { total: rows.length, tagged, distribution: stats };
+  const distribution = Object.entries(stats)
+    .sort((a, b) => b[1] - a[1])
+    .map(([tag, count]) => ({ tag, count }));
+  return { total: rows.length, tagged, distribution };
 }
 
 /**

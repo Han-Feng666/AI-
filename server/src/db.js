@@ -689,6 +689,22 @@ CREATE INDEX IF NOT EXISTS idx_quality_metrics_novel ON quality_metrics(novel_id
 ensureColumn('novels', 'plan_extras', "plan_extras TEXT DEFAULT ''");
 ensureColumn('chapters', 'intensity', "intensity INTEGER DEFAULT 0");
 
+// v1.4.109：启动时恢复卡死的任务状态。进程崩溃/强杀会让 learning 状态永久滞留，
+// 用户界面上永远转圈。启动时把超过 1 天的 learning/importing 状态标记为 failed，
+// 让用户可以重新学习或重试
+try {
+  const stuckCorpora = db.prepare(
+    "UPDATE knowledge_corpora SET status = 'failed', updated_at = datetime('now','localtime') WHERE status = 'learning' AND updated_at < datetime('now','-1 day','localtime')"
+  ).run();
+  if (stuckCorpora.changes > 0) console.log(`[db] 恢复 ${stuckCorpora.changes} 个滞留的学习任务为失败状态`);
+  const stuckJobs = db.prepare(
+    "UPDATE import_jobs SET status = 'failed', error = '任务因程序重启中断，请重试', updated_at = datetime('now','localtime') WHERE status IN ('running','pending') AND updated_at < datetime('now','-1 day','localtime')"
+  ).run();
+  if (stuckJobs.changes > 0) console.log(`[db] 恢复 ${stuckJobs.changes} 个滞留的导入任务为失败状态`);
+} catch (e) {
+  console.log('[db] 滞留任务恢复跳过：', e.message);
+}
+
 function saveQualityMetric(novelId, chapterIndex, m = {}) {
   db.prepare(`
     INSERT INTO quality_metrics (novel_id, chapter_index, hook_ok, dialog_ratio, junction_ok, rewrite_count, duration_ms, wq_score)
