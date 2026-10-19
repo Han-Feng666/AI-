@@ -142,6 +142,7 @@ function newRequestId() {
 // 客户端兜底上限（30 分钟）：服务端有心跳+过期机制，这里防任何未知形态的僵尸轮询
 const IDEA_POLL_MAX_MS = 30 * 60 * 1000;
 let recoveryStartTs = 0;
+let pollFailCount = 0; // 网络抖动重试计数：连续 5 次失败才放弃，单次失败直接放弃会误杀恢复
 function pollIdeaRun(requestId) {
   if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
   if (!recoveryStartTs) recoveryStartTs = Date.now();
@@ -156,6 +157,9 @@ function pollIdeaRun(requestId) {
     return;
   }
   api.getIdeaRun(requestId).then((run) => {
+    // 归属校验：用户已点"重新生成"（activeRequestId 变更）后，旧轮询的结果作废，防止覆盖新批次
+    if (activeRequestId !== requestId) return;
+    pollFailCount = 0;
     if (!run || run.status === 'running') {
       recoveryTimer = setTimeout(() => pollIdeaRun(requestId), 4000);
       return;
@@ -167,6 +171,10 @@ function pollIdeaRun(requestId) {
       applyIdeas(run.ideas);
       statusText.value = '';
       ElMessage.success('已恢复断线前生成的创意');
+    } else if (run.status === 'done') {
+      // done 但空结果：不恢复任何东西，也要把状态文案清掉，避免卡在"恢复中"
+      statusText.value = '';
+      ElMessage.info('上次生成没有产出创意，请重新生成');
     } else if (run.status === 'error') {
       statusText.value = '';
       ElMessage.error(run.error || '上次灵感生成失败，请重新生成');
@@ -175,11 +183,22 @@ function pollIdeaRun(requestId) {
       ElMessage.info('上次灵感生成已停止，可重新生成');
     }
     generating.value = false;
-  }).catch(() => {
-    // 404：记录已过期或从未生成，清掉本地标记即可
-    try { localStorage.removeItem(IDEA_RUN_KEY); } catch { /* ignore */ }
-    activeRequestId = '';
-    generating.value = false;
+  }).catch((e) => {
+    if (activeRequestId !== requestId) return;
+    const isGone = /没有找到|不存在/.test(e?.message || '');
+    pollFailCount++;
+    // 404（记录过期/从未生成）或连续 5 次网络失败：放弃恢复；普通网络抖动继续重试
+    if (isGone || pollFailCount >= 5) {
+      pollFailCount = 0;
+      try { localStorage.removeItem(IDEA_RUN_KEY); } catch { /* ignore */ }
+      activeRequestId = '';
+      recoveryStartTs = 0;
+      generating.value = false;
+      statusText.value = '';
+      if (!isGone) ElMessage.error('恢复生成结果失败，请重新生成');
+      return;
+    }
+    recoveryTimer = setTimeout(() => pollIdeaRun(requestId), 4000);
   });
 }
 
@@ -228,12 +247,16 @@ async function loadStyleLibrary() {
 async function generate() {
   if (!genres.value.length) return ElMessage.warning('请至少选择一个小说题材');
   if (generating.value) return;
+  // 新一轮生成前终止旧恢复轮询：不清的话旧 timer 仍会拿旧 requestId 覆盖新批次
+  if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+  pollFailCount = 0;
   generating.value = true;
   statusText.value = '';
   // 失败保留旧创意：生成失败/断线时旧结果仍在界面上，用户可直接重试
   const requestId = newRequestId();
   activeRequestId = requestId;
   recoveryStartTs = 0; // 新一轮生成：轮询超时计时从零开始
+  let recovering = false; // 断线进入恢复轮询时置 true：finally 不复位，轮询负责收尾
   try {
     const data = await api.generateIdeas({
       genres: genres.value,
@@ -259,14 +282,33 @@ async function generate() {
     // 连接中断（断网/刷新）：后端 detachOnClose 模式下任务继续跑，启动轮询取回结果
     const isDisconnect = /网络请求失败|连接中断|请求超时/.test(e.message || '');
     if (isDisconnect && activeRequestId) {
+      recovering = true;
       statusText.value = '连接中断，正在后台恢复本次生成结果…';
       pollIdeaRun(activeRequestId);
       return;
     }
     ElMessage.error(e.message);
   } finally {
-    generating.value = false;
+    // 恢复轮询期间保持 generating=true（按钮禁用/停止可见），由 pollIdeaRun 收尾复位
+    if (!recovering) generating.value = false;
   }
+}
+
+// 手动停止：通知后端中止该次生成（产物标记"已停止"），本地立即回到可操作状态
+async function stopGeneration() {
+  const rid = activeRequestId;
+  if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+  if (rid) {
+    try { await api.abortIdeaRun(rid); } catch { /* 后端已结束/404 时忽略 */ }
+    if (activeRequestId === rid) {
+      try { localStorage.removeItem(IDEA_RUN_KEY); } catch { /* ignore */ }
+      activeRequestId = '';
+    }
+  }
+  generating.value = false;
+  statusText.value = '';
+  recoveryStartTs = 0;
+  pollFailCount = 0;
 }
 
 // 选中创意后：询问是否需要调整，再决定直接生成方案还是先进调整
@@ -320,7 +362,10 @@ async function confirmAdjust() {
       protagonist2: orig.protagonist2 || null,
       selling_point: orig.selling_point,
       outline_H5: orig.outline_H5,
-      potential_risk: orig.potential_risk
+      potential_risk: orig.potential_risk,
+      // 题材适配字段必须透传，否则调整后建书丢失时代背景/叙事引擎
+      world_stage: orig.world_stage || null,
+      story_engine: orig.story_engine || null
     };
     const concept = (adjustForm.value.concept.trim() || formatIdeaAsConcept(idea)) + lockedConceptSuffix(idea);
     adjustOpen.value = false;
@@ -525,10 +570,13 @@ onBeforeUnmount(() => {
             </el-radio-group>
             <span class="count-hint">数量越多，单个创意的细节越薄</span>
           </div>
-          <div v-if="generating" class="idea-progress">
-            <el-progress :percentage="99" :stroke-width="6" :show-text="false" :indeterminate="true" :duration="3" />
-            <span class="idea-progress-text">{{ statusText || 'AI 正在构思创意…' }}</span>
-          </div>
+           <div v-if="generating" class="idea-progress">
+             <el-progress :percentage="99" :stroke-width="6" :show-text="false" :indeterminate="true" :duration="3" />
+             <span class="idea-progress-text">{{ statusText || 'AI 正在构思创意…' }}</span>
+             <el-button size="small" type="danger" plain @click="stopGeneration" style="margin-left: 12px">
+               停止生成
+             </el-button>
+           </div>
           <div v-else-if="statusText" class="idea-status">{{ statusText }}</div>
         </el-form-item>
       </el-form>

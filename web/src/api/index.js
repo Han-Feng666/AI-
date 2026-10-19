@@ -35,7 +35,7 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
       signal: ctrl.signal
     });
   } catch (e) {
-    if (e.name === 'AbortError') throw new Error('已停止');
+    if (e.name === 'AbortError') throw new Error(idleAborted ? '请求超时，请重试' : '已停止');
     throw new Error('网络请求失败，请检查后端服务是否运行');
   }
 
@@ -96,7 +96,23 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
           else if (onEvent) onEvent(obj);
         }
       }
+      // 尾行 flush：最后一帧若以无换行的残余字节结束，这里补一次解析，防止丢帧
+      const tail = buffer.trim();
+      if (tail.startsWith('data:')) {
+        try {
+          const obj = JSON.parse(tail.slice(5).trim());
+          if (obj.type === 'done') { doneReceived = true; return obj.data; }
+          if (obj.type === 'status' && onStatus) onStatus(obj.message);
+          else if (obj.type === 'delta' && onDelta) onDelta(obj.content);
+          else if (obj.type === 'progress' && onProgress) onProgress(obj.progress, obj.message);
+          else if (obj.type === 'error' && onError) { onError(obj.message); errorReceived = true; }
+          else if (obj.type === 'reset' && onReset) onReset();
+          else if (obj.type === 'aborted') throw new Error('已停止');
+          else if (onEvent) onEvent(obj);
+        } catch { /* 残余字节不完整，忽略 */ }
+      }
       if (!doneReceived) {
+        if (ctrl.signal.aborted) throw new Error(idleAborted ? '请求超时，请重试' : '已停止');
         if (errorReceived) return;
         throw new Error('连接中断');
       }
@@ -106,7 +122,13 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
   };
 
   const promise = parse();
-  promise.abort = () => { clearTimeout(timer); try { reader.cancel(); } catch { /* ignore */ } ctrl.abort(); };
+  promise.abort = () => {
+    clearTimeout(timer);
+    // 先 abort 再 cancel：顺序颠倒会让挂起的 read() 以 done 正常返回，
+    // 导致停止被误报为"连接中断"（editor 多处按 message==='已停止' 判定）
+    ctrl.abort();
+    try { reader.cancel(); } catch { /* ignore */ }
+  };
   return promise;
 }
 
@@ -248,8 +270,9 @@ export const api = {
   generateIdeas: (data, handlers) => streamRequest('/ideas', data, handlers),
   // 断线续跑：凭 requestId 查询灵感生成运行状态与结果
   getIdeaRun: (requestId) => http.get(`/ideas/result/${encodeURIComponent(requestId)}`),
+  abortIdeaRun: (requestId) => http.post(`/ideas/abort/${encodeURIComponent(requestId)}`),
   // 定制面板：AI 按题材/风格为「主角信息/剧情走向」字段生成候选建议
-  getIdeaSuggestions: (data) => http.post('/ideas/suggestions', data),
+  getIdeaSuggestions: (data) => http.post('/ideas/suggestions', data, { timeout: 180000 }),
 
   // 设置
   getSettings: () => http.get('/settings'),

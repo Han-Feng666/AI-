@@ -47,15 +47,23 @@ function startJobStream() {
     } catch { /* ignore */ }
   });
   jobStream.onerror = () => {
-    // SSE 断开重连失败兜底 — 退回轮询
-    streamFailCount++;
+    // SSE 断开：退避重连（2s/5s/10s），3 次失败后放弃 SSE 改用轮询兜底
     try { jobStream.close(); } catch { /* ignore */ }
     jobStream = null;
-    if (streamFailCount <= 3 && !jobsTimer) {
+    streamFailCount++;
+    if (streamFailCount <= 3) {
+      const delay = [2000, 5000, 10000][streamFailCount - 1] || 10000;
+      setTimeout(() => {
+        // 重连期间（或已卸载）不再重复建立
+        if (jobStream || unmounted) return;
+        startJobStream();
+      }, delay);
+    } else if (!jobsTimer) {
       jobsTimer = setInterval(pollJobs, 4000);
     }
   };
 }
+let unmounted = false;
 function jobLabel(nid) {
   const j = activeJobs.value[nid];
   if (!j) return '';
@@ -277,7 +285,7 @@ async function removeNovel(novel) {
 
 onMounted(() => { load(); pollJobs(); startJobStream(); loadStyleLibrary(); });
 watch(() => form.value.genre, () => loadKnowledgeForGenres(), { deep: true });
-onBeforeUnmount(() => { if (jobsTimer) clearInterval(jobsTimer); if (jobStream) { try { jobStream.close(); } catch {} jobStream = null; } });
+onBeforeUnmount(() => { unmounted = true; if (jobsTimer) clearInterval(jobsTimer); if (jobStream) { try { jobStream.close(); } catch {} jobStream = null; } });
 </script>
 
 <template>

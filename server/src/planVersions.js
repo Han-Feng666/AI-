@@ -38,6 +38,16 @@ export function saveVersion(novelId, snapshot, kind = 'revise', feedback = '') {
   const vno = nextVersionNo(novelId);
   const info = db.prepare('INSERT INTO plan_versions (novel_id, version_no, snapshot, kind, feedback) VALUES (?, ?, ?, ?, ?)')
     .run(novelId, vno, JSON.stringify(snapshot), kind, feedback);
+  // 每本书只保留最近 20 版（每版全量快照 50-200KB，防止 plan_versions 无限膨胀）
+  try {
+    const old = db.prepare(
+      'SELECT id FROM plan_versions WHERE novel_id = ? ORDER BY version_no DESC LIMIT -1 OFFSET 20'
+    ).all(novelId);
+    if (old.length) {
+      const del = db.prepare('DELETE FROM plan_versions WHERE id = ?');
+      for (const row of old) del.run(row.id);
+    }
+  } catch { /* 清理失败不阻塞保存 */ }
   return db.prepare('SELECT * FROM plan_versions WHERE id = ?').get(info.lastInsertRowid);
 }
 

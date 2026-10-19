@@ -13,6 +13,7 @@ export function registerTranslator(fn) { translator = fn; }
 
 // 最近结束会话环（前端连接晚于 chat() 完成时能拿到已有内容）
 const MAX_HISTORY = 30;
+const MAX_TEXT_PER_SESSION = 40000; // 单会话思考文本上限（保留尾部），与前端 capText 对齐
 const history = [];          // 已结束会话（新→旧）
 const active = new Map();     // id -> 会话（进行中，可并发多个）
 let lastStarted = null;       // 最近开启的会话（snapshot 默认展示）
@@ -83,6 +84,11 @@ export function pushThinking(text, sid) {
   const s = active.get(sid);
   if (!s) return; // 会话已结束或未知：迟到增量丢弃，防串台
   s.text += text;
+  // 服务端文本上限：与前端 thinking store 同款 4 万字 tail 截断。推理模型单次
+  // reasoning 可达数十至数百 KB，30 条 history 常驻会撑爆内存并让 SSE 帧膨胀
+  if (s.text.length > MAX_TEXT_PER_SESSION) {
+    s.text = s.text.slice(-MAX_TEXT_PER_SESSION);
+  }
   s.updatedAt = Date.now();
   broadcast({ type: 'think_delta', id: sid, text });
 }
@@ -131,10 +137,19 @@ export function thinkingStreamHandler(req, res) {
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive'
   });
-  const write = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+  let closed = false;
+  const write = (obj) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { closed = true; }
+  };
   write(getSnapshot());
   const unsub = subscribe((ev) => write(ev));
-  req.on('close', () => unsub());
+  // 15s 心跳注释：防中间代理空闲掐断连接（EventSource 断线会自动重连，但快照间隙丢状态）
+  const ka = setInterval(() => {
+    if (closed || res.writableEnded || res.destroyed) { clearInterval(ka); return; }
+    try { res.write(`:keepalive\n\n`); } catch { closed = true; clearInterval(ka); }
+  }, 15000);
+  req.on('close', () => { closed = true; clearInterval(ka); unsub(); });
 }
 
 function subscribe(fn) {

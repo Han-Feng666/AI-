@@ -59,6 +59,17 @@ function startBackend() {
   return new Promise((resolve, reject) => {
     // 后端日志写入 userData/server.log，便于排查启动失败
     const logFile = path.join(app.getPath('userData'), 'server.log');
+    // 启动时轮转：超过 4MB 只保留末尾 512KB，防止长期使用无限增长
+    try {
+      const st = fs.statSync(logFile);
+      if (st.size > 4 * 1024 * 1024) {
+        const buf = Buffer.alloc(512 * 1024);
+        const rfd = fs.openSync(logFile, 'r');
+        fs.readSync(rfd, buf, 0, buf.length, st.size - buf.length);
+        fs.closeSync(rfd);
+        fs.writeFileSync(logFile, `--- [轮转 ${new Date().toISOString()}] 旧日志已截断，保留末尾 512KB ---\n` + buf.toString('utf8'));
+      }
+    } catch { /* 文件不存在等情况直接跳过 */ }
     let logFd = null;
     try {
       logFd = fs.openSync(logFile, 'a');
@@ -175,8 +186,29 @@ function createWindow() {
 
   // 渲染诊断：页面加载失败时给出明确提示（避免静默白屏）
   const renderLog = path.join(app.getPath('userData'), 'render.log');
+  // 渲染日志轮转：超过 2MB 截断只保留末尾 200KB（console-message 每条同步 IO，不能无限增长）
+  let renderLogBytes = 0;
+  try {
+    const st = fs.statSync(renderLog);
+    renderLogBytes = st.size;
+    if (st.size > 2 * 1024 * 1024) {
+      const tail = fs.readFileSync(renderLog).slice(-200 * 1024).toString('utf8');
+      fs.writeFileSync(renderLog, `--- [轮转 ${new Date().toISOString()}] ---\n` + tail);
+      renderLogBytes = 200 * 1024;
+    }
+  } catch { /* 文件不存在等情况直接跳过 */ }
   mainWindow.webContents.on('console-message', (event) => {
-    try { fs.appendFileSync(renderLog, `[${event.level}] ${event.message} (${event.sourceId}:${event.lineNumber})\n`); } catch {}
+    try {
+      const line = `[${event.level}] ${event.message} (${event.sourceId}:${event.lineNumber})\n`;
+      renderLogBytes += Buffer.byteLength(line);
+      fs.appendFileSync(renderLog, line);
+      // 内存计数超阈值即截断，避免每次写日志都 stat 文件
+      if (renderLogBytes > 2 * 1024 * 1024) {
+        const tail = fs.readFileSync(renderLog).slice(-200 * 1024).toString('utf8');
+        fs.writeFileSync(renderLog, `--- [轮转 ${new Date().toISOString()}] ---\n` + tail);
+        renderLogBytes = 200 * 1024;
+      }
+    } catch {}
   });
   mainWindow.webContents.on('render-process-gone', (e, details) => {
     dialog.showErrorBox('页面进程异常', `渲染进程已退出（原因：${details.reason}）。\n\n请把日志文件发我排查：\n${renderLog}`);

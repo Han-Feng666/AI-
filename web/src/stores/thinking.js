@@ -63,20 +63,11 @@ export const useThinkingStore = defineStore('thinking', {
         return;
       }
       if (msg.type === 'think_delta') {
-        let s = this.sessions.find((x) => x.id === msg.id);
-        if (!s) {
-          s = {
-            id: msg.id,
-            label: '模型调用',
-            model: '',
-            text: '',
-            status: 'thinking',
-            startedAt: Date.now(),
-            updatedAt: Date.now()
-          };
-          this.sessions.unshift(s);
-          this.activeId = s.id;
-        }
+        const s = this.sessions.find((x) => x.id === msg.id);
+        // 找不到会话时直接丢弃：正常链路 think_start 一定先于 delta 到达，
+        // 自动重建会复活用户已清空/已淘汰的"幽灵"会话并抢占 activeId；
+        // SSE 重连漏帧由服务端 snapshot 补齐
+        if (!s) return;
         s.text = capText(s.text + msg.text);
         s.updatedAt = Date.now();
         return;

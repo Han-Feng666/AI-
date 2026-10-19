@@ -266,7 +266,9 @@ async function executeFanqieJob(job, ctrl) {
       : result?.corpusId
         ? `knowledge:${result.corpusId}`
         : '';
+    // done 后清空全文缓存：整本书 content 可达数 MB，分析入库后已无用（重试只发生在 failed）
     touch(job.id, { status: 'done', message: '完成', progress: 100, result_ref: ref });
+    db.prepare("UPDATE import_jobs SET content = '' WHERE id = ?").run(job.id);
   } catch (e) {
     if (isCancelled(job.id) || ctrl.signal.aborted) {
       touch(job.id, { status: 'cancelled', message: '已取消', error: '用户取消' });

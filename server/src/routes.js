@@ -78,7 +78,7 @@ getGenreGuide, getGenreGuides, buildPlanGenreConformity,
 import {
   createJob, updateJob, getJob, listJobsByNovel, getActiveJobByNovel,
   listActiveJobs, tryCreateJob, subscribeJobEvents, abortJob,
-  registerJobCtrl, unregisterJobCtrl
+  registerJobCtrl, unregisterJobCtrl, abortCtrlsByPrefix, heartbeatJob
 } from './jobs.js';
 import { thinkingStreamHandler, registerTranslator } from './thinkingBus.js';
 import {
@@ -182,7 +182,8 @@ function startSSE(req, res, opts = {}) {
   const flushDelta = () => {
     if (deltaTimer) { clearTimeout(deltaTimer); deltaTimer = null; }
     if (deltaBuf && !res.writableEnded && !res.destroyed) {
-      res.write(`data: ${JSON.stringify({ type: 'delta', content: deltaBuf })}\n\n`);
+      // socket 半关闭瞬间 write 可能同步抛异常：吞掉并中止任务侧，不让它炸进 LLM 回调
+      try { res.write(`data: ${JSON.stringify({ type: 'delta', content: deltaBuf })}\n\n`); } catch { ctrl.abort(); }
     }
     deltaBuf = '';
   };
@@ -202,7 +203,7 @@ function startSSE(req, res, opts = {}) {
       return;
     }
     flushDelta();
-    res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { /* 连接已断：吞掉同步写异常 */ }
   };
   const end = (obj) => {
     finished = true;
@@ -786,9 +787,14 @@ async function runLLMStream(config, messages, { onDelta, ctrl, maxTokens, task, 
 // 返回解析后的对象，3 次全败返回 null（由调用方决定降级/报错），并留存坏样本供离线诊断
 async function streamJsonWithRetry(config, { ctrl, send, baseMsgs, maxTokens, task = 'planning', attemptStart = 1, onDeltaExtra }) {
   const REMINDER = '\n\n【重要提醒】你上一次的输出无法被解析为 JSON。输出前先在脑内构造完整、合法、可解析的 JSON，再一次性输出。只输出一个 JSON 对象或数组，不要输出任何说明文字、markdown 代码块标记（```）、注释或多余字符。确保所有字符串值中的双引号用 \\" 转义，换行用 \\n 转义。不要输出 think/thinking 内容。';
+  // 总预算：3 次全量重试在慢模型/病态网关下最坏可叠到 2 小时，20 分钟后不再重试
+  const startTs = Date.now();
+  const RETRY_BUDGET_MS = 20 * 60 * 1000;
   let lastFull = '';
   for (let attempt = 1; attempt <= 3; attempt++) {
+    if (ctrl?.signal?.aborted) return null; // 用户已停止/任务已被中止，立即退出
     if (attempt > 1) {
+      if (Date.now() - startTs > RETRY_BUDGET_MS) break; // 预算耗尽，交由调用方按解析失败降级
       send?.({ type: 'status', message: `AI 返回格式异常，正在重试（第 ${attempt} 次）…` });
       await new Promise((r) => setTimeout(r, 2000 * attempt));
     }
@@ -1931,6 +1937,11 @@ router.post('/novels/import-txt/preview', (req, res) => {
 });
 
 // 灵感生成器：无灵感时按「题材 + 风格」批量产出多个小说创意大纲供浏览挑选
+// 灵感生成停止通道：requestId → AbortController（进程内注册表，与 idea_runs 落库配合）
+const ideaCtrls = new Map();
+// 用户主动停止登记：停止端点 abort 后，主循环 catch 据此区分"用户停止"与"其他取消"
+const ideaUserAborted = new Set();
+
 router.post('/ideas', async (req, res) => {
   const { genres = [], stylePresets = [], styleIds = [], count = 3, excludeIdeas = [] } = req.body || {};
   const seed = String((req.body || {}).seed || '').trim().slice(0, 500);
@@ -1975,6 +1986,7 @@ ${lockedEntries.map((e) => `- ${e.label}必须为：${e.val}（严禁自行替�
     : '';
 
   const { ctrl, send, end } = startSSE(req, res, { detachOnClose: !!requestId });
+  if (requestId) ideaCtrls.set(requestId, ctrl);
   // v1.4.104 防僵尸：① 心跳——生成期间每 60s 刷新 idea_runs.updated_at，读取方据此
   // 判断任务死活；② 硬上限看门狗——25 分钟强制终止（流式慢速滴流曾实测挂 1-2 小时）；
   // ③ 预算——超 10 分钟后跳过补救/评审轮，快速收尾。
@@ -1992,6 +2004,7 @@ ${lockedEntries.map((e) => `- ${e.label}必须为：${e.val}（严禁自行替�
   const finishIdea = (obj) => {
     if (runHeartbeat) { clearInterval(runHeartbeat); runHeartbeat = null; }
     if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
+    if (requestId) ideaCtrls.delete(requestId);
     if (requestId) {
       try { finishIdeaRun(requestId, obj); } catch { /* 落盘失败不阻塞 */ }
     }
@@ -3012,13 +3025,27 @@ ${axisBlock}
       }
     } catch { /* 修复失败继续走错误提示 */ }
 
-    // 诊断留痕：把无法解析的原始输出落盘，便于排查具体模型/形态问题
+    // 诊断留痕：把无法解析的原始输出落盘，便于排查具体模型/形态问题（只留最近 20 条防无限增长）
     try {
       const fsMod = await import('node:fs');
       const pathMod = await import('node:path');
       const logPath = pathMod.join(dataDir, 'idea_parse_failures.log');
       const stamp = new Date().toISOString();
       fsMod.appendFileSync(logPath, `\n[${stamp}] len=${String(full || '').length}\nHEAD: ${String(full || '').slice(0, 800).replace(/\n/g, '\\n')}\nTAIL: ${String(full || '').slice(-400).replace(/\n/g, '\\n')}\n`);
+      try {
+        // 每条记录以 "[ts] len=" 行开头共 4 行；从尾部保留最近 20 条，防止无限增长
+        const lines = fsMod.readFileSync(logPath, 'utf8').split('\n');
+        const kept = [];
+        let records = 0;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          kept.unshift(lines[i]);
+          if (lines[i].startsWith('[')) {
+            records++;
+            if (records >= 20) break;
+          }
+        }
+        if (records >= 20 && lines.length > kept.length) fsMod.writeFileSync(logPath, kept.join('\n') + '\n');
+      } catch { /* 截断失败不阻塞 */ }
     } catch { /* 日志失败不阻塞 */ }
 
     return finishIdea({ type: 'error', message: '创意生成失败：模型返回内容无法解析，请重试。' });
@@ -3026,6 +3053,10 @@ ${axisBlock}
     // 看门狗强制终止触发的 AbortError：保留超时报错语义，严禁覆盖成"已取消"
     if (hardTimedOut) {
       return finishIdea({ type: 'error', message: '灵感生成超时，已自动终止。请重试，或在设置中更换更快的模型。' });
+    }
+    // 用户主动停止（/ideas/abort 端点 abort）：以"已停止"终态落盘，前端据此清理 UI
+    if (requestId && ideaUserAborted.delete(requestId)) {
+      return finishIdea({ type: 'aborted', message: '已停止生成。' });
     }
     if (e.name === 'AbortError' && ctrl.signal.aborted) {
       return finishIdea({ type: 'aborted', message: '已取消' });
@@ -3668,11 +3699,22 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
   const FORMAT_REMINDER = '\n\n【重要提醒】你之前的输出无法被解析为 JSON。输出前先在脑内构造完整、合法、可解析的 JSON，再一次性输出。只输出一个 JSON 对象或数组，不要输出任何说明文字、markdown 代码块标记（```）、注释或多余字符。确保所有字符串值中的双引号用 \\" 转义，换行用 \\n 转义。不要输出 think/thinking 内容。';
   // 截断专用提醒：输出因 max_tokens 被切掉时，要求压缩篇幅保证完整，格式提醒在此场景无效且误导
   const TRUNC_REMINDER = '\n\n【输出被截断】你上一次的输出因为长度上限在 JSON 中途被切断。请大幅压缩每个字段的篇幅（概要压缩为一句话、emotion/arc_hint/hook 各压缩到十几个字以内），确保整批 JSON 能一次性完整输出。仍然只输出 JSON 本身，不要任何说明文字。';
+  // 骨架阶段 deadline 钩子：整体时限与心跳在 try 块内赋值后生效。
+  // 此前 120 分钟 deadline 只在章节规划批/细纲循环检查，骨架阶段 5 次重试×2 路降级
+  // 最坏可挂数小时且 job 一直显示 running——这里下沉到 jsonFrom 每次尝试之间
+  let planDeadlineTs = 0;
+  let planHeartbeatFn = null;
   const jsonFrom = async (messages, label, mt = maxOut, opts = {}) => {
     const maxAttempts = Number(opts.maxAttempts) > 0 ? opts.maxAttempts : 5;
     const cap = Number(opts.cap) > 0 ? opts.cap : maxOut;
     let lastText = '';
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (planHeartbeatFn) { try { planHeartbeatFn(); } catch { /* ignore */ } }
+      if (ctrl.signal.aborted) throw Object.assign(new Error('已停止'), { name: 'AbortError' });
+      if (planDeadlineTs && Date.now() > planDeadlineTs) {
+        send({ type: 'status', message: '方案生成已到整体时限，停止重试，使用当前结果继续' });
+        break;
+      }
       if (attempt > 1) {
         // 退避封顶 8s：网关挂起场景下快速失败快速重试，把重试窗口留给有效尝试
         const waitSec = Math.min(8, Math.pow(2, attempt - 1));
@@ -3788,6 +3830,8 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
     const PLAN_DEADLINE_MS = 120 * 60 * 1000; // 120 分钟
     const planDeadline = Date.now() + PLAN_DEADLINE_MS;
     const isPlanOverdue = () => Date.now() > planDeadline;
+    planDeadlineTs = planDeadline;
+    planHeartbeatFn = () => heartbeatJob(job.id);
     const estimatedBatches = Math.ceil(target / 30);
     send({ type: 'status', message: `开始生成方案（目标 ${target} 章，预计 ${estimatedBatches} 批，逐批完成）…` });
     send({ type: 'progress', progress: 8, message: '正在构思世界观、角色与剧情大纲…' });
@@ -4259,6 +4303,11 @@ ${buildPlanGenreConformity(novel.genre) || `【题材边界提醒】本书类型
         const sampleFile = pathMod.join(dataDir, 'bad_json_samples.log');
         const entry = `[${new Date().toISOString()}] route=plan/revise len=${String(full || '').length} head=${String(full || '').slice(0, 300).replace(/\s+/g, ' ')}\n`;
         fs.appendFileSync(sampleFile, entry);
+        // 与其他两处写入点同款：只留最近 20 条，防止无限增长
+        try {
+          const lines = fs.readFileSync(sampleFile, 'utf8').trim().split('\n');
+          if (lines.length > 20) fs.writeFileSync(sampleFile, lines.slice(-20).join('\n') + '\n');
+        } catch { /* 截断失败不阻塞 */ }
       } catch { /* 样本留存失败不阻塞 */ }
       updateJob(job.id, { status: 'failed', error: 'AI 返回内容无法解析为方案', stream_cursor: full });
       // REQ-01 AC3：不进重试死循环，一次失败即告知用户，旧版方案保留不变
@@ -5570,7 +5619,18 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
 请按上述问题整体重写本章：修正这些错误，其余内容保持人类写作风格，剧情与人设不变。禁止再使用"像/仿佛/如同/好似"等明喻句式，禁止连续3个以上超短句，禁止同词近距离重复。`;
     };
 
+    // 章节链路总 deadline：整章重生成(1+3版)×续写(6轮)×网络重试(3次)的乘法在病态
+    // 网关下可让任务停留 running 数小时。45 分钟后停止新一轮尝试，用已生成内容收尾
+    const chapterStartTs = Date.now();
+    const CHAPTER_DEADLINE_MS = 45 * 60 * 1000;
+
     for (let attempt = 0; attempt <= MAX_AUTO_REGENERATE; attempt++) {
+      // 心跳：向任务表证明任务存活（tryCreateJob 按 updated_at 判卡死），并检查 deadline
+      heartbeatJob(job.id);
+      if (attempt > 0 && Date.now() - chapterStartTs > CHAPTER_DEADLINE_MS) {
+        send({ type: 'status', message: '本章生成耗时较长，停止继续重试，使用当前版本收尾' });
+        break;
+      }
       structureFixes = [];
       const isRegen = attempt > 0;
       if (isRegen) {
@@ -5601,6 +5661,11 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
       // 自动续写：单次输出被 max_tokens 截断（finish_reason=length）或模型提前停止时继续往下写，直到达到目标字数
       // 续写轮数上限从12降到6，减少内存峰值
       for (let round = 0; round < 6; round++) {
+        heartbeatJob(job.id);
+        if (round > 0 && Date.now() - chapterStartTs > CHAPTER_DEADLINE_MS) {
+          send({ type: 'status', message: '生成时间较长，停止继续续写，使用已生成内容收尾' });
+          break;
+        }
         // 快照本轮起始时的 full，用于网络重试时回退，避免内容重复追加
         const fullAtRoundStart = full;
         const msgs = round === 0
@@ -5624,6 +5689,11 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         let streamOk = false;
         for (let netTry = 0; netTry < 3; netTry++) {
           if (netTry > 0) {
+            // 总 deadline 已耗尽：不再重试，保留失败交给上层收尾，防止 3×30 分钟乘法挂死
+            if (Date.now() - chapterStartTs > CHAPTER_DEADLINE_MS) {
+              send({ type: 'status', message: '生成时间超限，停止网络重试' });
+              break;
+            }
             // 429/限流类错误退避更长（网关限流窗口通常 10-60 秒，短退避只会连续撞墙）
             const isRateLimit = /429|rate.?limit|too many requests|频繁|额度|quota/i.test(lastStreamErr || '');
             const waitMs = isRateLimit ? (netTry === 1 ? 20000 : 45000) : (netTry === 1 ? 5000 : 12000);
@@ -8328,13 +8398,49 @@ router.get('/ideas/result/:requestId', (req, res) => {
   res.json(run);
 });
 
+// 停止灵感生成：abort 该 requestId 注册的中断控制器，产物标记为"已停止"。
+// 进程内 Map 未命中时（如服务重启后）兜底改 idea_runs 落库状态。
+router.post('/ideas/abort/:requestId', (req, res) => {
+  const rid = String(req.params.requestId || '').slice(0, 80);
+  if (!rid) return res.status(400).json({ error: '缺少 requestId' });
+  const ctrl = ideaCtrls.get(rid);
+  if (ctrl) {
+    ideaUserAborted.add(rid);
+    try { ctrl.abort(); } catch { /* 忽略 */ }
+    ideaCtrls.delete(rid);
+  }
+  const run = getIdeaRun(rid);
+  if (run && run.status === 'running') {
+    try {
+      finishIdeaRun(rid, { type: 'error', message: '已停止生成。' });
+    } catch { /* 落盘失败不阻塞 */ }
+  }
+  if (!ctrl && (!run || run.status !== 'running')) {
+    return res.status(404).json({ error: '该次灵感生成已结束，无需停止' });
+  }
+  res.json({ ok: true });
+});
+
 // 停止/清理任务：把该小说当前 running 的 job 标记为 aborted。
 // 用于前端「停止生成」以及清理服务器重启后残留的僵尸任务。
+// 同时支持整本改编任务（adaptation_jobs）：按 novel_id 找 running 的改编 job，
+// abort 其注册在 adapt_* 键下的中断控制器并标记 aborted。
 router.post('/novels/:id/job/abort', (req, res) => {
   const job = getActiveJobByNovel(req.params.id);
-  if (!job) return res.json({ ok: true, job: null });
-  const updated = abortJob(job.id);
-  res.json({ ok: true, job: updated });
+  if (job) {
+    const updated = abortJob(job.id);
+    return res.json({ ok: true, job: updated });
+  }
+  // 无 running 的普通任务时，检查改编任务
+  const adaptJob = db.prepare(
+    "SELECT id, status FROM adaptation_jobs WHERE novel_id = ? AND status IN ('drafting_plan','adapting') ORDER BY id DESC LIMIT 1"
+  ).get(req.params.id);
+  if (adaptJob) {
+    abortCtrlsByPrefix(`adapt_${adaptJob.id}`);
+    db.prepare("UPDATE adaptation_jobs SET status = 'aborted', error = '用户手动停止', updated_at = datetime('now','localtime') WHERE id = ?").run(adaptJob.id);
+    return res.json({ ok: true, job: { id: `adapt_${adaptJob.id}`, status: 'aborted' } });
+  }
+  res.json({ ok: true, job: null });
 });
 
 // ---------- 方案版本化（REQ-01 / REQ-02 / 待采纳修订） ----------
@@ -8399,10 +8505,19 @@ router.get('/jobs/stream', (req, res) => {
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive'
   });
-  const write = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+  let closed = false;
+  const write = (obj) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { closed = true; }
+  };
   write({ kind: 'snapshot', jobs: listActiveJobs() });
   const unsub = subscribeJobEvents((ev) => write(ev));
-   req.on('close', () => unsub());
+  // 15s 心跳注释：防中间代理空闲掐断连接
+  const ka = setInterval(() => {
+    if (closed || res.writableEnded || res.destroyed) { clearInterval(ka); return; }
+    try { res.write(`:keepalive\n\n`); } catch { closed = true; clearInterval(ka); }
+  }, 15000);
+  req.on('close', () => { closed = true; clearInterval(ka); unsub(); });
 });
 
 // SSE 通道：AI 思考过程（reasoning）增量推给前端「AI 思考过程」面板

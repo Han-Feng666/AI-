@@ -83,26 +83,30 @@ watch(
     if (!store.chapterEdit) return;
     clearTimeout(draftTimer);
     draftTimer = setTimeout(() => {
-      if (draftKey.value && store.editContent) localStorage.setItem(draftKey.value, store.editContent);
+      // localStorage 配额满/隐私模式会抛 QuotaExceededError，静默失败即可
+      try {
+        if (draftKey.value && store.editContent) localStorage.setItem(draftKey.value, store.editContent);
+      } catch { /* 存不进就算了 */ }
     }, 1200);
   }
 );
 
 function clearDraft() {
-  if (draftKey.value) localStorage.removeItem(draftKey.value);
+  try { if (draftKey.value) localStorage.removeItem(draftKey.value); } catch { /* ignore */ }
 }
 
 function startEdit() {
   store.editContent = store.activeChapter.content || '';
   store.chapterEdit = true;
-  const saved = draftKey.value ? localStorage.getItem(draftKey.value) : null;
+  let saved = null;
+  try { saved = draftKey.value ? localStorage.getItem(draftKey.value) : null; } catch { saved = null; }
   if (saved && saved !== (store.activeChapter.content || '')) {
     ElMessageBox.confirm('检测到上次未保存的编辑草稿，是否恢复？', '恢复草稿', {
       confirmButtonText: '恢复',
       cancelButtonText: '忽略'
     })
       .then(() => { store.editContent = saved; })
-      .catch(() => { localStorage.removeItem(draftKey.value); });
+      .catch(() => { clearDraft(); });
   }
 }
 

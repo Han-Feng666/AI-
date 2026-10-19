@@ -255,12 +255,15 @@ async function checkGenDraft() {
             { type: 'warning', confirmButtonText: '覆盖', cancelButtonText: '取消' }
           );
         } catch {
-          clearGenDraft(novelId.value);
+          // 取消覆盖：回滚界面到未编辑态，草稿保留供稍后再恢复
           store.chapterEdit = false;
-          ElMessage.info('已取消恢复，未修改任何章节');
+          store.editContent = '';
+          ElMessage.info('已取消恢复，草稿已保留');
           return;
         }
       }
+      // 走到这里即恢复成功（直接承接或确认覆盖）：草稿使命完成，清除
+      clearGenDraft(novelId.value);
       ElMessage.success('草稿已恢复，可继续编辑后保存');
     }
   } catch {

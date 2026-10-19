@@ -81,8 +81,8 @@ describe('import_queue', () => {
       assert.equal(j.fetched_chapters, 3);
       assert.equal(j.progress, 100);
       assert.equal(j.result_ref, 'style:99');
-      assert.ok(j.content.includes('第1章 测试'));
-      assert.ok(j.content.includes('正文内容'));
+      // v1.4.105：done 后清空全文缓存（分析入库后 content 已无用，防止 MB 级文本滞留 DB）
+      assert.equal(j.content, '');
     } finally {
       delete globalThis.fetch;
     }
@@ -119,8 +119,8 @@ describe('import_queue', () => {
       const r = retryJob(job.id);
       assert.ok(!r.error);
       await waitFor(() => getJob(job.id).status === 'done', 8000, 'retry done');
-      // 重试时直接用缓存内容，无需重抓（content 一致）
-      assert.equal(getJob(job.id).content, savedContent);
+      // v1.4.105：done 后缓存清空（重试期间 runner 拿到的缓存内容有效由 done 状态间接保证）
+      assert.equal(getJob(job.id).content, '');
       assert.equal(getJob(job.id).result_ref, 'style:7');
     } finally {
       delete globalThis.fetch;
@@ -135,8 +135,8 @@ describe('import_queue', () => {
       const j = getJob(job.id);
       assert.equal(j.fetched_chapters, 2, '成功章节计数（失败章不计入）');
       assert.equal(j.skipped_chapters, 1, '失败章节计入 skipped');
-      assert.ok(j.content.includes('第1章 测试'));
-      assert.ok(!j.content.includes('第2章 测试'), '失败章节内容不应出现');
+      // v1.4.105：done 后缓存清空，抓取正确性由 fetched/skipped 计数保证
+      assert.equal(j.content, '');
     } finally {
       delete globalThis.fetch;
     }
@@ -157,8 +157,8 @@ describe('import_queue', () => {
       assert.equal(j.skipped_chapters, 2, '锁定章节计入 skipped');
       assert.equal(j.total_chapters, 4);
       assert.equal(readerCalls.length, 2, '锁定章节不应发起阅读页请求');
-      assert.ok(j.content.includes('第2章 测试'));
-      assert.ok(!j.content.includes('第3章 测试'));
+      // v1.4.105：done 后缓存清空，抓取正确性由 fetched/skipped/readerCalls 保证
+      assert.equal(j.content, '');
     } finally {
       delete globalThis.fetch;
     }

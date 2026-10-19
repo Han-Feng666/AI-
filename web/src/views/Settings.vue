@@ -342,8 +342,14 @@ async function loadLocalStatus() {
 async function detectOllamaNow() {
   detecting.value = true;
   try {
-    // 先检查后端是否存活
-    const healthResp = await fetch('/api/health', { timeout: 5000 }).catch(() => null);
+    // 先检查后端是否存活（fetch 用 AbortController 实现超时；fetch 原生不支持 timeout 字段）
+    const hCtrl = new AbortController();
+    const hTimer = setTimeout(() => hCtrl.abort(), 5000);
+    let healthResp = null;
+    try {
+      healthResp = await fetch('/api/health', { signal: hCtrl.signal });
+    } catch { healthResp = null; }
+    finally { clearTimeout(hTimer); }
     if (!healthResp || !healthResp.ok) {
       ElMessage.error('内置服务未响应，请重启应用后重试。');
       return;

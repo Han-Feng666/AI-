@@ -118,7 +118,12 @@ function doBatch() {
     for (let i = 0; i < n; i++) {
       if (stopped.value) break;
       try {
-        await store.generateChapter({ mode: 'next' });
+        const r = await store.generateChapter({ mode: 'next' });
+        // generateChapter 被停止时返回 null（不抛错）：不计入完成数，直接退出
+        if (r === null) {
+          stopped.value = true;
+          break;
+        }
         done.value++;
         try { await api.batchProgress(store.novelId, 'step'); } catch { /* 进度上报失败不阻塞 */ }
       } catch (e) {

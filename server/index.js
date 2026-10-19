@@ -7,20 +7,31 @@ import routes from './src/routes.js';
 import { ensureRoot } from './src/storage.js';
 import { clearZombieJobs } from './src/jobs.js';
 import { pruneIdeaRuns } from './src/ideaRuns.js';
+import { db } from './src/db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // 全局兜底：任何未捕获异常/拒绝都记录日志但保持进程存活，避免"点哪都没反应/Network Error"
 const CRASH_LOG = path.join(__dirname, '..', 'server-crash.log');
+// 日志轮转：超过 2MB 只保留尾部 100KB，防止异常循环时无限膨胀
+function rotateCrashLog() {
+  try {
+    const st = fs.statSync(CRASH_LOG);
+    if (st.size > 2 * 1024 * 1024) {
+      const tail = fs.readFileSync(CRASH_LOG).slice(-100 * 1024);
+      fs.writeFileSync(CRASH_LOG, tail);
+    }
+  } catch { /* 文件不存在等情况忽略 */ }
+}
 process.on('uncaughtException', (err) => {
   const line = `[${new Date().toISOString()}] uncaughtException: ${(err && err.stack) || err}\n`;
   console.error(line);
-  try { fs.appendFileSync(CRASH_LOG, line); } catch {}
+  try { rotateCrashLog(); fs.appendFileSync(CRASH_LOG, line); } catch {}
 });
 process.on('unhandledRejection', (reason) => {
   const line = `[${new Date().toISOString()}] unhandledRejection: ${reason}\n`;
   console.error(line);
-  try { fs.appendFileSync(CRASH_LOG, line); } catch {}
+  try { rotateCrashLog(); fs.appendFileSync(CRASH_LOG, line); } catch {}
 });
 
 const app = express();
@@ -52,6 +63,20 @@ ensureRoot().then(() => {
   const cleaned = clearZombieJobs();
   if (cleaned) console.log(`[startup] 清理 ${cleaned} 个残留任务`);
   pruneIdeaRuns();
+  // 启动清理：改编任务运行态在重启后必然中断（进程内调度已丢失），
+  // 不清理会永久卡在 drafting_plan/adapting，409 守卫从此拒绝该书的新改编任务
+  try {
+    const r = db.prepare(
+      "UPDATE adaptation_jobs SET status = 'failed', error = '服务器重启，任务已中断', updated_at = datetime('now','localtime') WHERE status IN ('drafting_plan','adapting')"
+    ).run();
+    if (r.changes) console.log(`[startup] 清理 ${r.changes} 个残留改编任务`);
+  } catch { /* 清理失败不阻塞启动 */ }
+  // 启动清理：总管工具调用记录只增不删，清掉 7 天前的终态行
+  try {
+    db.prepare(
+      "DELETE FROM pending_tool_calls WHERE status != 'pending' AND created_at < datetime('now','localtime','-7 days')"
+    ).run();
+  } catch { /* 清理失败不阻塞启动 */ }
   app.listen(PORT, () => {
     console.log(`Novel Studio server running at http://localhost:${PORT}`);
   });

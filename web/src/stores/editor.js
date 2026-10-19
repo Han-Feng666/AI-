@@ -110,6 +110,13 @@ export const useEditorStore = defineStore('editor', {
       }
     },
 
+    // 按 originId 读取状态字段：同书读顶层，异书读 slice。
+    // 生成链路的 finally/收尾必须用它，防止把"当前书"的状态误写进"原书" slice（串书）
+    _fieldOf(originId, field) {
+      if (String(this.novelId) === String(originId)) return this.$state[field];
+      return (this._slices.get(String(originId)) || {})[field];
+    },
+
     _loadSlice(novelId) {
       const slice = this._slices.get(String(novelId)) || {};
       for (const f of this._persistentFields) {
@@ -139,7 +146,8 @@ export const useEditorStore = defineStore('editor', {
         if (job && job.status === 'running') {
           const createdAt = new Date(job.created_at + 'Z').getTime();
           const elapsed = (Date.now() - createdAt) / 60000;
-          if (elapsed > 20) {
+          // 后端已带心跳（heartbeatJob）+ 30 分钟无进展清理，这里只拦极端僵尸（1 小时）
+          if (elapsed > 60) {
             api.abortJob(this.novelId).catch(() => {});
             this.busy = false;
             this.busyLabel = '';
@@ -337,6 +345,20 @@ export const useEditorStore = defineStore('editor', {
           this.genProgress = 0;
         }
       }
+      // 改编链路（方案/逐章候选）也走 _genAbort；无句柄时兜底调后端
+      // abort——后端 /novels/:id/job/abort 已支持 adaptation_jobs
+      if (this.adaptBusy) {
+        if (this._genAbort) {
+          this._genAbort();
+          this._genAbort = null;
+        } else {
+          api.abortJob(this.novelId).catch(() => {});
+          this.adaptBusy = false;
+          this.adaptPlanStream = '';
+          this.genStream = '';
+          this.genProgress = 0;
+        }
+      }
       if (this.chatBusy && this._chatAbort) {
         this._chatAbort();
         this._chatAbort = null;
@@ -400,7 +422,7 @@ export const useEditorStore = defineStore('editor', {
         this._commit(originId, { busy: false, busyLabel: '生成失败', genStream: '', _genAbort: null });
         throw e;
       } finally {
-        this._commit(originId, { busy: false, busyLabel: this.busyLabel || '', genStream: this.genStream || '', _genAbort: null });
+        this._commit(originId, { busy: false, busyLabel: this._fieldOf(originId, 'busyLabel') || '', genStream: this._fieldOf(originId, 'genStream') || '', _genAbort: null });
       }
     },
 
@@ -420,7 +442,7 @@ export const useEditorStore = defineStore('editor', {
             const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
             this._commit(originId, { genProgress: p, busyLabel: msg || `正在修订方案…（${p}%）` });
           },
-          onDelta: (d) => { const cur = String(this.novelId) === String(originId) ? (this.$state.genStream || '') : ((this._slices.get(String(originId)) || {}).genStream || ''); this._commit(originId, { genStream: cur + unescapeUnicode(d) }); },
+          onDelta: (d) => { const cur = this._fieldOf(originId, 'genStream') || ''; this._commit(originId, { genStream: cur + unescapeUnicode(d) }); },
           onError: (m) => { throw new Error(m); }
         });
         this._genAbort = p.abort;
@@ -441,7 +463,7 @@ export const useEditorStore = defineStore('editor', {
         this._commit(originId, { busy: false, busyLabel: '方案修订失败', genStream: '', genProgress: 0, _genAbort: null });
         throw e;
       } finally {
-        this._commit(originId, { busy: false, busyLabel: this.busyLabel || '', genStream: this.genStream || '', genProgress: this.genProgress || 0, _genAbort: null });
+        this._commit(originId, { busy: false, busyLabel: this._fieldOf(originId, 'busyLabel') || '', genStream: this._fieldOf(originId, 'genStream') || '', genProgress: this._fieldOf(originId, 'genProgress') || 0, _genAbort: null });
       }
     },
 
@@ -535,7 +557,7 @@ export const useEditorStore = defineStore('editor', {
             this._commit(originId, { genProgress: p, busyLabel: msg || `正在生成章节…（${p}%）` });
           },
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.genStream || '') : ((this._slices.get(String(originId)) || {}).genStream || '');
+            const cur = this._fieldOf(originId, 'genStream') || '';
             const updated = cur + unescapeUnicode(d);
             this._commit(originId, { genStream: updated });
             // 使用 originId 而非 this.novelId，防止切书后草稿写入错误小说
@@ -549,7 +571,7 @@ export const useEditorStore = defineStore('editor', {
         });
         this._genAbort = p.abort;
         const data = await p;
-        clearGenDraft(this.novelId);
+        clearGenDraft(originId);
         done = true;
         const resultPatch = {
           novel: data.novel,
@@ -575,15 +597,16 @@ export const useEditorStore = defineStore('editor', {
           this._commit(originId, { busy: false, busyLabel: '', genStream: '', genProgress: 0, _genAbort: null });
           return null;
         }
-        const partial = this.genStream || '';
+        // 草稿按 originId 读写：生成中切书后 this.genStream 已是另一本书的流
+        const partial = this._fieldOf(originId, 'genStream') || '';
         this._commit(originId, { busy: false, busyLabel: '生成失败', genStream: partial || '', genProgress: 0, _genAbort: null });
         if (partial) {
-          saveGenDraft(this.novelId, partial, params.chapterIndex ?? null);
+          saveGenDraft(originId, partial, params.chapterIndex ?? null);
         }
         throw e;
       } finally {
         if (!done) {
-          this._commit(originId, { busy: false, busyLabel: this.busyLabel || '', genStream: this.genStream, genProgress: this.genProgress, _genAbort: null });
+          this._commit(originId, { busy: false, busyLabel: this._fieldOf(originId, 'busyLabel') || '', genStream: this._fieldOf(originId, 'genStream'), genProgress: this._fieldOf(originId, 'genProgress'), _genAbort: null });
         }
       }
     },
@@ -599,7 +622,8 @@ export const useEditorStore = defineStore('editor', {
 
     resumeGenDraft() {
       const meta = getGenDraftMeta(this.novelId);
-      clearGenDraft(this.novelId);
+      // 只读取不删除：草稿的清除由界面在用户确认后显式调用 clearGenDraft，
+      // 防止"恢复流程中途取消"时草稿已被误删
       if (!meta || !meta.text) return null;
       const idx = meta.idx;
       let target = null;
@@ -635,7 +659,7 @@ export const useEditorStore = defineStore('editor', {
         const p = api.compressContext(this.novelId, {
           onStatus: (m) => { this._commit(originId, { busyLabel: m }); },
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.genStream || '') : ((this._slices.get(String(originId)) || {}).genStream || '');
+            const cur = this._fieldOf(originId, 'genStream') || '';
             this._commit(originId, { genStream: cur + d });
           },
           onError: (m) => { throw new Error(m); }
@@ -648,7 +672,7 @@ export const useEditorStore = defineStore('editor', {
         if (e.message === '已停止') return null;
         throw e;
       } finally {
-        this._commit(originId, { busy: false, busyLabel: this.busyLabel || '', genStream: this.genStream || '', _genAbort: null });
+        this._commit(originId, { busy: false, busyLabel: this._fieldOf(originId, 'busyLabel') || '', genStream: this._fieldOf(originId, 'genStream') || '', _genAbort: null });
       }
     },
 
@@ -678,7 +702,7 @@ export const useEditorStore = defineStore('editor', {
             this._commit(originId, { genProgress: p, busyLabel: msg || `正在去除 AI 味…（${p}%）` });
           },
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.genStream || '') : ((this._slices.get(String(originId)) || {}).genStream || '');
+            const cur = this._fieldOf(originId, 'genStream') || '';
             this._commit(originId, { genStream: cur + d });
           },
           onError: (m) => { throw new Error(m); }
@@ -716,7 +740,7 @@ export const useEditorStore = defineStore('editor', {
             this._commit(originId, { genProgress: p, busyLabel: msg || `正在按风格 DNA 重润…（${p}%）` });
           },
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.genStream || '') : ((this._slices.get(String(originId)) || {}).genStream || '');
+            const cur = this._fieldOf(originId, 'genStream') || '';
             this._commit(originId, { genStream: cur + unescapeUnicode(d) });
           },
           onError: (m) => { throw new Error(m); }
@@ -754,7 +778,7 @@ export const useEditorStore = defineStore('editor', {
             this._commit(originId, { genProgress: p, busyLabel: msg || `正在按要求修改…（${p}%）` });
           },
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.genStream || '') : ((this._slices.get(String(originId)) || {}).genStream || '');
+            const cur = this._fieldOf(originId, 'genStream') || '';
             this._commit(originId, { genStream: cur + unescapeUnicode(d) });
           },
           onReset: () => { this._commit(originId, { genStream: '' }); },
@@ -796,7 +820,7 @@ export const useEditorStore = defineStore('editor', {
         this.chatMessages.push({ role: 'user', content });
         const p = api.sendChat(this.novelId, { content }, {
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.chatStream || '') : ((this._slices.get(String(originId)) || {}).chatStream || '');
+            const cur = this._fieldOf(originId, 'chatStream') || '';
             this._commit(originId, { chatStream: cur + unescapeUnicode(d) });
           }
         });
@@ -952,6 +976,9 @@ export const useEditorStore = defineStore('editor', {
 
     // 打开改编对话框并生成改编方案（SSE 流式）
     async startAdaptation(intent) {
+      // 守卫：改编与章节生成共用 _genAbort/busyLabel，串跑会互相覆盖停止句柄
+      if (this.adaptBusy) return null;
+      if (this.busy) throw new Error('系统正忙，请等待当前任务完成后再试');
       const originId = this.novelId;
       this.adaptBusy = true;
       this.adaptPlanStream = '';
@@ -964,7 +991,7 @@ export const useEditorStore = defineStore('editor', {
             this._commit(originId, { genProgress: v, busyLabel: msg || '正在生成改编方案…' });
           },
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.adaptPlanStream || '') : ((this._slices.get(String(originId)) || {}).adaptPlanStream || '');
+            const cur = this._fieldOf(originId, 'adaptPlanStream') || '';
             this._commit(originId, { adaptPlanStream: cur + unescapeUnicode(d) });
           },
           onError: (m) => { throw new Error(m); }
@@ -1010,6 +1037,7 @@ export const useEditorStore = defineStore('editor', {
     // 生成当前章的候选（SSE），返回候选数据
     async adaptationNext() {
       if (this.adaptBusy) return null;
+      if (this.busy) throw new Error('系统正忙，请等待当前任务完成后再试');
       const originId = this.novelId;
       this.adaptBusy = true;
       this.adaptTargetChapter = null;
@@ -1021,7 +1049,7 @@ export const useEditorStore = defineStore('editor', {
             this._commit(originId, { genProgress: v, busyLabel: msg || '正在改编…' });
           },
           onDelta: (d) => {
-            const cur = String(this.novelId) === String(originId) ? (this.$state.genStream || '') : ((this._slices.get(String(originId)) || {}).genStream || '');
+            const cur = this._fieldOf(originId, 'genStream') || '';
             this._commit(originId, { genStream: cur + unescapeUnicode(d) });
           },
           onError: (m) => { throw new Error(m); }
