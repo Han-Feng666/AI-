@@ -996,6 +996,15 @@ export function scanAiPatterns(text) {
   hits.push(...scanTripleEr(text));
   hits.push(...scanYouPairDensity(text));
   hits.push(...scanAdjSimileStack(text));
+  // v1.4.110 剧情/场景/对话逻辑专项
+  hits.push(...scanSceneTeleport(text));
+  hits.push(...scanTimelineConflict(text));
+  hits.push(...scanFlatDialogue(text));
+  hits.push(...scanDialogueInfoDump(text));
+  hits.push(...scanDialogueLengthUniform(text));
+  hits.push(...scanPronounRun(text));
+  hits.push(...scanNakedDialogueOpen(text));
+  hits.push(...scanEmotionNounTold(text));
   // 段落碎片化检测：一段文字超过 5 个段落且平均每段 < 50 字，判定为碎片化
   // 剥离对话段（对话短段是正常写法），只统计叙述段
   const allParas = text.split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p.length > 0);
@@ -1378,6 +1387,215 @@ export function scanAdjSimileStack(text) {
   const m = s.match(/(?:像|如同|仿佛|宛如|犹如)(?:[\u4e00-\u9fff]{1,4}的?){2,}[\u4e00-\u9fff]{1,6}般?的?[\u4e00-\u9fff]{1,6}/g) || [];
   if (m.length >= 3) {
     return [{ word: `比喻内堆形容词×${m.length}（如"${(m[0] || '').slice(0, 18)}"）——比喻本体喻体各留一个词，把形容词删干净："像被人掐住脖子"优于"像被一只冰冷的看不见的大手狠狠地掐住脖子"`, count: m.length, template: true }];
+  }
+  return [];
+}
+
+// ============ v1.4.110 剧情/场景/对话逻辑专项检测器 ============
+// 目标：生成的正文"剧情/场景/对话缺乏逻辑"三类硬伤，用本地正则零成本拦截，
+// 命中转入 iteratePolish/iteratePlotFix 定向修复，与 CHAPTER_SYSTEM 铁律形成闭环。
+
+// L1 场景瞬移链：单章"来到/走进/到了/出现在/赶往/来到…前/抵达"等空间跳转动词
+// 密度过高（≥6 次/千字级），说明场景切换全靠"瞬移动词"，没有位移过渡。
+// 22i/19 号铁律的检测落地。
+export function scanSceneTeleport(text) {
+  const s = String(text || '');
+  if (s.length < 1200) return [];
+  const m = s.match(/(?:来到|走进了?|赶到|赶往|抵达|出现在|回到了?|踏进|迈进|走进|走入)(?:了)?/g) || [];
+  const perK = (m.length / s.length) * 1000;
+  if (m.length >= 6 && perK > 3.5) {
+    const uniq = [...new Set(m)].slice(0, 4).join('、');
+    return [{
+      word: `场景瞬移链×${m.length}（${uniq}…）——场景切换全靠"来到/走进"硬切，没有位移过渡。两处之间补一笔路上状态（走路时想什么/手在抖），或空行跳切后第一句先锚定新场景`,
+      count: m.length,
+      template: true
+    }];
+  }
+  return [];
+}
+
+// L2 时刻倒流：提取全章具体时刻（X点X分/X点整/X点半），按出现顺序检查递进。
+// 后一时刻早于前一时刻且中间无回溯标记（回忆/前一天/想起/昨日/那天）→ 时间倒流硬伤。
+// 22b 号铁律的检测落地。
+export function scanTimelineConflict(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  // 归一化中文数字时刻
+  const cn = { 零: 0, 一: 1, 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  const cn2num = (str) => {
+    if (/^\d+$/.test(str)) return parseInt(str, 10);
+    if (str.length === 1) return cn[str] ?? null;
+    if (str === '十') return 10;
+    if (str.startsWith('十')) return 10 + (cn[str[1]] || 0);
+    if (str.endsWith('十')) return (cn[str[0]] || 1) * 10;
+    if (str.includes('十')) {
+      const [a, b] = str.split('十');
+      return (cn[a] || 1) * 10 + (cn[b] || 0);
+    }
+    return null;
+  };
+  const re = /([零〇一二三四五六七八九十两\d]{1,3})点(?:([零〇一二三四五六七八九十\d]{1,3})分|半|整|(?=[，。！？；\s\n]|$))/g;
+  const marks = [];
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const h = cn2num(m[1]);
+    const min = m[2] ? cn2num(m[2]) : (m[0].endsWith('半') ? 30 : 0);
+    if (h == null || h > 24 || min == null) continue;
+    marks.push({ h, min, idx: m.index, raw: m[0] });
+  }
+  if (marks.length < 2) return [];
+  const hits = [];
+  for (let i = 1; i < marks.length; i++) {
+    const prev = marks[i - 1];
+    const cur = marks[i];
+    const prevMin = prev.h * 60 + prev.min;
+    const curMin = cur.h * 60 + cur.min;
+    if (curMin < prevMin) {
+      // 回溯标记必须紧邻当前时刻（前 14 字内）才算回溯，
+      // 全区间宽泛匹配会被"想起/记得"等常见词误豁免
+      const near = s.slice(Math.max(prev.idx, cur.idx - 14), cur.idx);
+      if (/回忆|想起|记得|前一天|昨日|昨天|当年|回溯|倒回|回到那天/.test(near)) continue;
+      hits.push({
+        word: `时刻倒流（"${prev.raw}"之后又出现"${cur.raw}"，中间无回忆/回溯标记）——正文具体时刻必须按叙述顺序递进，确需回溯必须写明"前一天/想起"等标记`,
+        count: 1,
+        template: true
+      });
+      break;
+    }
+  }
+  return hits;
+}
+
+// L3 纯对话长跑：连续 ≥8 段全是对话（引号段），中间无任何叙述/动作/环境插入。
+// 真人对话场景每隔几句就有动作和反应，纯乒乓球式对话是 AI 最大的场景感缺失。
+export function scanFlatDialogue(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const paras = s.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  let run = 0;
+  let maxRun = 0;
+  for (const p of paras) {
+    // 段落以引号内容为主（对话段）或为短动作标签（"他说"）
+    const quoteChars = (p.match(/[\u201c\u201d]/g) || []).length;
+    if (quoteChars >= 2 || (quoteChars >= 1 && p.length < 60)) run++;
+    else run = 0;
+    if (run > maxRun) maxRun = run;
+  }
+  if (maxRun >= 8) {
+    return [{
+      word: `纯对话长跑（连续 ${maxRun} 段全是对话，无动作/环境穿插）——对话不是乒乓球，每 3-4 句插一个动作或反应（倒茶/擦刀/看窗外/沉默），让读者看见说话的人在做什么`,
+      count: maxRun,
+      template: true
+    }];
+  }
+  return [];
+}
+
+// L4 对话信息倾倒：单条对话超长（≥150 字）且全章 ≥2 条——角色把对话当演讲稿/说明书，
+// 一次性吐出大段设定或解释。真人说话被打断、有停顿、有内容外的动作。
+export function scanDialogueInfoDump(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const quotes = s.match(/[\u201c][^\u201d]{150,}[\u201d]/g) || [];
+  if (quotes.length >= 2) {
+    const preview = quotes[0].slice(0, 24);
+    return [{
+      word: `对话信息倾倒×${quotes.length}（如"${preview}…"超 150 字）——长篇独白式对话像说明书。拆成几段，中间插对方反应/打断/动作，或把设定内容挪到叙述与细节里`,
+      count: quotes.length,
+      template: true
+    }];
+  }
+  return [];
+}
+
+// L5 对话长度均匀：≥8 条对话，长度高度接近（标准差/均值 < 0.25 且极差/均值 < 0.5）——
+// 真人对话长短悬殊（有人惜字如金有人滔滔不绝），均匀对话是 AI 乒乓球节奏。
+export function scanDialogueLengthUniform(text) {
+  const s = String(text || '');
+  if (s.length < 1000) return [];
+  const quotes = (s.match(/[\u201c]([^\u201d]{2,})[\u201d]/g) || []).map((q) => q.slice(1, -1).trim()).filter((q) => q.length >= 2);
+  if (quotes.length < 8) return [];
+  const lens = quotes.map((q) => q.length);
+  const mean = lens.reduce((a, b) => a + b, 0) / lens.length;
+  const variance = lens.reduce((a, b) => a + (b - mean) ** 2, 0) / lens.length;
+  const cv = Math.sqrt(variance) / mean;
+  const range = Math.max(...lens) - Math.min(...lens);
+  if (cv < 0.22 && range / mean < 0.5) {
+    return [{
+      word: `对话长度均匀（${quotes.length} 句对话长短几乎一致，标准差/均值 ${cv.toFixed(2)}）——真人对话长短悬殊：关键句一个字顶十句，寒暄可以拉长。把一半对话砍到 5 字内，留一句拉长`,
+      count: quotes.length,
+      template: true
+    }];
+  }
+  return [];
+}
+
+// L6 指代连跑：连续 ≥5 句以"他/她"开头——多角色场景指代不清，
+// 读者分不清"他"是谁。22h 在场追踪的辅助检测。
+export function scanPronounRun(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const sentences = s.split(/(?:。|！|？|\n)/).map((x) => x.trim()).filter((x) => x.length >= 4);
+  let run = 0;
+  let maxRun = 0;
+  for (const sent of sentences) {
+    if (/^[他她它]/.test(sent)) {
+      run++;
+    } else {
+      run = 0;
+    }
+    if (run > maxRun) maxRun = run;
+  }
+  if (maxRun >= 5) {
+    return [{
+      word: `指代连跑（连续 ${maxRun} 句以"他/她"开头，无名字锚定）——多角色场景里读者分不清"他"是谁。隔几句用名字/称谓重新锚定一次说话人`,
+      count: maxRun,
+      template: true
+    }];
+  }
+  return [];
+}
+
+// L7 裸对话开场：章节前 5 段内出现对话且其前面无一句环境/动作叙述——
+// 读者不知道"现在在哪、谁在说话"。22m 场景锚点的检测落地。
+export function scanNakedDialogueOpen(text) {
+  const s = String(text || '');
+  if (s.length < 500) return [];
+  const paras = s.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  if (paras.length < 3) return [];
+  const head = paras.slice(0, 5);
+  const isPureDialogue = (p) => {
+    const quoteChars = (p.match(/[\u201c\u201d]/g) || []).length;
+    const outside = p.replace(/[\u201c][^\u201d]*[\u201d]/g, '').trim();
+    return quoteChars >= 2 && outside.length < 15;
+  };
+  let hasNarration = false;
+  for (const p of head) {
+    if (!isPureDialogue(p) && p.length >= 20) { hasNarration = true; break; }
+  }
+  const firstDialogueIdx = head.findIndex((p) => (p.match(/[\u201c\u201d]/g) || []).length >= 2);
+  if (!hasNarration && firstDialogueIdx >= 0) {
+    return [{
+      word: `裸对话开场（前 ${firstDialogueIdx + 1} 段直接进入对话，无环境/动作铺垫）——读者不知道在哪、谁在说话。先给 1-2 句空间锚点（在哪/光线/声音）或说话人的动作，再让角色开口`,
+      count: 1,
+      template: true
+    }];
+  }
+  return [];
+}
+
+export function scanEmotionNounTold(text) {
+  const s = String(text || '');
+  if (s.length < 800) return [];
+  const m = s.match(/(?:感到|觉得|涌起|袭来|心头|心中|心里)(?:一阵|一丝|种)?(?:愤怒|悲伤|恐惧|喜悦|委屈|震惊|绝望|狂喜|悲凉|酸楚|无力|荒谬|苦涩|不安|惶恐|庆幸|得意|懊悔|愧疚|羞愤|恼怒|欣慰|心寒|心酸)/g) || [];
+  const perK = (m.length / s.length) * 1000;
+  if (m.length >= 4 && perK > 2.5) {
+    const uniq = [...new Set(m)].slice(0, 3).join('、');
+    return [{
+      word: `情绪名词直报×${m.length}（${uniq}…）——情绪全靠贴标签。改成身体反应与动作："感到愤怒"→"他把杯子捏碎了"；"心中涌起悲伤"→"他别过脸，半天没出声"`,
+      count: m.length,
+      template: true
+    }];
   }
   return [];
 }

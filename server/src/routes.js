@@ -562,6 +562,9 @@ async function iteratePolish(config, novel, text, { onStatus, maxRounds = AI_MAX
   let prevText = null;
   let prevDet = null;
   let prevBlacklist = [];
+  // v1.4.110：专项问题清单（形容词/逻辑），随轮次向后传递。
+  // 注意 rounds[].adjIssues 存的是计数（供调用方统计），列表在这里单独传递
+  let carryIssues = [];
 
   for (let round = 0; round < maxRounds; round++) {
     const hitsBefore = scanAiPatterns(current);
@@ -582,7 +585,7 @@ async function iteratePolish(config, novel, text, { onStatus, maxRounds = AI_MAX
           novel.style_samples,
           round === 0
             ? (opts.extraIssues || [])
-            : [...(lastDetect.issues || []), ...(rounds[rounds.length - 1]?.adjIssues || [])],
+            : [...(lastDetect.issues || []), ...carryIssues],
           flagWords,
           parseStylePresets(novel),
           opts
@@ -607,7 +610,19 @@ async function iteratePolish(config, novel, text, { onStatus, maxRounds = AI_MAX
       .filter((h) => /形容词密度|定语链|套版修饰|"是……的"|"地"字状语|"X而Y"|"又X又Y"|"感到\+修饰"|"地"字状语|三连"而"/.test(String(h.word)))
       .slice(0, 4)
       .map((h) => ({ category: '形容词过载', quote: '', problem: String(h.word), suggestion: '按提示删减修饰词，改用动作/细节/后果' }));
-    rounds.push({ round: round + 1, detectScore: det.score, blacklistPenalty: blacklistPenalty(hitsAfter, current.length), score: total, blacklist, adjIssues: adjIssues.length });
+    // v1.4.110 剧情/场景/对话逻辑专项：逻辑类命中转定向修复清单（与形容词同机制），
+    // 让"纯对话长跑/信息倾倒/场景瞬移/时刻倒流"等问题进入下一轮逐条处理
+    const logicIssues = hitsAfter
+      .filter((h) => /^(纯对话长跑|对话信息倾倒|对话长度均匀|场景瞬移链|时刻倒流|裸对话开场|指代连跑|情绪名词直报)/.test(String(h.word)))
+      .slice(0, 4)
+      .map((h) => {
+        const w = String(h.word);
+        const cat = w.startsWith('纯对话') || w.startsWith('对话') || w.startsWith('指代') ? '对话逻辑'
+          : w.startsWith('场景') || w.startsWith('裸对话') ? '场景逻辑' : '剧情逻辑';
+        return { category: cat, quote: '', problem: w, suggestion: cat === '对话逻辑' ? '按军规 8-9 条修复：插动作/拆独白，信息与剧情不变' : '按军规 10-11 条修复：补位移过渡/锚定场景/修正时刻' };
+      });
+    rounds.push({ round: round + 1, detectScore: det.score, blacklistPenalty: blacklistPenalty(hitsAfter, current.length), score: total, blacklist, adjIssues: adjIssues.length, logicIssues: logicIssues.length });
+    carryIssues = [...adjIssues, ...logicIssues];
 
     // 收敛保护：与上一轮比较，无改善即停（保留更好的上一版）
     if (prevScore != null && total >= prevScore) {
@@ -639,8 +654,20 @@ async function iteratePlotFix(config, novel, text, issues, { onStatus } = {}) {
   if (!highIssues.length) return { text: String(text || '').trim(), fixed: false };
   if (onStatus) onStatus(`检测到 ${highIssues.length} 处剧情逻辑问题，正在修复…`);
 
+  // v1.4.110：场景/对话类问题优先修——它们是读者第一眼能看到的硬伤
+  // （space/scene_anchor/dialogue_monologue/info_dump/dialogue_style/pov_stability）
+  const SCENE_DIALOGUE_TYPES = new Set(['space', 'scene_anchor', 'dialogue_monologue', 'info_dump', 'dialogue_style', 'pov_stability', 'common_sense']);
+  highIssues.sort((a, b) => {
+    const aS = SCENE_DIALOGUE_TYPES.has(String(a.type)) ? 0 : 1;
+    const bS = SCENE_DIALOGUE_TYPES.has(String(b.type)) ? 0 : 1;
+    if (aS !== bS) return aS - bS;
+    const aH = a.severity === 'high' ? 0 : 1;
+    const bH = b.severity === 'high' ? 0 : 1;
+    return aH - bH;
+  });
+
   let current = String(text || '').trim();
-  for (let round = 0; round < 2; round++) {
+  for (let round = 0; round < 3; round++) {
     const issueList = highIssues
       .slice(0, 6)
       .map((it, i) => `${i + 1}. 【${it.type}】${it.description}${it.quote ? `（原文："${it.quote}"）` : ''}`)
@@ -873,7 +900,9 @@ async function analyzeChunksRateLimited({ config, ctrl, chunks, buildUserMessage
   });
   // v1.4.54：动态 worker pool 替代批次屏障——完成一块立即取下一块，
   // 不再因 1 块退避拖累整批。结果按原始 chunkIndex 保序。
-  const concurrency = 5;
+  // v1.4.110：并发 5→8——配合限速器自适应（429 时 onRateLimited 自动降速），
+  // 高并发把逐块分析墙钟时间压缩近一半；限速保护仍由 rateLimitAcquire 兜底
+  const concurrency = 8;
   const results = new Array(chunks.length).fill(null);
   let totalDone = 0;
   let nextIdx = 0;
@@ -886,7 +915,9 @@ async function analyzeChunksRateLimited({ config, ctrl, chunks, buildUserMessage
 
   async function processChunk(chunkIndex) {
     const chunk = chunks[chunkIndex];
-    for (let attempt = 1; attempt <= 4; attempt++) {
+    // v1.4.110：重试 4→3 + maxTokens 1500→1200——分析输出是结构化 JSON，
+    // 1200 token 足够；失败块少一次重试让整体失败更快收敛，不拖慢大局
+    for (let attempt = 1; attempt <= 3; attempt++) {
       if (aborted) return;
       try {
         await rateLimitAcquire(signal);
@@ -895,7 +926,7 @@ async function analyzeChunksRateLimited({ config, ctrl, chunks, buildUserMessage
           { role: 'user', content: buildUserMessage(chunk, chunkIndex) }
         ], {
           ctrl,
-          maxTokens: 1500,
+          maxTokens: 1200,
           streamIdleTimeout: 600000
         });
         if (r?.content) {
@@ -910,7 +941,7 @@ async function analyzeChunksRateLimited({ config, ctrl, chunks, buildUserMessage
             }
             return;
           }
-          if (attempt < 4) {
+          if (attempt < 3) {
             sse.send({ type: 'status', message: `分析返回格式异常，正在重试（第 ${attempt} 次）…` });
             continue;
           }
@@ -918,7 +949,7 @@ async function analyzeChunksRateLimited({ config, ctrl, chunks, buildUserMessage
         return;
       } catch (e) {
         if (ctrl?.signal?.aborted) { aborted = true; return; }
-        if (isRateLimitError(e) && attempt < 4) {
+        if (isRateLimitError(e) && attempt < 3) {
           onRateLimited(e.retryAfter);
           sse.send({ type: 'status', message: `分析请求触发限流，已降低速率并在冷却后自动重试（第 ${attempt} 次）…` });
           continue;
@@ -996,16 +1027,51 @@ async function synthesizeWithRateLimit({ config, ctrl, system, user, sse }) {
   throw new Error('综合合成请求多次失败，请稍后重试或检查模型状态。');
 }
 
-/** 全文分块：最多 80 块，每块至少 15K 字，超大文本自动增大块大小 */
+/** 全文分块：最多 60 块，每块至少 20K 字，超大文本自动增大块大小。
+ * v1.4.110 速度优化：块大小 15K→20K、上限 80→60——LLM 调用次数减少 25%，
+ * 单块 token 增大仍在安全范围；超过 60 块时均匀抽样 48 块（保首尾与中段），
+ * 风格/知识分析是统计任务，代表性抽样即可覆盖全书特征 */
 function chunkWholeText(text) {
-  const maxChunks = 80;
-  const minChunkSize = 15000;
+  const maxChunks = 60;
+  const minChunkSize = 20000;
   const chunkSize = Math.max(minChunkSize, Math.ceil(text.length / maxChunks));
   const chunks = [];
   for (let i = 0; i < text.length; i += chunkSize) {
     chunks.push(text.slice(i, i + chunkSize));
   }
+  if (chunks.length > 48) {
+    const sampled = [chunks[0]];
+    const step = (chunks.length - 2) / 46;
+    for (let i = 1; i <= 46; i++) {
+      sampled.push(chunks[Math.min(chunks.length - 2, Math.round(i * step))]);
+    }
+    sampled.push(chunks[chunks.length - 1]);
+    return [...new Set(sampled)];
+  }
   return chunks;
+}
+
+// v1.4.110：综合阶段输入压缩——逐块结果 JSON 紧凑化 + 超长字段截断。
+// 原来直接 JSON.stringify(results, null, 2) 把每块全部字段带缩进塞给综合请求，
+// 60 块时 user prompt 可达数万 token，综合阶段既慢又贵还容易截断。
+// 这里每个字段截 500 字、整体再封顶，综合质量基本无损（综合要的是特征不是全文）
+function compactPartialResults(results, maxFieldLen = 500, maxTotal = 60000) {
+  const compact = (results || []).map((r) => {
+    if (!r || typeof r !== 'object') return r;
+    const out = {};
+    for (const [k, v] of Object.entries(r)) {
+      if (typeof v === 'string' && v.length > maxFieldLen) out[k] = v.slice(0, maxFieldLen) + '…';
+      else if (Array.isArray(v) && v.length > 8) out[k] = v.slice(0, 8);
+      else out[k] = v;
+    }
+    return out;
+  });
+  let text = JSON.stringify(compact);
+  if (text.length > maxTotal) {
+    // 仍然超限：减半字段截断长度重试一次（递归调用自身返回的就是 JSON 字符串）
+    return compactPartialResults(compact, Math.floor(maxFieldLen / 2), maxTotal);
+  }
+  return text;
 }
 
 // 用户提示词整体预算封顶（最后一道防线）：上下文各记忆块虽各有独立上限，
@@ -1108,7 +1174,7 @@ async function runStyleAnalysisPipeline({ config, ctrl, name, notes = '', text, 
     config,
     ctrl,
     system: STYLE_ANALYZE_SYSTEM,
-    user: `以下是对同一部小说《${trimmedName}》不同段落的分析结果，请综合为一份统一的风格分析 JSON：\n\n${JSON.stringify(partialResults, null, 2)}`,
+    user: `以下是对同一部小说《${trimmedName}》不同段落的分析结果，请综合为一份统一的风格分析 JSON：\n\n${compactPartialResults(partialResults)}`,
     sse
   });
 
@@ -1212,7 +1278,7 @@ async function runKnowledgePipeline({ config, useOffline, ctrl, title, genre, au
       config,
       ctrl,
       system: FINAL_SYNTHESIS_SYSTEM,
-      user: `以下是对同一部${genre}题材小说《${title || '未命名'}》不同段落的分析结果，请综合为一份完整报告：\n\n${JSON.stringify(partialResults, null, 2)}`,
+      user: `以下是对同一部${genre}题材小说《${title || '未命名'}》不同段落的分析结果，请综合为一份完整报告：\n\n${compactPartialResults(partialResults)}`,
       sse
     });
 
@@ -6202,7 +6268,24 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         const adjHits = hits.filter((h) => /形容词密度|定语链|套版修饰|"是……的"|"地"字状语|"X而Y"|"又X又Y"|"感到\+修饰"|三连"而"/.test(String(h.word)));
         if (adjHits.length >= 2 && problems.length === 0) {
           structureFixes.push(`形容词密集（${adjHits.length} 类超标）：${adjHits.slice(0, 3).map((h) => String(h.word).split(/[（(]/)[0]).join('、')}——请按每段最多 2 个形容词、单句最多 1 层"的"字定语收敛，多余修饰换成动作与后果`);
-        } else {
+        }
+        // v1.4.110 剧情/场景/对话逻辑专项门（零 LLM 成本，本地正则）：
+        // 硬伤类（时刻倒流/信息倾倒/纯对话长跑）直接判 problems 走修复循环；
+        // 软档类（场景瞬移/对话均匀/指代连跑/裸对话开场/情绪直报）转 structureFixes 定向修
+        const logicHits = hits.filter((h) => /^(时刻倒流|对话信息倾倒|纯对话长跑)/.test(String(h.word)));
+        const logicSoftHits = hits.filter((h) => /^(场景瞬移链|对话长度均匀|指代连跑|裸对话开场|情绪名词直报)/.test(String(h.word)));
+        if (logicHits.length && problems.length === 0) {
+          problems.push({ desc: `正文逻辑硬伤（${logicHits.length} 处）：${logicHits.slice(0, 3).map((h) => String(h.word).slice(0, 80)).join('；')}` });
+        }
+        if (logicSoftHits.length >= 2 && problems.length === 0) {
+          structureFixes.push(`场景对话逻辑待修（${logicSoftHits.length} 类）：${logicSoftHits.slice(0, 3).map((h) => String(h.word).split(/[（(]/)[0]).join('、')}——请按系统提示的对话与场景军规逐条修复，剧情与信息不变`);
+        }
+        // v1.4.110：本地已命中逻辑硬伤/软档/形容词超标时跳过 LLM 深度检测——
+        // 章节已注定走重生成或修复循环，省一次 LLM 调用；其余维持原判定路径
+        const skipDeepDetect = logicHits.length > 0
+          || (logicSoftHits.length >= 2 && problems.length === 0)
+          || (adjHits.length >= 2 && problems.length === 0);
+        if (!skipDeepDetect) {
           // 正则检测通过，再做 LLM 深度检测
           // 采样策略：长文分四段均匀覆盖（前+前中+后中+后），减少中段盲区
           try {
@@ -9785,7 +9868,7 @@ router.post('/knowledge/corpora/:id/relearn', async (req, res) => {
       config,
       ctrl,
       system: FINAL_SYNTHESIS_SYSTEM,
-      user: `以下是对同一部${corpus.genre || ''}题材小说《${corpus.title || '未命名'}》不同段落的分析结果，请综合为一份完整报告：\n\n${JSON.stringify(partialResults, null, 2)}`,
+      user: `以下是对同一部${corpus.genre || ''}题材小说《${corpus.title || '未命名'}》不同段落的分析结果，请综合为一份完整报告：\n\n${compactPartialResults(partialResults)}`,
       sse: { send }
     });
     const parsed = extractJson(r?.content || '');
@@ -10637,3 +10720,6 @@ router.post('/update/restart', (req, res) => {
 });
 
 export default router;
+
+// v1.4.110：命名导出内部工具函数供测试使用
+export { chunkWholeText, compactPartialResults };

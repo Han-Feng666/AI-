@@ -1,6 +1,6 @@
 {
   "name": "novel-studio-server",
-  "version": "1.4.109",
+  "version": "1.4.110",
   "private": true,
   "type": "module",
   "main": "index.js",
