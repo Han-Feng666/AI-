@@ -29,7 +29,9 @@ import {
   scanSimileEcho, scanLaboredSimile, scanClicheSimile, scanStockDialogueLine,
   scanBodySensoryTemplate, scanSuddenAdverb, scanNegationParallel, scanDeParticleMisuse,
   normalizeLLMConfig, estimateTokens,
-  parseTxtChapters
+  parseTxtChapters,
+  estimateBriefHealth, validateBriefContinuity, buildContinuityBlock, summarizeContextParts,
+  buildHistorySummariesAnchored
 } from './lib.js';
 import {
   getNovelsRoot, ensureRoot, setNovelsRoot, ensureNovelFolder, novelFolderPath,
@@ -105,7 +107,8 @@ import {
   saveCharacterVoice, getCharacterVoices, formatCharacterVoices,
   getConstitution, buildConstitution, checkPlotConsistency, checkMemoryConsistency,
   upsertStoryLogEntry, removeStoryLogEntry, buildStoryLogBlock,
-  buildHierarchicalContext, getOverdueForeshadowStats
+  buildHierarchicalContext, getOverdueForeshadowStats,
+  pruneMemoryTables
 } from './memory.js';
 import { storeChunks, retrieveRelevantCached, formatRagBlock } from './rag.js';
 import {
@@ -1080,44 +1083,64 @@ function compactPartialResults(results, maxFieldLen = 500, maxTotal = 60000) {
 // 但块数多时叠加起来仍可能整体超窗——尤其超长连载把压缩简报、阶段记忆、角色状态、
 // 脉络时间线全部拉满时。这里按 token 预算整体裁剪：优先剥离记忆/参考类大块，
 // 保留创作铁律与本章信息（裁剪只发生在真正超限时，正常书不受影响）。
+// v1.4.112 两级裁剪 + 简报保护修复：
+// 旧版把【故事状态简报】列入 DROP——压缩模式下简报是唯一前情记忆，超预算时被整块裁掉
+// 会直接剧情断裂。现分两级：第一级裁"参考类"（范文/知识库/RAG），第二级才裁"记忆类"；
+// 【故事状态简报】【当前状态卡】永远 KEEP。返回 { text, dropped } 供状态告警。
+const TRIM_KEEP_RE = /^【(角色隔离铁律|角色记忆铁律|本章信息|开篇铁律|关键衔接要求|开篇范围硬约束|开局出场限制|上一章结尾|下一章预告|大纲时序纪律|灵感设定|故事状态简报|当前状态卡|简报滞后章节摘要)/;
+const TRIM_DROP_TIER1_RE = /^【(参考范文|已导入同类小说|参考片段|RAG 检索|相关片段|文风范文|风格范文|剧情结构参考|黄金三章范例)/;
+const TRIM_DROP_TIER2_RE = /^【(前情阶段摘要|本书已确立的关键剧情事实|待回收伏笔|全书脉络时间线|分层摘要树|全书分层摘要树|全书剧情日志|最近章节摘要|硬事实库|角色成长轨迹|故事时间线|逾期伏笔警告|文风漂移警告)/;
+
 function trimUserPromptToBudget(userPrompt, budget) {
-  if (!budget || budget <= 0) return userPrompt;
-  if (estimateTokens(userPrompt) <= budget) return userPrompt;
-  // 高优先级块：即便超预算也保留（铁律与本章信息是生成质量的核心）
-  const KEEP = /^【(角色隔离铁律|角色记忆铁律|本章信息|开篇铁律|关键衔接要求|开篇范围硬约束|开局出场限制|上一章结尾|下一章预告|大纲时序纪律|灵感设定)/
-  // 低优先级块（优先剥离体积大且可被其他块兜底的记忆/参考块；保留角色与世界观等一致性锚点）
-  const DROP = /^【(故事状态简报|前情阶段摘要|本书已确立的关键剧情事实|待回收伏笔|全书脉络时间线|参考范文|已导入同类小说|分层摘要树|全书分层摘要树)/
-  const lines = userPrompt.split('\n');
-  const keepLines = [];
-  const dropLines = [];
-  let inBlock = false;
-  let blockHead = '';
-  for (const line of lines) {
-    if (/^【[^】]+】/.test(line)) {
-      blockHead = line;
-      inBlock = true;
-    }
-    if (inBlock) {
+  if (!budget || budget <= 0) return { text: userPrompt, dropped: [] };
+  if (estimateTokens(userPrompt) <= budget) return { text: userPrompt, dropped: [] };
+  const classify = (line) => {
+    if (TRIM_KEEP_RE.test(line)) return 'keep';
+    if (TRIM_DROP_TIER1_RE.test(line)) return 'drop1';
+    if (TRIM_DROP_TIER2_RE.test(line)) return 'drop2';
+    return 'keep';
+  };
+  const splitBlocks = (text) => {
+    // 把 prompt 切成块序列：每块 = 块头行 + 后续非块头行；块外散行视为独立碎片
+    const units = [];
+    let cur = null;
+    for (const line of text.split('\n')) {
       if (/^【[^】]+】/.test(line)) {
-        if (KEEP.test(line)) keepLines.push(line);
-        else if (DROP.test(line)) dropLines.push(line);
-        else keepLines.push(line); // 未知块默认保留
+        cur = { head: line, lines: [line] };
+        units.push(cur);
+      } else if (cur) {
+        cur.lines.push(line);
       } else {
-        // 块内行：归属当前块
-        if (/^【(角色隔离铁律|角色记忆铁律|本章信息|开篇铁律|关键衔接要求|开篇范围硬约束|开局出场限制|上一章结尾|下一章预告|大纲时序纪律|灵感设定)/.test(blockHead)) keepLines.push(line);
-        else if (/^【(故事状态简报|前情阶段摘要|本书已确立的关键剧情事实|待回收伏笔|全书脉络时间线|参考范文|已导入同类小说|分层摘要树|全书分层摘要树)/.test(blockHead)) dropLines.push(line);
-        else keepLines.push(line);
+        units.push({ head: '', lines: [line] });
       }
-    } else {
-      keepLines.push(line);
     }
-  }
-  let out = keepLines.join('\n');
-  if (estimateTokens(out) <= budget) return out;
-  // 仍超限（铁律与本章信息本身过大，多见于本章概要/上一章结尾超长）：按字符硬切兜底
+    return units;
+  };
+  const dropped = [];
+  const assemble = (units, allowDropTier) => {
+    const out = [];
+    for (const u of units) {
+      if (!u.head) { out.push(...u.lines); continue; }
+      const cls = classify(u.head);
+      const name = (u.head.match(/^【([^】]+)/) || [])[1] || u.head.slice(0, 12);
+      if (cls === 'keep' || (allowDropTier === 1 && cls === 'drop2')) out.push(...u.lines);
+      else if (allowDropTier >= 1 && cls === 'drop1') { if (!dropped.includes(name)) dropped.push(name); continue; }
+      else if (allowDropTier >= 2 && cls === 'drop2') { if (!dropped.includes(name)) dropped.push(name); continue; }
+      else out.push(...u.lines);
+    }
+    return out.join('\n');
+  };
+  const units = splitBlocks(userPrompt);
+  // 第一级：只裁参考类
+  let out = assemble(units, 1);
+  if (estimateTokens(out) <= budget) return { text: out, dropped };
+  // 第二级：再裁记忆类（简报/状态卡已受 KEEP 保护不在此列）
+  out = assemble(units, 2);
+  if (estimateTokens(out) <= budget) return { text: out, dropped };
+  // 仍超限（铁律与本章信息本身过大）：按字符硬切兜底
   const maxChars = Math.max(6000, Math.floor(budget * 4));
   if (out.length > maxChars) out = out.slice(0, maxChars);
-  return out;
+  return { text: out, dropped };
 }
 
 /** 安全截断文本，避免截断 UTF-8 多字节字符 */
@@ -2028,6 +2051,8 @@ router.post('/novels/import-txt/preview', (req, res) => {
 // 灵感生成器：无灵感时按「题材 + 风格」批量产出多个小说创意大纲供浏览挑选
 // 灵感生成停止通道：requestId → AbortController（进程内注册表，与 idea_runs 落库配合）
 const ideaCtrls = new Map();
+// 压缩简报连续失败计数（进程内，按小说 id；成功更新后清零）
+const compressFailCounts = new Map();
 // 用户主动停止登记：停止端点 abort 后，主循环 catch 据此区分"用户停止"与"其他取消"
 const ideaUserAborted = new Set();
 
@@ -5352,7 +5377,8 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
   // 其后的章节尚未发生，不得作为前情注入，否则会把后面的剧情提前写进本章）
   const existing = getChapter(novel.id, idx);
   const recentChapters = getRecentChapters(novel.id, 2, idx);
-  const historySummaries = buildHistorySummaries(novel.id, Math.floor(contextBudget(config) * 0.6), idx);
+  // v1.4.112：锚点采样版——预算不足丢最老摘要时，每 25 章强制保留 1 条锚点防记忆断层
+  const historySummaries = buildHistorySummariesAnchored(novel.id, Math.floor(contextBudget(config) * 0.6), idx);
   const characters = getCharacters(novel.id);
   const novelFactions = getFactions(novel.id);
 
@@ -5497,23 +5523,36 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
 
     // 全书剧情日志：每章一行确定性剧情档案（用户可手动编辑纠偏），生成第 idx 章时只注入 1..idx-1；
     // 重新生成某章保存后该行被覆盖，后续章节始终承接最新正典剧情。1M 窗口全量注入，小窗口保留最近章节。
+    // v1.4.112：压缩模式下简报替代了 memoryBlock，日志预算 0.2 → 0.28（承接正典剧情的主力）。
     let storyLogBlock = '';
     try {
-      storyLogBlock = buildStoryLogBlock(novel, idx, Math.floor(contextBudget(config) * 0.2));
+      storyLogBlock = buildStoryLogBlock(novel, idx, Math.floor(contextBudget(config) * (useCompressed ? 0.28 : 0.2)));
     } catch { storyLogBlock = ''; }
+    // 压缩模式衔接块：简报截止后新写章节的摘要 + 上一章末尾原文（无缝续写接口）
+    let continuityBlock = '';
+    if (useCompressed) {
+      try {
+        continuityBlock = buildContinuityBlock(novel.id, idx, novel.compressed_upto_chapter, { tailChars: 1200 });
+      } catch { continuityBlock = ''; }
+      const lag = (getMaxChapterIndex(novel.id) || 0) - (Number(novel.compressed_upto_chapter) || 0);
+      if (lag > 8) send({ type: 'status', message: `故事状态简报滞后 ${lag} 章，已注入滞后章节摘要兜底衔接；建议手动重新压缩更新简报` });
+    }
     const context = useCompressed
-      ? buildNovelContext(novel, characters, [], [], 0, '', novelFactions) + `\n\n【故事状态简报（已压缩，替代前情摘要与最近章节全文）】\n${novel.compressed_context}`
+      ? buildNovelContext(novel, characters, [], [], 0, '', novelFactions) + `\n\n【故事状态简报（已压缩，替代前情摘要与最近章节全文）】\n${novel.compressed_context}` + (continuityBlock ? `\n\n${continuityBlock}` : '')
       : memoryBlock
         ? buildNovelContext(novel, characters, recentChapters, [], contextBudget(config), memoryBlock, novelFactions)
         : buildNovelContext(novel, characters, recentChapters, historySummaries, contextBudget(config), 0, novelFactions);
 
-    // 待回收伏笔注入：防止前期埋下的坑被遗忘（仅取本章之前埋下的）
-    const openFores = getOpenForeshadowings(novel.id, 60, idx);
+    // 待回收伏笔注入：防止前期埋下的坑被遗忘（仅取本章之前埋下的）。
+    // v1.4.112 千章自适应：60 → min(150, 60 + chapters/20)，超长篇 open 伏笔可达数百条。
+    const totalChaptersForMem = getMaxChapterIndex(novel.id) || 0;
+    const openFores = getOpenForeshadowings(novel.id, Math.min(150, 60 + Math.floor(totalChaptersForMem / 20)), idx);
     const foresBlock = formatForeshadowList(openFores)
       ? `【待回收伏笔（前面埋下的线索，本章如未回收也须自然呼应或保持存在感，不可遗忘）】\n${formatForeshadowList(openFores)}`
       : '';
 
     // 世界观设定注入：保证长篇写作的世界观一致性
+    // 世界观设定注入：保证长篇写作的世界观一致性（v1.4.112：6000 字预算按类目优先级截断）
     const worldBlock = formatWorldSettings(getWorldSettings(novel.id))
       ? `【世界观设定（创作时须严格遵守，不得与既定设定冲突）】\n${formatWorldSettings(getWorldSettings(novel.id))}`
       : '';
@@ -5527,30 +5566,35 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       : '';
 
     // 关键剧情事实锚点：长期连载中防设定冲突与关键信息遗忘（仅取本章之前确立的）
-    const kmItems = getKeyMoments(novel.id, 80, idx);
+    // v1.4.112 千章自适应：80 → min(200, 80 + chapters/10)
+    const kmItems = getKeyMoments(novel.id, Math.min(200, 80 + Math.floor(totalChaptersForMem / 10)), idx);
     const kmBlock = formatKeyMoments(kmItems)
       ? `【本书已确立的关键剧情事实（长期记忆锚点，创作时必须遵循，不得与已发生事实矛盾，也不要重复叙述已明确交代过的事）】\n${formatKeyMoments(kmItems)}`
       : '';
 
     // 阶段记忆（卷快照）：超长连载中早期剧情不丢，注入最近阶段快照（仅取本章之前封存的阶段）
+    // v1.4.112 千章自适应：3 → min(8, 3 + chapters/200)
     const stageMemoriesBefore = getStageMemories(novel.id, idx);
-    const stageBlock = formatStageMemories(stageMemoriesBefore, 3)
-      ? `【前情阶段摘要（更早章节的长效记忆浓缩，供把握历史走向；创作时须与之一致，可自然延续其局势）】\n${formatStageMemories(stageMemoriesBefore, 3)}`
+    const stageLimit = Math.min(8, 3 + Math.floor(totalChaptersForMem / 200));
+    const stageBlock = formatStageMemories(stageMemoriesBefore, stageLimit)
+      ? `【前情阶段摘要（更早章节的长效记忆浓缩，供把握历史走向；创作时须与之一致，可自然延续其局势）】\n${formatStageMemories(stageMemoriesBefore, stageLimit)}`
       : '';
 
     // 角色档案：性格核心与言行习惯，创作时必须保持，防角色性格突变。
-    // 主角排最前 + 3500 字截断：超长连载配角档案会不断累积，无上限会挤占主角档案的上下文权重
+    // 主角排最前 + 截断（v1.4.112 千章自适应：3500 + min(2000, chapters)，防配角累积挤占主角权重）
     const profileItems = getCharacterProfiles(novel.id);
     const protagNames = new Set(characters.filter((c) => c.role_type === '主角').map((c) => c.name));
     profileItems.sort((a, b) => (protagNames.has(b.char_name) ? 1 : 0) - (protagNames.has(a.char_name) ? 1 : 0));
     let profileText = formatCharacterProfiles(profileItems);
-    if (profileText.length > 3500) profileText = profileText.slice(0, 3500);
+    const profileCap = 3500 + Math.min(2000, totalChaptersForMem);
+    if (profileText.length > profileCap) profileText = profileText.slice(0, profileCap);
     const profileBlock = profileText
       ? `【角色档案（性格核心与说话风格，创作时必须保持，不得让角色性格突变、言行前后矛盾）】\n${profileText}`
       : '';
 
     // P0-P3 增强记忆块：分层摘要树 + 结构化事实 + 角色时间线 + 故事时间线 + 逾期伏笔 + 文笔漂移
-    const enhancedMemBlock = buildEnhancedMemoryBlock(novel.id, idx);
+    // v1.4.112：压缩模式下跳过分层摘要树（与简报重复），结构化块保留
+    const enhancedMemBlock = buildEnhancedMemoryBlock(novel.id, idx, { skipHier: useCompressed });
 
     // P0-2: RAG 检索 — 检索与"上一章结尾 + 本章概要"最相关的历史片段，作为设定背景参考
     // 注意：query 若用占位符概要（自动生成占位）会导致检索结果随机、污染正文，须优先用上一章结尾兜底
@@ -5953,7 +5997,11 @@ ${existing?.hook ? `- 本章结尾钩子：${existing.hook}（全章情节要水
 
     // 整体预算封顶：各记忆块叠加超窗时，剥离低优先级块保住铁律与本章信息
     const promptBudget = Math.floor(contextBudget(config) * 0.5);
-    const userPromptFinal = trimUserPromptToBudget(userPrompt, promptBudget);
+    const trimResult = trimUserPromptToBudget(userPrompt, promptBudget);
+    const userPromptFinal = trimResult.text;
+    if (trimResult.dropped.length) {
+      send({ type: 'status', message: `上下文超预算，已自动裁剪：${trimResult.dropped.join('、')}` });
+    }
 
     send({ type: 'status', message: '上下文准备完成，正在生成正文…' });
     send({ type: 'progress', progress: 20, message: `正在生成第 ${idx} 章正文…` });
@@ -7282,40 +7330,104 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
       }
     } catch { /* 伏笔分析失败不阻塞 */ }
 
-    // 增量压缩：已启用压缩时，每新写满 5 章自动把新增剧情合并进简报
+    // 增量压缩：已启用压缩时，每新写满 N 章自动把新增剧情合并进简报。
+    // v1.4.112 健壮化：①分批（滞后 > 12 章时每批 8 章迭代，防一次性塞爆）；
+    // ②输入保真（summary 空 → content 前 800 字）③更新后实体连续性校验，
+    //   覆盖率过低重试一次，仍低则回滚保留旧简报（旧简报 + 滞后章节摘要可兜底，丢实体必断线）；
+    // ④失败重试 1 次，连续失败 ≥2 次明确告警；⑤简报膨胀（>8000 字）自动收紧。
     if (novel.context_compressed == 1) {
       const maxIdx = getMaxChapterIndex(novel.id);
-      const upto = Number(novel.compressed_upto_chapter) || 0;
-      if (maxIdx - upto >= 5) {
+      let upto = Number(novel.compressed_upto_chapter) || 0;
+      const every = Math.max(2, Number(config?.incrementalCompressEvery) || 5);
+      if (maxIdx - upto >= every) {
+        const BATCH = 8;
+        let currentBrief = String(novel.compressed_context || '');
+        let coveredUpto = upto;
+        let attempts = 0;
         try {
-          send({ type: 'status', message: '正在增量更新故事状态简报…' });
-          const newChapters = db.prepare(
-            "SELECT chapter_index, title, summary, content FROM chapters WHERE novel_id = ? AND chapter_index > ? AND content != '' ORDER BY chapter_index"
-          ).all(novel.id, upto);
-          const updInput = newChapters.map((c) => `第${c.chapter_index}章 ${c.title}：${c.summary || c.content.slice(0, 400)}`).join('\n');
-          const uRes = await chat({
-            config,
-            messages: [
-              { role: 'system', content: COMPRESS_UPDATE_SYSTEM },
-              { role: 'user', content: `【当前故事状态简报】\n${novel.compressed_context}\n\n【新增章节】\n${updInput}` }
-            ],
-            maxTokens: 2000
-          });
-          const upd = (uRes.content || '').trim();
-          if (upd) {
-            db.prepare("UPDATE novels SET compressed_context = ?, compressed_upto_chapter = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(upd, maxIdx, novel.id);
+          while (maxIdx - coveredUpto >= every && attempts < 3) {
+            attempts++;
+            send({ type: 'status', message: `正在增量更新故事状态简报（第 ${coveredUpto + 1}-${Math.min(maxIdx, coveredUpto + BATCH)} 章）…` });
+            const newChapters = db.prepare(
+              "SELECT chapter_index, title, summary, content FROM chapters WHERE novel_id = ? AND chapter_index > ? AND chapter_index <= ? AND content != '' ORDER BY chapter_index"
+            ).all(novel.id, coveredUpto, coveredUpto + BATCH);
+            if (!newChapters.length) break;
+            const updInput = newChapters.map((c) => `第${c.chapter_index}章 ${c.title}：${c.summary || String(c.content).slice(0, 800)}`).join('\n');
+            let upd = '';
+            for (let tryNo = 0; tryNo < 2 && !upd; tryNo++) {
+              try {
+                const uRes = await chat({
+                  config,
+                  messages: [
+                    { role: 'system', content: COMPRESS_UPDATE_SYSTEM },
+                    { role: 'user', content: `【当前故事状态简报】\n${currentBrief}\n\n【新增章节】\n${updInput}` }
+                  ],
+                  maxTokens: 3000
+                });
+                upd = (uRes.content || '').trim();
+              } catch { upd = ''; }
+            }
+            if (!upd) throw new Error('简报更新失败：AI 未返回内容');
+            // 实体连续性校验：新旧简报关键实体留存率过低 → 重试一次；仍低则回滚本批
+            const cont = validateBriefContinuity(currentBrief, upd);
+            if (cont.coverage < 0.7) {
+              send({ type: 'status', message: `简报实体留存率偏低（${Math.round(cont.coverage * 100)}%），正在重试…` });
+              const r2 = await chat({
+                config,
+                messages: [
+                  { role: 'system', content: COMPRESS_UPDATE_SYSTEM },
+                  { role: 'user', content: `【当前故事状态简报】\n${currentBrief}\n\n【新增章节】\n${updInput}\n\n注意：上一版合并结果丢失了以下关键名词，本次必须全部保留：\n${cont.lost.slice(0, 20).join('、')}` }
+                ],
+                maxTokens: 3000
+              });
+              const upd2 = (r2.content || '').trim();
+              const cont2 = upd2 ? validateBriefContinuity(currentBrief, upd2) : { coverage: 0 };
+              if (upd2 && cont2.coverage >= cont.coverage) { upd = upd2; }
+              else if (upd2 && cont2.coverage < cont.coverage) {
+                send({ type: 'status', message: '简报更新连续两次实体留存率偏低，已保留旧简报（滞后章节摘要将兜底衔接）' });
+                break;
+              }
+            }
+            currentBrief = upd;
+            coveredUpto = newChapters.at(-1).chapter_index;
           }
-        } catch { /* 增量压缩失败不阻塞 */ }
+          if (currentBrief && currentBrief !== novel.compressed_context) {
+            db.prepare("UPDATE novels SET compressed_context = ?, compressed_upto_chapter = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(currentBrief, coveredUpto, novel.id);
+            const health = estimateBriefHealth(currentBrief);
+            if (health.score < 60) send({ type: 'status', message: `简报健康度偏低（${health.score} 分）：${health.issues[0] || ''}，建议手动重新压缩` });
+          }
+        } catch (e) {
+          // 增量压缩失败不阻塞生成；连续失败提示用户简报已滞后（进程内计数，跨请求累计）
+          const fk = `compress_fail_${novel.id}`;
+          compressFailCounts.set(fk, (compressFailCounts.get(fk) || 0) + 1);
+          const fails = compressFailCounts.get(fk);
+          if (fails >= 2) {
+            send({ type: 'status', message: `故事状态简报已连续 ${fails} 次更新失败，当前滞后至第 ${upto} 章；生成将注入滞后章节摘要兜底衔接，建议稍后手动重新压缩` });
+          }
+        }
       }
     }
 
     // 自动首次压缩：未启用压缩时，若最近已写章节占用上下文占比超过阈值，自动压缩为故事简报
-    if (shouldAutoCompress(novel, config, getRecentChapters(novel.id, 3).reduce((s, c) => s + countWords(c.content || ''), 0))) {
+    // 自动首次压缩：未启用压缩时，若实际注入量（memory.txt + 最近章节全文 + 摘要链）
+    // 占上下文预算超过阈值，自动压缩为故事简报。
+    // v1.4.112：从"仅最近 3 章字数"改为"完整注入量估算"——memory.txt 与摘要链
+    // 同样随章节增长，只看最近 3 章会触发过晚，长篇中后期上下文早就爆了。
+    {
+      let ctxLoad = getRecentChapters(novel.id, 3).reduce((s, c) => s + countWords(c.content || ''), 0);
       try {
-        send({ type: 'status', message: '已写章节较多，正在自动压缩上下文…' });
-        await compressNovelContext(novel, config, { send, ctrl });
-        send({ type: 'status', message: '上下文已自动压缩为故事简报，后续生成将更省 tokens' });
-      } catch { /* 自动压缩失败不阻塞，下次生成再试 */ }
+        const memText = await readMemoryFile(novel);
+        if (memText) ctxLoad += countWords(memText);
+      } catch { /* memory.txt 不存在按 0 计 */ }
+      ctxLoad += buildHistorySummaries(novel.id, Math.floor(contextBudget(config) * 0.6), idx + 1)
+        .reduce((s, c) => s + countWords(c.summary || ''), 0);
+      if (shouldAutoCompress(novel, config, ctxLoad)) {
+        try {
+          send({ type: 'status', message: '已写章节较多，正在自动压缩上下文…' });
+          await compressNovelContext(novel, config, { send, ctrl });
+          send({ type: 'status', message: '上下文已自动压缩为故事简报，后续生成将更省 tokens' });
+        } catch { /* 自动压缩失败不阻塞，下次生成再试 */ }
+      }
     }
 
     // 大纲进度跟踪：每 5 章让 AI 校准大纲，防止长篇后期剧情偏离原大纲
@@ -7436,6 +7548,12 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
       upsertStoryLogEntry(novel, idx, title, chSum || String(full).replace(/\s+/g, '').slice(0, 120));
       await compressSummariesIfNeeded(novel.id, idx, config);
     } catch { /* 分层摘要失败不阻塞 */ }
+
+    // v1.4.112 千章记忆归档：每 50 章把废弃事实/过老时间线移入 memory_archive，
+    // 防止表膨胀拖慢千章级查询；归档可恢复、可审计。
+    if (idx % 50 === 0) {
+      try { pruneMemoryTables(novel.id); } catch { /* 归档失败不阻塞 */ }
+    }
 
     // P0-2: 存储章节 chunks 供 RAG 检索
     try { storeChunks(novel.id, idx, full); } catch { /* chunk 存储失败不阻塞 */ }
@@ -7645,6 +7763,53 @@ router.get('/novels/:id/character-timeline', (req, res) => {
   res.json(rows);
 });
 
+// v1.4.112: 上下文装配报告 — 各记忆块体量明细 + 简报健康度 + 滞后状态（用户可查）
+router.get('/novels/:id/context-report', (req, res) => {
+  const novel = getNovel(req.params.id);
+  if (!novel) return res.status(404).json({ error: '小说不存在' });
+  const { config, error } = requireLLM();
+  if (error) return res.status(400).json({ error: error.message });
+  const idx = (getMaxChapterIndex(novel.id) || 0) + 1;
+  const totalCh = getMaxChapterIndex(novel.id) || 0;
+  const useCompressed = novel.context_compressed == 1 && novel.compressed_context;
+  const parts = [];
+  if (useCompressed) {
+    parts.push(['故事状态简报', novel.compressed_context]);
+    try { parts.push(['简报衔接块', buildContinuityBlock(novel.id, idx, novel.compressed_upto_chapter, { tailChars: 1200 })]); } catch { /* 忽略 */ }
+  }
+  try { parts.push(['全书剧情日志', buildStoryLogBlock(novel, idx, Math.floor(contextBudget(config) * (useCompressed ? 0.28 : 0.2)))]); } catch { /* 忽略 */ }
+  try {
+    const eb = buildEnhancedMemoryBlock(novel.id, idx, { skipHier: useCompressed });
+    parts.push(['增强记忆块（事实/时间线/伏笔/漂移）', eb]);
+  } catch { /* 忽略 */ }
+  try { parts.push(['硬事实库', formatFactsBlock(novel.id, idx)]); } catch { /* 忽略 */ }
+  try { parts.push(['关键剧情事实', formatKeyMoments(getKeyMoments(novel.id, Math.min(200, 80 + Math.floor(totalCh / 10)), idx))]); } catch { /* 忽略 */ }
+  const report = summarizeContextParts(parts);
+  const briefHealth = useCompressed ? estimateBriefHealth(novel.compressed_context) : null;
+  const lag = useCompressed ? totalCh - (Number(novel.compressed_upto_chapter) || 0) : null;
+  const archiveCount = db.prepare('SELECT COUNT(*) c FROM memory_archive WHERE source_id IN (SELECT id FROM novels WHERE id = ?)').get(novel.id)?.c || 0;
+  res.json({
+    novelId: novel.id,
+    totalChapters: totalCh,
+    compressed: useCompressed,
+    compressedUpto: Number(novel.compressed_upto_chapter) || 0,
+    briefLagChapters: lag,
+    briefHealth,
+    contextBudget: contextBudget(config),
+    estimatedTokens: report.tokens,
+    budgetUsagePct: Math.round((report.tokens / Math.max(1, contextBudget(config))) * 100),
+    blocks: report.detail,
+    archivedMemoryRows: archiveCount,
+    advisory: (() => {
+      const tips = [];
+      if (useCompressed && lag > 8) tips.push(`简报滞后 ${lag} 章，建议手动重新压缩`);
+      if (useCompressed && briefHealth && briefHealth.score < 60) tips.push(`简报健康度 ${briefHealth.score} 分，建议重新压缩：${(briefHealth.issues || []).join('；')}`);
+      if (!useCompressed && totalCh > 60) tips.push('章节较多，建议手动压缩上下文以提升生成质量');
+      return tips;
+    })()
+  });
+});
+
 // 文笔漂移历史
 router.get('/novels/:id/style-drift', (req, res) => {
   const novel = getNovel(req.params.id);
@@ -7695,6 +7860,8 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
 
   // v1.4.111 参考作品人物隔离黑名单（独立润色路由自算）
   const polishBorrowedNamesBlock = buildBorrowedNamesBlock(getNovelBorrowedNames(novel));
+  // v1.4.112 润色防漂移：注入角色硬事实（截断 2000，含本章确立的），改写不得改变境界/能力/关键物品
+  const factsBlockShort = (() => { try { return String(formatFactsBlock(novel.id, idx + 1, 2000) || ''); } catch { return ''; } })();
   const { ctrl, send, end } = startSSE(req, res);
   send({ type: 'status', message: `正在去除「${chapter.title}」的 AI 味…` });
   send({ type: 'progress', progress: 5, message: `正在去除「${chapter.title}」的 AI 味…` });
@@ -7712,7 +7879,7 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
       const iter = await iteratePolish(config, novel, chapter.content, {
         onStatus: (m) => send({ type: 'status', message: m }),
         maxRounds: AI_MAX_ROUNDS,
-        opts: { knowledgeBlock, skillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, chapter.chapter_index), borrowedNamesBlock: polishBorrowedNamesBlock, ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }
+        opts: { knowledgeBlock, skillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, chapter.chapter_index), borrowedNamesBlock: polishBorrowedNamesBlock, factsBlock: factsBlockShort, ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }
       });
       if (!iter.text.trim()) return end({ type: 'error', message: 'AI 未返回内容，请重试。' });
       const finalText = cleanAiText(iter.text.trim());
@@ -7746,8 +7913,8 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
       const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
       const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
       await runLLMStream(config, [
-        { role: 'system', content: buildPolishSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: polishBorrowedNamesBlock, ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }) },
-        { role: 'user', content: `以下是一章小说原稿。请按人类写作风格整体改写，彻底去除一切 AI 痕迹，保留剧情与人设。\n\n原稿：\n${chapter.content}` }
+        { role: 'system', content: buildPolishSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: polishBorrowedNamesBlock, factsBlock: factsBlockShort, ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }) },
+        { role: 'user', content: `以下是一章小说原稿。请按人类写作风格整体改写，彻底去除一切 AI 痕迹，保留剧情与人设。改写时硬事实（境界/能力/物品/时间线）必须与原稿一致，不得漂移。\n\n${factsBlockShort ? `【硬事实参考（改写不得与之冲突）】\n${factsBlockShort}\n\n` : ''}原稿：\n${chapter.content}` }
       ], {
         ctrl,
         task: 'polishing',
@@ -7803,16 +7970,16 @@ router.post('/novels/:id/chapters/:idx/revise', async (req, res) => {
 
   try {
     let full = '';
-    const knowledgeIds = getNovelKnowledgeIds(novel);
-    const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
-    const skillIds = getNovelSkillIds(novel);
-    const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
-    const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
+      const knowledgeIds = getNovelKnowledgeIds(novel);
+      const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
+      const skillIds = getNovelSkillIds(novel);
+      const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
+      const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
     await runLLMStream(config, [
-      { role: 'system', content: buildReviseSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: reviseBorrowedNamesBlock, ...buildStyleInjection(novel, instructions + ' ' + String(chapter.content || '').slice(0, 1500)) }) },
-      { role: 'user', content: `以下是第 ${idx} 章《${chapter.title}》原稿与作者的修改要求。请只按修改要求改写，未被要求的段落保持原样，输出改写后的完整正文。
+      { role: 'system', content: buildReviseSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: reviseBorrowedNamesBlock, factsBlock: factsBlockShort, ...buildStyleInjection(novel, instructions + ' ' + String(chapter.content || '').slice(0, 1500)) }) },
+      { role: 'user', content: `以下是第 ${idx} 章《${chapter.title}》原稿与作者的修改要求。请只按修改要求改写，未被要求的段落保持原样，输出改写后的完整正文。改写时硬事实（境界/能力/物品/时间线）必须与原稿一致，不得漂移。
 
-【作者的修改要求】
+${factsBlockShort ? `【硬事实参考（改写不得与之冲突）】\n${factsBlockShort}\n\n` : ''}【作者的修改要求】
 ${instructions}
 
 【原稿】
@@ -8151,6 +8318,22 @@ async function compressNovelContext(novel, config, { send, ctrl } = {}) {
     const hier = buildHierarchicalContext(novel.id, chapters.length + 1);
     if (hier) input += `【全书分层摘要树（早期章节浓缩，压缩时须优先保留这些长期设定的因果脉络）】\n${hier}\n\n`;
   } catch { /* 分层摘要失败不阻塞 */ }
+  // v1.4.112 结构化记忆并入：伏笔清单/硬事实/故事时间线是简报最容易丢的三类信息，
+  // 单靠叙事压缩必然丢线；直接作为输入交给压缩器合并进简报与状态卡。
+  try {
+    const fores = db.prepare("SELECT content, chapter_index, expected_recall_chapter FROM foreshadowings WHERE novel_id = ? AND status = 'open' ORDER BY chapter_index").all(novel.id);
+    if (fores.length) {
+      input += `【未回收伏笔清单（合并进简报的活跃悬念部分，一条都不能丢）】\n${fores.map((f) => `- 第${f.chapter_index}章埋下：${f.content}${f.expected_recall_chapter ? `（预期第${f.expected_recall_chapter}章回收）` : ''}`).join('\n')}\n\n`;
+    }
+  } catch { /* 伏笔读取失败不阻塞 */ }
+  try {
+    const factsBlock = formatFactsBlock(novel.id, null);
+    if (factsBlock) input += `【硬事实库（角色属性/能力/世界状态，合并进简报与状态卡）】\n${factsBlock}\n\n`;
+  } catch { /* 事实库读取失败不阻塞 */ }
+  try {
+    const tl = formatTimelineSummary(novel.id, (chapters.at(-1)?.chapter_index || 0) + 1);
+    if (tl) input += `【故事时间线（故事内时间流逝，状态卡的"当前时间/位置"以此为准）】\n${tl}\n\n`;
+  } catch { /* 时间线读取失败不阻塞 */ }
   for (const c of chapters) {
     const line = `第${c.chapter_index}章 ${c.title}：${c.summary || c.content.slice(0, 300)}`;
     if (input.length + line.length > 60000) { omitted++; continue; }
@@ -8167,10 +8350,17 @@ async function compressNovelContext(novel, config, { send, ctrl } = {}) {
     onDelta: (d) => { full += d; if (send) send({ type: 'delta', content: d }); }
   });
   if (!full.trim()) throw new Error('压缩失败：AI 未返回内容，请重试。');
+  full = full.trim();
+  // v1.4.112 压缩质量自检：实体覆盖率 + 健康度报告，帮用户确认压缩是否可靠
+  const health = estimateBriefHealth(full);
+  if (send) {
+    const issues = health.issues.length ? `；注意：${health.issues[0]}` : '；要素完整';
+    send({ type: 'status', message: `压缩完成：${full.length} 字，健康度 ${health.score} 分${issues}` });
+  }
   const maxIdx = chapters.at(-1)?.chapter_index || getMaxChapterIndex(novel.id);
   db.prepare("UPDATE novels SET compressed_context = ?, context_compressed = 1, compressed_upto_chapter = ?, updated_at = datetime('now','localtime') WHERE id = ?")
-    .run(full.trim(), maxIdx, novel.id);
-  return full.trim();
+    .run(full, maxIdx, novel.id);
+  return full;
 }
 
 router.post('/novels/:id/compress', async (req, res) => {

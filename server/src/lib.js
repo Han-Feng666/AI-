@@ -190,16 +190,47 @@ export function formatForeshadowList(items) {
     .join('\n');
 }
 
-// 关键剧情事实锚点：长期连载中防止设定冲突与关键信息遗忘
+// 关键剧情事实锚点：长期连载中防止设定冲突与关键信息遗忘。
+// v1.4.112 千章锚点采样：默认只取最近 limit 条时，千章后前期事实永远不露出。
+// 改为两级：最近 60% 名额给最新事实，其余名额按每 50 章一个锚点从更早事实中采样，
+// 保证"开篇设定/中期转折"在超长篇中仍可见。
 export function getKeyMoments(novelId, limit = 80, beforeIndex = null) {
-  if (beforeIndex !== null) {
-    return db.prepare(
-      'SELECT * FROM novel_key_moments WHERE novel_id = ? AND chapter_index < ? ORDER BY id DESC LIMIT ?'
-    ).all(novelId, beforeIndex, limit).reverse();
+  const ANCHOR_EVERY = 50;
+  const total = beforeIndex !== null
+    ? db.prepare('SELECT COUNT(*) c FROM novel_key_moments WHERE novel_id = ? AND chapter_index < ?').get(novelId, beforeIndex)?.c || 0
+    : db.prepare('SELECT COUNT(*) c FROM novel_key_moments WHERE novel_id = ?').get(novelId)?.c || 0;
+  if (total <= limit) {
+    return beforeIndex !== null
+      ? db.prepare('SELECT * FROM novel_key_moments WHERE novel_id = ? AND chapter_index < ? ORDER BY id DESC LIMIT ?').all(novelId, beforeIndex, limit).reverse()
+      : db.prepare('SELECT * FROM novel_key_moments WHERE novel_id = ? ORDER BY id DESC LIMIT ?').all(novelId, limit).reverse();
   }
-  return db.prepare(
-    'SELECT * FROM novel_key_moments WHERE novel_id = ? ORDER BY id DESC LIMIT ?'
-  ).all(novelId, limit).reverse();
+  const recentN = Math.max(Math.floor(limit * 0.6), 10);
+  const recent = beforeIndex !== null
+    ? db.prepare('SELECT * FROM novel_key_moments WHERE novel_id = ? AND chapter_index < ? ORDER BY id DESC LIMIT ?').all(novelId, beforeIndex, recentN)
+    : db.prepare('SELECT * FROM novel_key_moments WHERE novel_id = ? ORDER BY id DESC LIMIT ?').all(novelId, recentN);
+  const recentIds = new Set(recent.map((r) => r.id));
+  const minRecentCh = recent.length ? Math.min(...recent.map((r) => r.chapter_index)) : 0;
+  const anchorQuota = limit - recent.length;
+  const anchors = [];
+  if (anchorQuota > 0) {
+    const older = beforeIndex !== null
+      ? db.prepare('SELECT * FROM novel_key_moments WHERE novel_id = ? AND chapter_index < ? ORDER BY chapter_index').all(novelId, beforeIndex)
+      : db.prepare('SELECT * FROM novel_key_moments WHERE novel_id = ? ORDER BY chapter_index').all(novelId);
+    const bucket = new Map();
+    for (const r of older) {
+      if (recentIds.has(r.id) || r.chapter_index >= minRecentCh) continue;
+      const b = Math.floor(Number(r.chapter_index || 0) / ANCHOR_EVERY);
+      if (!bucket.has(b)) bucket.set(b, []);
+      bucket.get(b).push(r);
+    }
+    // 每桶取 1 条（内容最长的优先，信息量更大）
+    for (const items of bucket.values()) {
+      items.sort((a, b) => String(b.content).length - String(a.content).length);
+      anchors.push(items[0]);
+    }
+    anchors.sort((a, b) => a.chapter_index - b.chapter_index);
+  }
+  return [...anchors.slice(-anchorQuota), ...recent].sort((a, b) => (a.chapter_index || 0) - (b.chapter_index || 0));
 }
 
 export function formatKeyMoments(items) {
@@ -344,20 +375,47 @@ export function getWorldSettings(novelId) {
   return db.prepare("SELECT * FROM world_settings WHERE novel_id = ? ORDER BY CASE category WHEN '人物' THEN 0 WHEN '地点' THEN 1 WHEN '势力' THEN 2 WHEN '物品' THEN 3 WHEN '时间线' THEN 4 WHEN '其他' THEN 5 END, id").all(novelId);
 }
 
-export function formatWorldSettings(items) {
+// v1.4.112 预算截断：千章后 world_settings 累积巨大，超预算按类目优先级
+// （人物>地点>势力>物品>时间线>其他）保留，整类省略并注明。
+export function formatWorldSettings(items, budget = 6000) {
   if (!items || !items.length) return '';
   const groups = {};
   for (const s of items) {
     (groups[s.category || '其他'] = groups[s.category || '其他'] || []).push(s);
   }
+  const PRIORITY = ['人物', '地点', '势力', '物品', '时间线', '其他'];
   const lines = [];
-  for (const [cat, list] of Object.entries(groups)) {
-    lines.push(`【${cat}】`);
-    for (const s of list) {
-      lines.push(`- ${s.name}：${s.content}`);
+  let used = 0, omittedCats = [];
+  for (const cat of PRIORITY) {
+    const list = groups[cat];
+    if (!list || !list.length) continue;
+    const catLines = [`【${cat}】`, ...list.map((s) => `- ${s.name}：${s.content}`)];
+    const catLen = catLines.join('\n').length;
+    if (used + catLen > budget) {
+      // 类目本身超预算：逐条装入直到放不下
+      let partial = [`【${cat}】`];
+      for (const s of list) {
+        const l = `- ${s.name}：${s.content}`;
+        if (used + partial.join('\n').length + l.length > budget) { omittedCats.push(cat); break; }
+        partial.push(l);
+      }
+      if (partial.length > 1) { lines.push(...partial); used += partial.join('\n').length + 1; }
+      continue;
     }
+    lines.push(...catLines);
+    used += catLen + 1;
   }
-  return lines.join('\n');
+  const extraCats = Object.keys(groups).filter((c) => !PRIORITY.includes(c));
+  for (const cat of extraCats) {
+    const list = groups[cat];
+    const catLines = [`【${cat}】`, ...list.map((s) => `- ${s.name}：${s.content}`)];
+    if (used + catLines.join('\n').length > budget) { omittedCats.push(cat); continue; }
+    lines.push(...catLines);
+    used += catLines.join('\n').length + 1;
+  }
+  if (!lines.length) return '';
+  const note = omittedCats.length ? `\n（另有 ${omittedCats.join('、')} 类设定因篇幅未列出，完整内容见设定面板，引用时不得与其冲突）` : '';
+  return lines.join('\n') + note;
 }
 
 // 逐章摘要链：按 token 预算保留摘要，最近优先（预算不足时丢最老摘要）
@@ -378,6 +436,53 @@ export function buildHistorySummaries(novelId, budgetTokens, beforeIndex = null)
   return kept;
 }
 
+// 千章锚点采样（v1.4.112）：预算不足丢最老摘要时，中间剧情会出现"记忆断层"——
+// 最近 N 章很细、更早全部消失。改为两级保留：最近优先 + 每 25 章强制保留 1 条锚点
+// （卷首/重大转折大概率落在锚点上），断层从"几百章"缩到"最多 25 章"。
+// 腾位策略：从已保留的非锚点中挑成本足够、离锚点最近的牺牲者，保护最新 2 条与全书首章。
+const HISTORY_ANCHOR_EVERY = 25;
+export function buildHistorySummariesAnchored(novelId, budgetTokens, beforeIndex = null) {
+  const rows = buildHistorySummaries(novelId, 0, beforeIndex);
+  if (!budgetTokens || budgetTokens <= 0 || rows.length <= 1) return rows;
+  const lineOf = (r) => `第${r.chapter_index}章 ${r.title}：${r.summary}`;
+  const cost = (r) => estimateTokens(lineOf(r)) + 1;
+  const isAnchor = (r) => (Number(r.chapter_index) - 1) % HISTORY_ANCHOR_EVERY === 0;
+  const kept = [];
+  let used = 0;
+  let brokeAt = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const t = cost(rows[i]);
+    if (used + t > budgetTokens) { brokeAt = i; break; }
+    kept.unshift(rows[i]);
+    used += t;
+  }
+  if (brokeAt < 0) return kept;
+  const keptSet = new Set(kept.map((r) => r.chapter_index));
+  for (let i = brokeAt; i >= 0; i--) {
+    const r = rows[i];
+    if (!isAnchor(r)) continue;
+    const t = cost(r);
+    if (used + t <= budgetTokens) { kept.unshift(r); used += t; keptSet.add(r.chapter_index); continue; }
+    // 腾位：从已保留的非锚点里找成本 >= 锚点、离锚点最近、避开首章的牺牲者。
+    // 保护最新 2 条（预算极小时保护数降为 0，锚点优先于"最后一条摘要"）。
+    const protectNewest = Math.min(2, Math.floor(kept.length / 2));
+    const candidates = kept
+      .filter((x) => !isAnchor(x)
+        && x.chapter_index !== rows[0].chapter_index
+        && kept.filter((y) => y.chapter_index > x.chapter_index).length >= protectNewest
+        && cost(x) >= t)
+      .sort((a, b) => Math.abs(a.chapter_index - r.chapter_index) - Math.abs(b.chapter_index - r.chapter_index));
+    const victim = candidates[0];
+    if (!victim) continue;
+    kept.splice(kept.indexOf(victim), 1);
+    used = used - cost(victim) + t;
+    kept.unshift(r);
+    keptSet.add(r.chapter_index);
+  }
+  kept.sort((a, b) => a.chapter_index - b.chapter_index);
+  return kept;
+}
+
 export function getNovelProgressText(novel, recentChapters) {
   const lines = [];
   lines.push(`书名：${novel.title || '未命名'}`);
@@ -391,6 +496,121 @@ export function getNovelProgressText(novel, recentChapters) {
     }
   }
   return lines.join('\n');
+}
+
+// ---------- v1.4.112: 上下文压缩质量与超长篇连续性 ----------
+
+// 中文专有名词候选提取（用于简报实体追踪）：不追求精确 NER——只要新旧简报
+// 用同一套规则，覆盖率对比就有意义。策略：书名号/引号内容 + 2 字窗口(频次>=3)
+// + 3 字窗口(频次>=2)，再用"包含归属"去重（片段属于更长的已收录实体时剔除）。
+export function extractBriefEntities(brief) {
+  const text = String(brief || '');
+  if (!text) return new Set();
+  const found = new Set();
+  // 1. 书名号/引号内的词（功法/地名/物品等）
+  for (const m of text.matchAll(/[《“]([^《》”]{2,8})[》”]/g)) found.add(m[1]);
+  // 2. 滑动窗口频次统计
+  const cn = text.replace(/[^\u4e00-\u9fa5]/g, '|'); // 非中文字符作分隔，防跨标点串词
+  const freq2 = new Map();
+  const freq3 = new Map();
+  for (const seg of cn.split('|')) {
+    for (let i = 0; i + 2 <= seg.length; i++) {
+      const w2 = seg.slice(i, i + 2);
+      freq2.set(w2, (freq2.get(w2) || 0) + 1);
+      if (i + 3 <= seg.length) {
+        const w3 = seg.slice(i, i + 3);
+        freq3.set(w3, (freq3.get(w3) || 0) + 1);
+      }
+    }
+  }
+  for (const [w, n] of freq2) if (n >= 3) found.add(w);
+  for (const [w, n] of freq3) if (n >= 2) found.add(w);
+  // 3. 去重归属：2 字窗口若是某个已收录 3 字实体的子串且频次相近，剔除片段
+  for (const w2 of [...found]) {
+    if (w2.length !== 2) continue;
+    for (const [w3, n3] of freq3) {
+      if (n3 >= 2 && w3.includes(w2)) { found.delete(w2); break; }
+    }
+  }
+  // 4. 过滤常见虚词/通用词
+  const STOP = new Set(['他们', '自己', '一个', '什么', '没有', '这个', '已经', '但是', '可是', '因为', '所以', '如果', '现在', '知道', '觉得', '然后', '之后', '这些', '那些', '一下', '起来', '出来', '时候', '东西', '地方', '样子', '如何', '成为', '出现', '发现', '开始', '继续', '决定', '准备', '为了', '而且', '还是', '不是', '就是', '也是', '都是', '一阵', '一声', '有些', '一点', '一起', '起来']);
+  for (const w of [...found]) if (STOP.has(w)) found.delete(w);
+  return found;
+}
+
+// 简报健康度：字数区间 + 状态卡存在 + 悬念/伏笔要素 + 实体密度
+export function estimateBriefHealth(brief) {
+  const text = String(brief || '').trim();
+  const issues = [];
+  if (!text) return { score: 0, issues: ['简报为空'] };
+  const len = text.length;
+  if (len < 300) issues.push(`简报过短（${len} 字，信息量不足）`);
+  if (len > 8000) issues.push(`简报过长（${len} 字，占用上下文过多）`);
+  const hasStateCard = /【?当前状态卡】?|当前状态[:：]/.test(text);
+  if (!hasStateCard) issues.push('缺少【当前状态卡】（主角状态/位置/活跃悬念等结构化要素）');
+  const suspenseHits = (text.match(/悬念|伏笔|未解|待查|谜团|下落不明|尚未/g) || []).length;
+  if (suspenseHits === 0) issues.push('未提及任何悬念/伏笔状态，长篇续写易丢线');
+  const entities = extractBriefEntities(text);
+  if (entities.size < 5) issues.push(`关键实体过少（${entities.size} 个），专名可能被压缩丢失`);
+  let score = 100;
+  score -= Math.max(0, 300 - len) / 3;            // 过短惩罚
+  score -= Math.max(0, len - 8000) / 100;          // 过长惩罚
+  if (!hasStateCard) score -= 25;
+  if (suspenseHits === 0) score -= 20;
+  if (entities.size < 5) score -= 15;
+  return { score: Math.max(0, Math.round(score)), issues, length: len, entityCount: entities.size };
+}
+
+// 新旧简报连续性校验：旧简报的关键实体在新简报中的留存率。
+// 返回 { coverage, lost }；coverage < 阈值说明增量压缩丢信息，剧情可能断线。
+export function validateBriefContinuity(oldBrief, newBrief) {
+  const oldEnts = extractBriefEntities(oldBrief);
+  if (!oldEnts.size) return { coverage: 1, lost: [] };
+  const newText = String(newBrief || '');
+  let hit = 0;
+  const lost = [];
+  for (const e of oldEnts) {
+    if (newText.includes(e)) hit++;
+    else lost.push(e);
+  }
+  return { coverage: hit / oldEnts.size, lost: lost.slice(0, 30) };
+}
+
+// 压缩模式衔接块：简报只覆盖到 compressed_upto_chapter，之后新写章节靠
+// "滞后章节摘要 + 上一章末尾原文"无缝续写。三段全空返回空串。
+export function buildContinuityBlock(novelId, idx, compressedUpto, { tailChars = 1200, briefLagSummaryChapters = 5 } = {}) {
+  const parts = [];
+  const upto = Number(compressedUpto) || 0;
+  // 1. 简报截止后新写章节的摘要（简报未覆盖的剧情缝隙）
+  if (upto > 0 && idx - 1 > upto) {
+    const rows = db.prepare(
+      "SELECT chapter_index, title, summary FROM chapters WHERE novel_id = ? AND chapter_index > ? AND chapter_index < ? AND summary != '' ORDER BY chapter_index DESC LIMIT ?"
+    ).all(novelId, upto, idx, briefLagSummaryChapters);
+    if (rows.length) {
+      const lines = rows.reverse().map((c) => `第${c.chapter_index}章 ${c.title}：${c.summary}`);
+      parts.push(`【简报滞后章节摘要（故事状态简报截止第${upto}章，以下为之后新写章节的剧情，必须无缝衔接）】\n${lines.join('\n')}`);
+    }
+  }
+  // 2. 上一章末尾原文（文风与场景的无缝接口）
+  const prev = db.prepare("SELECT content FROM chapters WHERE novel_id = ? AND chapter_index = ? AND content != ''").get(novelId, idx - 1);
+  if (prev) {
+    const tail = String(prev.content).slice(-tailChars);
+    parts.push(`【上一章结尾原文（紧接此场景续写，人称/时间/地点必须连贯）】\n${tail}`);
+  }
+  return parts.join('\n\n');
+}
+
+// 上下文装配报告：生成前统计各记忆块体量，用于监控与告警
+export function summarizeContextParts(parts) {
+  const detail = [];
+  let total = 0;
+  for (const [name, text] of parts) {
+    const t = String(text || '');
+    if (!t) continue;
+    detail.push({ name, chars: t.length, tokens: estimateTokens(t) });
+    total += t.length;
+  }
+  return { total, tokens: detail.reduce((s, d) => s + d.tokens, 0), detail };
 }
 
 // ---------- AI 高频词黑名单硬过滤 ----------

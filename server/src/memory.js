@@ -23,20 +23,24 @@ export function getLevelSummaries(novelId, level, fromCh, toCh) {
     .all(novelId, level, fromCh || 0, toCh || 999999);
 }
 
-// 分层组装 context：最近 N 章用 level-0 单章摘要，更远用 level-1/2/3/4。
+// 分层组装 context：最近 N 章用 level-0 单章摘要，更远用 level-1/2/3/4/5。
 // 自适应窗口：超长连载（几百章）时每一层只取「最近的若干块」，更早的内容交给更高层摘要，
 // 避免提示词无限膨胀，同时保证最近的情节颗粒度最细。
-export function buildHierarchicalContext(novelId, currentIdx) {
+// v1.4.112 千章扩容：MAX_L2 6→8 / MAX_L3 3→5 / MAX_L4 2→4，新增 L5（2000 章块）注入；
+// 总预算 maxChars 超限时从最老层裁剪，尾部注明实际覆盖范围。
+export function buildHierarchicalContext(novelId, currentIdx, maxChars = 12000) {
   const RECENT_L0 = 5;   // 最近 5 章用单章摘要
   const L1_SIZE = 5;     // level-1 覆盖 5 章
   const L2_SIZE = 25;    // level-2 覆盖 25 章
   const L3_SIZE = 100;   // level-3 覆盖 100 章
   const L4_SIZE = 400;   // level-4 覆盖 400 章（仅超长连载生成）
+  const L5_SIZE = 2000;  // level-5 覆盖 2000 章（千万字级连载生成）
   // 每层最多保留的块数（更早的由更高层覆盖）
   const MAX_L1 = 8;
-  const MAX_L2 = 6;
-  const MAX_L3 = 3;
-  const MAX_L4 = 2;
+  const MAX_L2 = 8;
+  const MAX_L3 = 5;
+  const MAX_L4 = 4;
+  const MAX_L5 = 2;
 
   const l0Start = Math.max(1, currentIdx - RECENT_L0);
   const l0Rows = getLevelSummaries(novelId, 0, l0Start, currentIdx - 1);
@@ -84,7 +88,7 @@ export function buildHierarchicalContext(novelId, currentIdx) {
     }
   }
 
-  // level-4 全书总览（仅超长连载，通常 1-2 段，概括最久远的历史走向）
+  // level-4 全书总览（仅超长连载，概括最久远的历史走向）
   const l4End = l0Start - L3_SIZE - 1;
   if (l4End >= 1) {
     const l4Rows = getLevelSummaries(novelId, 4, 1, l4End);
@@ -95,7 +99,26 @@ export function buildHierarchicalContext(novelId, currentIdx) {
     }
   }
 
-  return parts.length ? parts.join('\n') : '';
+  // level-5 千万字级总览（v1.4.112：2000 章块，覆盖 L4 之后的极早历史）
+  const l5End = l0Start - L4_SIZE - 1;
+  if (l5End >= 1) {
+    const l5Rows = getLevelSummaries(novelId, 5, 1, l5End);
+    if (l5Rows.length) {
+      const recent = l5Rows.slice(-MAX_L5);
+      parts.push(`\n【史诗级历史总览（千万字长篇的极早期记忆，仅存长线因果）】`);
+      recent.forEach((r) => parts.push(`第${r.start_chapter}-${r.end_chapter}章：${r.summary}`));
+    }
+  }
+
+  let out = parts.length ? parts.join('\n') : '';
+  // 总预算裁剪：超限时按"块"从最老层（数组尾部）丢弃，直到不超预算
+  if (maxChars && out.length > maxChars) {
+    while (out.length > maxChars && parts.length > 2) parts.pop();
+    out = parts.join('\n');
+    if (out.length > maxChars) out = out.slice(0, maxChars);
+    out += '\n（注：记忆树已按上下文预算裁剪，更早剧情以硬事实库、阶段摘要与故事状态简报为准）';
+  }
+  return out;
 }
 
 // 压缩 level N：取 level N-1 的摘要合并成 level N
@@ -201,7 +224,11 @@ export function checkFactConflicts(novelId, newFacts, chapterIdx) {
 // 事实库块预算截断：超长连载（数百章）事实持续累积，无上限会挤占生成上下文。
 // 截断策略：角色事实（character）优先 → 其余按组内最新章号降序（越近确立越可能与当章相关）
 // → 超预算省略并注明规模，防模型误以为"没有更多设定"；首组无条件保留，保证事实块永不为空。
-export function formatFactsBlock(novelId, currentIdx = null, budget = 4200) {
+// v1.4.112 千章自适应：预算随总章数放大（4200 基线 + 每章 4，封顶 10000），
+// 单组条目上限 12（防单角色刷屏，超出保留最新 12 条并注明）。
+export function formatFactsBlock(novelId, currentIdx = null, budget = null) {
+  const totalCh = db.prepare('SELECT MAX(chapter_index) m FROM chapters WHERE novel_id = ?').get(novelId)?.m || 0;
+  if (budget === null || !Number.isFinite(budget)) budget = Math.min(10000, 4200 + totalCh * 4);
   const facts = getActiveFacts(novelId, currentIdx, 3000);
   if (!facts.length) return '';
   const grouped = new Map();
@@ -210,11 +237,17 @@ export function formatFactsBlock(novelId, currentIdx = null, budget = 4200) {
     if (!grouped.has(k)) grouped.set(k, []);
     grouped.get(k).push(f);
   }
-  const groups = [...grouped.entries()].map(([k, items]) => ({
-    key: k,
-    items,
-    lastChapter: Math.max(...items.map((f) => f.chapter_index))
-  }));
+  const MAX_PER_GROUP = 12;
+  const groups = [...grouped.entries()].map(([k, items]) => {
+    const sorted = items.slice().sort((a, b) => a.chapter_index - b.chapter_index);
+    const trimmed = sorted.length > MAX_PER_GROUP ? sorted.slice(-MAX_PER_GROUP) : sorted;
+    return {
+      key: k,
+      items: trimmed,
+      dropped: sorted.length - trimmed.length,
+      lastChapter: Math.max(...items.map((f) => f.chapter_index))
+    };
+  });
   groups.sort((a, b) => {
     const pa = a.key.startsWith('character:') ? 0 : 1;
     const pb = b.key.startsWith('character:') ? 0 : 1;
@@ -224,8 +257,8 @@ export function formatFactsBlock(novelId, currentIdx = null, budget = 4200) {
   const lines = [];
   let used = 0, omitted = 0;
   for (const [i, g] of groups.entries()) {
-    const items = g.items.slice().sort((a, b) => a.chapter_index - b.chapter_index)
-      .map((f) => `${f.fact_key}=${f.fact_value}（第${f.chapter_index}章确立）`);
+    const items = g.items.map((f) => `${f.fact_key}=${f.fact_value}（第${f.chapter_index}章确立）`);
+    if (g.dropped > 0) items.unshift(`（另有 ${g.dropped} 条更早记录已省略，以最新为准）`);
     const line = `- ${g.key}：${items.join('；')}`;
     if (i === 0 && line.length > budget) {
       lines.push(line.slice(0, budget));
@@ -256,14 +289,18 @@ export function getCharacterTimeline(novelId, characterId, limit = 20) {
     .all(novelId, characterId, limit);
 }
 
+// v1.4.112 千章自适应：limit 随总章数放大（30 基线 + 每章/10，封顶 80），
+// 早期重要变化（境界突破等）靠角色时间线归档保留，此处只展示近期。
 export function formatTimelineBlock(novelId, currentIdx = null) {
+  const totalCh = db.prepare('SELECT MAX(chapter_index) m FROM chapters WHERE novel_id = ?').get(novelId)?.m || 0;
+  const limit = Math.min(80, 30 + Math.floor(totalCh / 10));
   const rows = currentIdx !== null
     ? db.prepare(`SELECT ct.character_id, ct.chapter_index, ct.field, ct.old_value, ct.new_value, ct.reason, c.name
                            FROM character_timeline ct LEFT JOIN characters c ON ct.character_id = c.id
-                           WHERE ct.novel_id = ? AND ct.chapter_index < ? ORDER BY ct.id DESC LIMIT 30`).all(novelId, currentIdx)
+                           WHERE ct.novel_id = ? AND ct.chapter_index < ? ORDER BY ct.id DESC LIMIT ?`).all(novelId, currentIdx, limit)
     : db.prepare(`SELECT ct.character_id, ct.chapter_index, ct.field, ct.old_value, ct.new_value, ct.reason, c.name
                            FROM character_timeline ct LEFT JOIN characters c ON ct.character_id = c.id
-                           WHERE ct.novel_id = ? ORDER BY ct.id DESC LIMIT 30`).all(novelId);
+                           WHERE ct.novel_id = ? ORDER BY ct.id DESC LIMIT ?`).all(novelId, limit);
   if (!rows.length) return '';
   const lines = rows.map((r) => {
     const name = r.name || `角色#${r.character_id}`;
@@ -355,8 +392,11 @@ export function saveTimelineEvent(novelId, chapterIdx, storyTime, event) {
     .run(novelId, chapterIdx, storyTime || '', event);
 }
 
+// v1.4.112 千章自适应：20 基线 + 每章/20，封顶 60
 export function formatTimelineSummary(novelId, currentIdx) {
-  const rows = db.prepare(`SELECT * FROM novel_timeline WHERE novel_id = ? AND chapter_index < ? ORDER BY chapter_index DESC LIMIT 20`).all(novelId, currentIdx);
+  const totalCh = db.prepare('SELECT MAX(chapter_index) m FROM chapters WHERE novel_id = ?').get(novelId)?.m || 0;
+  const limit = Math.min(60, 20 + Math.floor(totalCh / 20));
+  const rows = db.prepare(`SELECT * FROM novel_timeline WHERE novel_id = ? AND chapter_index < ? ORDER BY chapter_index DESC LIMIT ?`).all(novelId, currentIdx, limit);
   if (!rows.length) return '';
   const lines = rows.reverse().map((r) => {
     const t = r.story_time ? `[${r.story_time}] ` : '';
@@ -367,12 +407,15 @@ export function formatTimelineSummary(novelId, currentIdx) {
 
 // ---------- 组合：生成前注入 context 的增强记忆块 ----------
 
-export function buildEnhancedMemoryBlock(novelId, currentIdx) {
+export function buildEnhancedMemoryBlock(novelId, currentIdx, opts = {}) {
   const parts = [];
 
-  // P0-1: 分层摘要
-  const hierCtx = buildHierarchicalContext(novelId, currentIdx);
-  if (hierCtx) parts.push(`【分层摘要树（按距离自动选取摘要层级）】\n${hierCtx}`);
+  // P0-1: 分层摘要树。压缩模式（skipHier）下跳过——简报已覆盖全书叙事，
+  // 重复注入浪费上下文；结构化的 facts/timeline 块仍然保留。
+  if (!opts.skipHier) {
+    const hierCtx = buildHierarchicalContext(novelId, currentIdx);
+    if (hierCtx) parts.push(`【分层摘要树（按距离自动选取摘要层级）】\n${hierCtx}`);
+  }
 
   // P1-1: 结构化事实
   const factsBlock = formatFactsBlock(novelId, currentIdx);
@@ -680,4 +723,77 @@ export function buildStoryLogBlock(novel, beforeIdx, budgetTokens) {
     }
   }
   return `【全书剧情日志（第1章至第${(beforeIdx || 1) - 1}章已发生剧情，每章一条。创作本章必须严格承接其走向，不得与已发生剧情矛盾或重复叙述）】\n${kept.join('\n')}`;
+}
+
+// ---------- v1.4.112: 千章记忆归档（防表膨胀拖慢查询，删除前先归档可恢复） ----------
+
+function archiveRows(table, rows) {
+  if (!rows.length) return 0;
+  const ins = db.prepare('INSERT INTO memory_archive (source_table, source_id, payload, archived_at) VALUES (?,?,?,?)');
+  db.exec('BEGIN');
+  try {
+    for (const r of rows) ins.run(table, r.id, JSON.stringify(r), new Date().toISOString());
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  return rows.length;
+}
+
+function deleteRows(table, rows) {
+  if (!rows.length) return;
+  const del = db.prepare(`DELETE FROM ${table} WHERE id = ?`);
+  db.exec('BEGIN');
+  try {
+    for (const r of rows) del.run(r.id);
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+// 废弃事实归档：superseded_by=-1 的旧行 > 5000 时，把最老的 2000 条移入 memory_archive
+export function pruneSupersededFacts(novelId) {
+  const cnt = db.prepare("SELECT COUNT(*) c FROM novel_facts WHERE novel_id = ? AND superseded_by IS NOT NULL").get(novelId)?.c || 0;
+  if (cnt <= 5000) return 0;
+  const rows = db.prepare("SELECT * FROM novel_facts WHERE novel_id = ? AND superseded_by IS NOT NULL ORDER BY id LIMIT 2000").all(novelId);
+  const n = archiveRows('novel_facts', rows);
+  deleteRows('novel_facts', rows);
+  return n;
+}
+
+// 角色时间线归档：每个角色保留最新 KEEP 条，更早的移入归档表
+export function pruneCharacterTimeline(novelId, keep = 40) {
+  const chars = db.prepare('SELECT DISTINCT character_id FROM character_timeline WHERE novel_id = ? AND character_id IS NOT NULL').all(novelId);
+  let total = 0;
+  for (const { character_id } of chars) {
+    const cnt = db.prepare('SELECT COUNT(*) c FROM character_timeline WHERE novel_id = ? AND character_id = ?').get(novelId, character_id)?.c || 0;
+    if (cnt <= keep) continue;
+    const rows = db.prepare('SELECT * FROM character_timeline WHERE novel_id = ? AND character_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?')
+      .all(novelId, character_id, keep);
+    total += archiveRows('character_timeline', rows);
+    deleteRows('character_timeline', rows);
+  }
+  return total;
+}
+
+// 故事时间线归档：> 3000 条时把最老 1000 条移入归档表
+export function pruneNovelTimeline(novelId) {
+  const cnt = db.prepare('SELECT COUNT(*) c FROM novel_timeline WHERE novel_id = ?').get(novelId)?.c || 0;
+  if (cnt <= 3000) return 0;
+  const rows = db.prepare('SELECT * FROM novel_timeline WHERE novel_id = ? ORDER BY id LIMIT 1000').all(novelId);
+  const n = archiveRows('novel_timeline', rows);
+  deleteRows('novel_timeline', rows);
+  return n;
+}
+
+// 归档维护总入口：每 50 章触发一次（调用方控制频率）
+export function pruneMemoryTables(novelId) {
+  return {
+    facts: pruneSupersededFacts(novelId),
+    characterTimeline: pruneCharacterTimeline(novelId),
+    timeline: pruneNovelTimeline(novelId)
+  };
 }

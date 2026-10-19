@@ -365,6 +365,16 @@ CREATE TABLE IF NOT EXISTS novel_facts (
 );
 CREATE INDEX IF NOT EXISTS idx_facts ON novel_facts(novel_id, subject_type, subject_name);
 
+-- v1.4.112: 千章记忆归档 — prune 时被移出的旧记忆行（JSON 全量），可恢复、可审计
+CREATE TABLE IF NOT EXISTS memory_archive (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_table TEXT NOT NULL,
+  source_id INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  archived_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_memory_archive ON memory_archive(source_table, source_id);
+
 -- P1-2: 角色时间线 — 每章角色变化 diff
 CREATE TABLE IF NOT EXISTS character_timeline (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
