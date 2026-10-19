@@ -60,6 +60,7 @@ export function getNovel(id) {
     try { n.skill_ids = JSON.parse(n.skill_ids || '[]'); } catch { n.skill_ids = []; }
     try { n.story_arcs = n.story_arcs ? JSON.parse(n.story_arcs) : null; } catch { n.story_arcs = null; }
     try { n.expanded_world = n.expanded_world ? JSON.parse(n.expanded_world) : null; } catch { n.expanded_world = null; }
+    try { n.plan_extras = n.plan_extras ? JSON.parse(n.plan_extras) : null; } catch { n.plan_extras = null; }
   }
   return n;
 }
@@ -259,7 +260,7 @@ export function getRelationships(novelId) {
 }
 
 export function getChapters(novelId) {
-  return db.prepare('SELECT id, novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, word_count, status, ai_score, created_at, updated_at FROM chapters WHERE novel_id = ? ORDER BY chapter_index').all(novelId);
+  return db.prepare('SELECT id, novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, word_count, status, ai_score, created_at, updated_at FROM chapters WHERE novel_id = ? ORDER BY chapter_index').all(novelId);
 }
 
 export function getChapter(novelId, chapterIndex) {
@@ -1100,6 +1101,68 @@ export function scanStructureBalance(text) {
     issues.push('全章几乎全是对话（剧本化），缺少动作、环境、心理等叙述层描写——压缩对话量或穿插行为细节，让文字有画面');
   }
   return issues;
+}
+
+// 对白比例量化（v1.4.106 B4）：scanStructureBalance 只抓极端（零对话/>85%），
+// 这里输出连续比例值供质量指标落库，并对次极端（<12% 或 >65%）给出定向润色提示。
+// 返回 { ratio, hint }：hint 为 null 表示比例健康。
+export function scanDialogueRatio(text) {
+  const s = String(text || '');
+  if (s.length < 1500) return { ratio: 0, hint: null };
+  const dialogues = s.match(/["“”‘’「『][^"“”‘’」』]{1,200}["“”‘’」』]/g) || [];
+  const dialogueChars = dialogues.reduce((sum, d) => sum + d.length, 0);
+  const plainLen = s.replace(/\s/g, '').length;
+  if (plainLen <= 0) return { ratio: 0, hint: null };
+  const ratio = dialogueChars / plainLen;
+  if (ratio < 0.12 && dialogues.length < 8) {
+    return { ratio, hint: `对白占比仅 ${Math.round(ratio * 100)}%（健康区间 15%-60%）：全章以旁白叙述为主，读起来像剧情梗概。请把关键信息冲突改成角色开口的对话交锋，至少补两三处有来有回的对话场面（对话里带动作与表情，不要站桩报信息）` };
+  }
+  if (ratio > 0.65) {
+    return { ratio, hint: `对白占比高达 ${Math.round(ratio * 100)}%（健康区间 15%-60%）：对话过密呈剧本化，画面感弱。请压缩对话总量，把部分信息转入动作、环境与心理描写，让说话的人"边做事情边说"` };
+  }
+  return { ratio, hint: null };
+}
+
+// 段落长度均匀度检测（v1.4.106 B5，与上方 scanParagraphRhythm 的碎片化/长段检测互补）：
+// AI 生成正文的段落长度高度均匀（每段都差不多字数），真人写作长短段交错。
+// 用段落长度变异系数（CV）量化：CV < 0.35 判节奏单一，提示做长短段交错。返回字符串（问题提示）。
+export function scanParagraphUniformity(text) {
+  const s = String(text || '').trim();
+  if (s.length < 2000) return null;
+  const paras = s.split(/\n+/).map((p) => p.trim()).filter((p) => p.length > 20);
+  if (paras.length < 6) return null;
+  const lens = paras.map((p) => p.length);
+  const avg = lens.reduce((a, b) => a + b, 0) / lens.length;
+  if (avg <= 0) return null;
+  const variance = lens.reduce((a, b) => a + (b - avg) ** 2, 0) / lens.length;
+  const cv = Math.sqrt(variance) / avg;
+  if (cv < 0.35) {
+    return `段落节奏单一：全章 ${paras.length} 个段落长度高度均匀（离散度 ${(cv * 100).toFixed(0)}%），像按模板机械切分。请做长短段交错：关键冲突场景拆成短促小段（一行一段加速），过渡与回味处合并成沉稳长段，让版面出现明显疏密变化`;
+  }
+  return null;
+}
+
+// 章尾钩子校验（v1.4.106 B6）：scanEndingHookCliche 只抓"模板假钩子"，
+// 这里抓"完全没有钩子"——章尾 220 字以平静收束陈述自然结束、无任何悬念信号，
+// 读者没有翻下一章的理由。命中给定向补写提示。
+export function scanChapterEndHook(text) {
+  const s = String(text || '').trim();
+  if (s.length < 1200) return null;
+  const tail = s.slice(-220);
+  const signals = [
+    /？\s*[”』]?$/, // 结尾是问句或停在问句后
+    /["”][^“"]{0,60}$/, // 结尾停在未闭合的对话中
+    /突然|忽然|骤然|竟然|却发现|赫然|猛地|倏地|陡然|竟/, // 突转
+    /盯上|逼近|找上门|出现在|站着一个|走了进来|传来|响起|推门|敲门/, // 新人物/声响进场
+    /发现|注意到|看见|瞧见|意识到|认出/, // 新信息
+    /还没|未等|来不及|话音未落|话没说完|刚要|正要/, // 未完成动作
+    /下一[秒刻瞬]|就在这时|这时|此刻|与此同时/, // 时刻紧迫
+    /决定|下定决心|答应了|拒绝|咬[着了]?牙|攥紧|起身|站起身/ // 决策与动作启动
+  ];
+  for (const re of signals) {
+    if (re.test(tail)) return null;
+  }
+  return '章尾无钩子：最后两百字以收束陈述平静结束，没有任何悬念信号。请把章尾改成让读者必须点开下一章的钩子——一句没说完的对话、一个突然响起的声响或出现的人、一个刚发现却来不及反应的反常、一个未完成的动作。删除章尾的总结性/抒情性收束句';
 }
 
 // 跨章口癖固化检测：长篇连载最隐蔽的 AI 破绽是"每章同款小动作/小表情"——

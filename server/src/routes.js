@@ -1,5 +1,5 @@
 import express from 'express';
-import { db, touchNovel, setSetting, getSetting, dataDir } from './db.js';
+import { db, touchNovel, setSetting, getSetting, dataDir, saveQualityMetric, getQualityMetrics, getQualityStats } from './db.js';
 import {
   countWords, getLLMConfig, getNovel, getCharacters, getFactions, getRelationships,
   getChapters, getChapter, getMaxChapterIndex, buildHistorySummaries, shouldAutoCompress,
@@ -12,6 +12,7 @@ import {
   getCharacterProfiles, upsertCharacterProfile, formatCharacterProfiles,
   scanAiPatterns, blacklistPenalty, blacklistFlagWords, cleanAiText, scanTopicDrift,
   scanStructureBalance, scanCrossChapterRepeats, longestDuplicateLength, findDuplicateDialogues,
+  scanDialogueRatio, scanParagraphUniformity, scanChapterEndHook,
   scanTimelineContradiction, scanKinshipTitleConflict, scanSceneElementMismatch,
   scanRankDrift, scanRuleDrift, scanBeatEcho, scanActionLoop, scanDenyReframe,
   scanRhetoricPileup, scanToldEmotion, scanOverBut, scanOminousForeshadow, scanClicheGesture,
@@ -57,6 +58,7 @@ import {
   ADAPTATION_PLAN_SYSTEM, ADAPTATION_CHAPTER_SYSTEM, LYRICS_TO_NOVEL_SYSTEM,
   IDEAS_SYSTEM, IDEAS_SUGGESTIONS_SYSTEM, IDEAS_QUALITY_REVIEW_SYSTEM,
   buildNovelContext, buildChapterSystem, buildPolishSystem,
+  buildChapterTypeBlock, JUNCTION_CHECK_SYSTEM, JUNCTION_REWRITE_SYSTEM, WORLD_CONFLICT_CHECK_SYSTEM,
   buildPolishWithIssues, buildPlotFixSystem, buildElevateSystem, extractJson, extractArray, buildReviseSystem,
 getGenreGuide, getGenreGuides, buildPlanGenreConformity,
   detectIdeaCarrierDrift, hasTrueFantasyTag, buildIdeasEngineBlock,
@@ -101,7 +103,7 @@ import {
   saveCharacterVoice, getCharacterVoices, formatCharacterVoices,
   getConstitution, buildConstitution, checkPlotConsistency, checkMemoryConsistency,
   upsertStoryLogEntry, removeStoryLogEntry, buildStoryLogBlock,
-  buildHierarchicalContext
+  buildHierarchicalContext, getOverdueForeshadowStats
 } from './memory.js';
 import { storeChunks, retrieveRelevantCached, formatRagBlock } from './rag.js';
 import {
@@ -2469,6 +2471,24 @@ ${axisBlock}
         });
       }
 
+      // 世界观×引擎组合去重（v1.4.106 E2）：模型换皮的最新形态是"主角与金手指全换、
+      // 世界观格局与故事引擎原样复用"。用 world_stage+central_question 归一化指纹做批内
+      // 查重，同组合只留一条（换题材词不算新世界观）
+      if (list.length > 1) {
+        const norm = (s) => String(s || '').replace(/[\s，。、；：！？""''【】（）()\-—~a-zA-Z0-9]/g, '').slice(0, 25);
+        const seenCombo = new Set();
+        list = list.filter((it) => {
+          const fp = norm(it?.world_stage) + '|' + norm(it?.story_engine?.central_question);
+          if (!fp || fp === '|') return true;
+          if (seenCombo.has(fp)) {
+            send({ type: 'status', message: `已剔除世界观与故事引擎重复的创意「${it.title}」（同批已有一条相同的世界格局与主线引擎，换皮复用已剔除）` });
+            return false;
+          }
+          seenCombo.add(fp);
+          return true;
+        });
+      }
+
       // 载体门禁（生成后校验）：genre 标签合规但金手指内容跑偏——
       // 所有现实向世界观（系统/穿越/纯现实，未勾玄幻/灵异）都查玄幻载体：
       // "通感溯源/先祖残魂/器物有灵/神秘老人"等超自然载体直接剔除。
@@ -3325,8 +3345,35 @@ async function applyPlan(novel, plan, opts = {}) {
   const rawArcs = Array.isArray(plan.story_arcs) ? plan.story_arcs : (novel.story_arcs || null);
   const storyArcs = rawArcs == null ? null : (typeof rawArcs === 'string' ? rawArcs : JSON.stringify(rawArcs));
 
-  db.prepare('UPDATE novels SET title = ?, genre = ?, world_view = ?, outline = ?, concept = ?, chapter_word_count = ?, target_chapters = ?, status = ?, story_arcs = ?, protagonist_name = ?, heroine_name = ? WHERE id = ?')
-    .run(title, genreV, worldView, outline, concept, words, target, 'planned', storyArcs, String(plan.protagonist_name || novel.protagonist_name || ''), String(plan.heroine_name || novel.heroine_name || ''), novel.id);
+  // 方案扩展数据（v1.4.106）：黄金三章目标/卷结构/伏笔台账落 plan_extras，
+  // 供正文分型注入（golden_three）、导出卷分隔页（volumes）、伏笔巡检（foreshadow_ledger）使用
+  const planExtras = {};
+  if (Array.isArray(plan.golden_three)) {
+    const g3 = plan.golden_three.map((s) => String(s || '').trim().slice(200)).filter(Boolean).slice(0, 3);
+    if (g3.length) planExtras.golden_three = g3;
+  }
+  if (Array.isArray(plan.volumes)) {
+    const vols = plan.volumes.filter((v) => v && (v.name || v.goal)).map((v) => ({
+      name: String(v.name || '').slice(50),
+      chapter_range: String(v.chapter_range || '').slice(40),
+      goal: String(v.goal || '').slice(200),
+      end_hook: String(v.end_hook || '').slice(120)
+    })).slice(0, 12);
+    if (vols.length) planExtras.volumes = vols;
+  }
+  if (Array.isArray(plan.foreshadow_ledger)) {
+    const ledger = plan.foreshadow_ledger.filter((f) => f && (f.item || f.content)).map((f) => ({
+      item: String(f.item || f.content || '').slice(120),
+      plant: String(f.plant || '').slice(60),
+      payoff: String(f.payoff || '').slice(60),
+      payoff_way: String(f.payoff_way || '').slice(120)
+    })).slice(0, 20);
+    if (ledger.length) planExtras.foreshadow_ledger = ledger;
+  }
+  const planExtrasJson = Object.keys(planExtras).length ? JSON.stringify(planExtras) : '';
+
+  db.prepare('UPDATE novels SET title = ?, genre = ?, world_view = ?, outline = ?, concept = ?, chapter_word_count = ?, target_chapters = ?, status = ?, story_arcs = ?, protagonist_name = ?, heroine_name = ?, plan_extras = ? WHERE id = ?')
+    .run(title, genreV, worldView, outline, concept, words, target, 'planned', storyArcs, String(plan.protagonist_name || novel.protagonist_name || ''), String(plan.heroine_name || novel.heroine_name || ''), planExtrasJson, novel.id);
 
   // 采纳方案前快照已写章节：
   // - user 来源章节（作者手写/粘贴）：按章节序号强制恢复正文（正文优先，方案必须适配实际内容），
@@ -3393,6 +3440,10 @@ async function applyPlan(novel, plan, opts = {}) {
   }
 
   const chapters = Array.isArray(plan.chapters) ? plan.chapters : [];
+  const intensityOf = (ch) => {
+    const n = Number(ch?.intensity);
+    return Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : 0;
+  };
   let preservedChapters = 0;
   for (let i = 0; i < chapters.length; i++) {
     const ch = chapters[i];
@@ -3400,8 +3451,8 @@ async function applyPlan(novel, plan, opts = {}) {
     // user 来源章节：按章节序号强制恢复正文与补建摘要（方案概要让位实际内容）
     const keptByIndex = writtenByUserIndex.get(i + 1);
     if (keptByIndex) {
-      db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,?,?,?,?,'done',?,?,'user')")
-        .run(novel.id, i + 1, keptByIndex.title || String(ch?.title || `第${i + 1}章`), String(keptByIndex.summary || ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, String(keptByIndex.content), Number(keptByIndex.word_count) || 0, keptByIndex.ai_score ?? null);
+      db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,?,?,?,?,?,'done',?,?,'user')")
+        .run(novel.id, i + 1, keptByIndex.title || String(ch?.title || `第${i + 1}章`), String(keptByIndex.summary || ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, intensityOf(ch), String(keptByIndex.content), Number(keptByIndex.word_count) || 0, keptByIndex.ai_score ?? null);
       writtenByUserIndex.delete(i + 1);
       preservedChapters++;
       continue;
@@ -3410,14 +3461,14 @@ async function applyPlan(novel, plan, opts = {}) {
     const key = `${String(ch?.title || '').trim()}||${String(ch?.summary || '').trim()}`;
     const kept = writtenByKey.get(key);
     if (kept) {
-      db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,?,?,?,?,'done',?,?,?)")
-        .run(novel.id, i + 1, String(ch?.title || `第${i + 1}章`), String(ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, String(kept.content), Number(kept.word_count) || 0, kept.ai_score ?? null, String(kept.source || 'ai'));
+      db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,?,?,?,?,?,'done',?,?,?)")
+        .run(novel.id, i + 1, String(ch?.title || `第${i + 1}章`), String(ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, intensityOf(ch), String(kept.content), Number(kept.word_count) || 0, kept.ai_score ?? null, String(kept.source || 'ai'));
       writtenByKey.delete(key);
       preservedChapters++;
       continue;
     }
-    db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, content, status, source) VALUES (?,?,?,?,?,?,?,?,?,'planned','')")
-      .run(novel.id, i + 1, String(ch?.title || `第${i + 1}章`), String(ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, '');
+    db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, content, status, source) VALUES (?,?,?,?,?,?,?,?,?,?,'planned','')")
+      .run(novel.id, i + 1, String(ch?.title || `第${i + 1}章`), String(ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, intensityOf(ch), '');
   }
   // 方案分章数少于用户已写正文覆盖章节数时：超额 user 章节在计划章节之后按序号追加恢复
   const extraUser = [...writtenByUserIndex.values()].sort((a, b) => a.chapter_index - b.chapter_index);
@@ -3946,7 +3997,10 @@ ${parts.join('\n\n')}
 
     // 阶段 2：章节规划（分批，超长篇 200+ 章用 30 章/批，其余用 20 章/批；批大小 PLAN_BATCH 同时决定单批输出上限）
     const skeletonChapters = Array.isArray(skeleton.chapters)
-      ? skeleton.chapters.filter((c) => c && c.title).map((c) => ({ title: String(c.title), summary: String(c.summary || ''), emotion: String(c.emotion || ''), arc_hint: String(c.arc_hint || ''), hook: String(c.hook || '') }))
+      ? skeleton.chapters.filter((c) => c && c.title).map((c) => {
+          const n = Number(c.intensity);
+          return { title: String(c.title), summary: String(c.summary || ''), emotion: String(c.emotion || ''), arc_hint: String(c.arc_hint || ''), hook: String(c.hook || ''), intensity: Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : 3 };
+        })
       : [];
     const allChapters = skeletonChapters.slice(0, target);
     const brief = buildSkeletonBrief(skeleton);
@@ -3965,6 +4019,20 @@ ${parts.join('\n\n')}
         const prevBlock = prevTail.length
           ? prevTail.map((c, i) => `第${allChapters.length - prevTail.length + i + 1}章「${c.title}」：${c.summary}`).join('\n')
           : '';
+        // 批间衔接增强（v1.4.106 A6）：上批最后两章的结尾钩子单列（钩子必须被下一章开头兑现），
+        // 加上伏笔台账中"应埋未埋"项，防止跨批丢伏笔
+        const lastTwo = prevTail.slice(-2);
+        const prevHooks = lastTwo.length
+          ? lastTwo.map((c, i) => `第${allChapters.length - lastTwo.length + i + 1}章「${c.title}」结尾钩子：${c.hook || '（未给出）'}`).join('\n')
+          : '';
+        const ledgerItems = Array.isArray(skeleton.foreshadow_ledger) ? skeleton.foreshadow_ledger : [];
+        const dueLedger = ledgerItems.filter((f) => {
+          const m = String(f?.plant || '').match(/第(\d+)章/);
+          return m && Number(m[1]) >= s - 3 && Number(m[1]) <= e;
+        }).slice(0, 5);
+        const ledgerBlock = dueLedger.length
+          ? `\n\n【伏笔台账任务（本章批必须落实的埋设项，来自方案伏笔台账）】\n${dueLedger.map((f) => `- 「${String(f.item || '').slice(80)}」应在 ${String(f.plant || '').slice(40)} 埋设（后续 ${String(f.payoff || '').slice(40)} 回收），请在对应章节的 arc_hint 或概要中体现埋设动作`).join('\n')}`
+          : '';
         const batch = await jsonFrom(
           [
             { role: 'system', content: PLAN_CHAPTERS_SYSTEM },
@@ -3982,13 +4050,18 @@ ${brief}
 【前情（此前已规划的章节，剧情必须自然承接，不得与之重复或冲突）】
 ${prevBlock || '（无，这是开头章节）'}
 
-第 ${s} 章紧接前情结尾继续推进。` }
+${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现这些钩子，不得无视）】\n${prevHooks}\n` : ''}
+第 ${s} 章紧接前情结尾继续推进。每章必须给出 intensity（1-5 冲突强度，与概要内容匹配，整批有起伏曲线）。${ledgerBlock}` }
           ],
           `正在规划章节 ${s}-${e}（已完成 ${allChapters.length}/${target}）…`,
           chapterMaxOut,
           { cap: 16384 }
         );
         const list = Array.isArray(batch) ? batch : (Array.isArray(batch?.chapters) ? batch.chapters : []);
+        const intensityVal = (c) => {
+          const n = Number(c?.intensity);
+          return Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : 3;
+        };
         const clean = list
           .filter((c) => c && (c.title || c.summary))
           .map((c, i) => ({
@@ -3996,13 +4069,14 @@ ${prevBlock || '（无，这是开头章节）'}
             summary: String(c.summary || ''),
             emotion: String(c.emotion || ''),
             arc_hint: String(c.arc_hint || ''),
-            hook: String(c.hook || '')
+            hook: String(c.hook || ''),
+            intensity: intensityVal(c)
           }));
         if (clean.length >= Math.ceil(size * 0.8)) {
           const out = clean.slice(0, size);
           // 尾部缺号补占位：模型偶发少给 1-3 章，补齐保证章节编号不整体错位
           for (let k = s + out.length; k <= e; k++) {
-            out.push({ title: `第${k}章`, summary: '（自动生成占位）根据大纲推进剧情，具体内容在创作时补充。', emotion: '', arc_hint: '', hook: '' });
+            out.push({ title: `第${k}章`, summary: '（自动生成占位）根据大纲推进剧情，具体内容在创作时补充。', emotion: '', arc_hint: '', hook: '', intensity: 3 });
           }
           return out;
         }
@@ -4089,6 +4163,10 @@ ${prevBlock || '（无，这是开头章节）'}
           if (fixed.emotion) plan.chapters[i].emotion = String(fixed.emotion);
           if (fixed.arc_hint) plan.chapters[i].arc_hint = String(fixed.arc_hint);
           if (fixed.hook) plan.chapters[i].hook = String(fixed.hook);
+          if (fixed.intensity != null) {
+            const n = Number(fixed.intensity);
+            if (Number.isFinite(n) && n >= 1 && n <= 5) plan.chapters[i].intensity = Math.round(n);
+          }
         }
       } catch { /* 重写失败保留原概要（正文层还有规则+LLM 双重快进检测兜底） */ }
     }
@@ -4835,16 +4913,87 @@ router.get('/novels/:id/export', (req, res) => {
   const novel = getNovel(req.params.id);
   if (!novel) return res.status(404).json({ error: '小说不存在' });
   const chapters = db.prepare("SELECT chapter_index, title, content FROM chapters WHERE novel_id = ? AND content != '' ORDER BY chapter_index").all(novel.id);
+  // 卷分隔页（v1.4.106 D5）：方案含卷结构时在卷边界插入卷标题页（卷名/目标/卷末钩子）
+  const volumes = Array.isArray(novel.plan_extras?.volumes) ? novel.plan_extras.volumes : [];
+  const volStartOf = new Map(); // 起始章号 -> 卷信息
+  for (const v of volumes) {
+    const m = String(v.chapter_range || '').match(/第?\s*(\d+)\s*[-—~至]\s*(\d+)\s*章?/);
+    if (m) volStartOf.set(Number(m[1]), v);
+  }
   const parts = [];
   parts.push(`《${novel.title || '未命名'}》`);
   parts.push(`类型：${novel.genre || ''}`);
   if (novel.world_view) parts.push(`\n【世界观设定】\n${novel.world_view}`);
   if (novel.outline) parts.push(`\n【剧情大纲】\n${novel.outline}`);
   for (const c of chapters) {
+    const vol = volStartOf.get(c.chapter_index);
+    if (vol) {
+      parts.push(`\n\n${'='.repeat(24)}\n卷 · ${vol.name || '未命名卷'}${vol.chapter_range ? `（${vol.chapter_range}）` : ''}\n${'='.repeat(24)}`);
+      if (vol.goal) parts.push(`本卷主线：${vol.goal}`);
+      if (vol.end_hook) parts.push(`卷末悬念：${vol.end_hook}`);
+    }
     parts.push(`\n\n# 第${c.chapter_index}章 ${c.title || ''}\n\n${c.content}`);
   }
   res.set('Content-Type', 'text/plain; charset=utf-8');
   res.send(parts.join('\n'));
+});
+
+// ---------- 质量指标与质量巡检（v1.4.106 C3/D3/D4） ----------
+
+// 章节质量指标：正文管线每章落一行（钩子/对白比/衔接/重生成次数/耗时/文笔分），
+// 前端统计卡与质量巡检消费
+router.get('/novels/:id/quality-metrics', (req, res) => {
+  const novel = getNovel(req.params.id);
+  if (!novel) return res.status(404).json({ error: '小说不存在' });
+  res.json({ metrics: getQualityMetrics(novel.id), stats: getQualityStats(novel.id) });
+});
+
+// 伏笔逾期预警：open 伏笔按 LLM 预测回收章（缺失时埋设章+20 兜底）判定逾期，
+// 返回逾期清单（按逾期章数降序）供工作台巡检
+router.get('/novels/:id/foreshadows/overdue', (req, res) => {
+  const novel = getNovel(req.params.id);
+  if (!novel) return res.status(404).json({ error: '小说不存在' });
+  const maxIdx = getMaxChapterIndex(novel.id);
+  res.json(getOverdueForeshadowStats(novel.id, maxIdx));
+});
+
+// 世界观设定冲突检测：设定面板条目全量交给 LLM 比对硬矛盾（同物异说/数字时间/关系/规则互斥）
+router.post('/novels/:id/world-conflicts', async (req, res) => {
+  const novel = getNovel(req.params.id);
+  if (!novel) return res.status(404).json({ error: '小说不存在' });
+  const { config, error } = requireLLM();
+  if (error) return res.status(400).json({ error: error.message });
+  const entries = getWorldSettings(novel.id);
+  if (!entries.length) return res.json({ conflicts: [], total: 0 });
+  // 条目太多时分批比对（每批 30 条，批间结果合并），避免超出输出/输入预算
+  const BATCH = 30;
+  const batches = [];
+  for (let i = 0; i < entries.length; i += BATCH) batches.push(entries.slice(i, i + BATCH));
+  const conflicts = [];
+  for (const batch of batches) {
+    const listText = batch.map((e) => `- [${e.category || '其他'}] ${e.name}：${String(e.content || '').slice(0, 300)}`).join('\n');
+    try {
+      const r = await chat({
+        config,
+        task: 'quality',
+        wantsJson: true,
+        messages: [
+          { role: 'system', content: WORLD_CONFLICT_CHECK_SYSTEM },
+          { role: 'user', content: `《${novel.title}》世界观设定条目（共 ${batch.length} 条）：\n${listText}` }
+        ],
+        maxTokens: 1200
+      });
+      const arr = extractJson(r.content);
+      if (Array.isArray(arr)) {
+        for (const c of arr.slice(0, 10)) {
+          if (c && (c.a || c.b) && c.conflict) {
+            conflicts.push({ a: String(c.a || '').slice(60), b: String(c.b || '').slice(60), conflict: String(c.conflict).slice(200) });
+          }
+        }
+      }
+    } catch { /* 单批检测失败不阻塞其余批次 */ }
+  }
+  res.json({ conflicts, total: entries.length });
 });
 
 // ---------- 章节 ----------
@@ -5263,9 +5412,17 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
     let dynKnowledgeSamples = '';   // 动态召回的知识库片段（beats 生成后填充，失败回退固定取样）
     let dynStyleSnippets = '';      // 动态召回的风格范文片段
     let styleDNABlock = '';         // 风格 DNA 量化注入块
+    // 章节分型注入（v1.4.106 B1/B2/B9）：开篇章带方案黄金三章目标，强度章按 intensity 分型
+    const planExtras = (novel.plan_extras && typeof novel.plan_extras === 'object') ? novel.plan_extras : (() => { try { return JSON.parse(novel.plan_extras || '{}'); } catch { return {}; } })();
+    const chapterIntensity = (() => {
+      const n = Number(existing?.intensity);
+      return Number.isFinite(n) && n >= 1 && n <= 5 ? n : null;
+    })();
+    const chapterTypeBlock = buildChapterTypeBlock({ idx, intensity: chapterIntensity, goldenThree: planExtras.golden_three || [] });
     const chapterSysOpts = {
       constitution: constitution || '',
       characterVoices: charVoices || '',
+      chapterTypeBlock,
       knowledgeBlock: (knowledgeBlock + (knowledgeSamples ? KNOWLEDGE_SAMPLE_INTRO + knowledgeSamples : '') + plotReferenceBlock).trim(),
       skillsBlock,
       genre: novel.genre
@@ -5603,6 +5760,10 @@ ${existing?.hook ? `- 本章结尾钩子：${existing.hook}（全章情节要水
     let finalRounds = [];
     let lastProblems = [];
     let structureFixes = []; // 表达层结构问题（失衡/口癖/复述），注入润色定向修复，不触发整章重生成
+    // 质量指标收集（v1.4.106 C2）：对白比例/章尾钩子/衔接校验/重生成次数/耗时，落库到 quality_metrics
+    let chapterDialogRatio = 0;
+    let chapterHookOk = true;
+    let junctionOk = true;
     // 全章 LLM 整章改写总预算：定向润色/autoPolish/文笔门/交叉终审共用。
     // 每轮整章改写都会让文字向模型默认文风收敛，叠加多层润色会把 AI 味越洗越重，故设硬上限
     let llmRewriteBudget = 5;
@@ -5623,8 +5784,10 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
     // 网关下可让任务停留 running 数小时。45 分钟后停止新一轮尝试，用已生成内容收尾
     const chapterStartTs = Date.now();
     const CHAPTER_DEADLINE_MS = 45 * 60 * 1000;
+    let attemptUsed = 0; // 实际重生成次数（v1.4.106 C2 落质量指标）
 
     for (let attempt = 0; attempt <= MAX_AUTO_REGENERATE; attempt++) {
+      if (attempt > attemptUsed) attemptUsed = attempt; // 记录实际重生成次数（v1.4.106 C2 落指标）
       // 心跳：向任务表证明任务存活（tryCreateJob 按 updated_at 判卡死），并检查 deadline
       heartbeatJob(job.id);
       if (attempt > 0 && Date.now() - chapterStartTs > CHAPTER_DEADLINE_MS) {
@@ -6213,6 +6376,17 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         // 5a) 对白/叙述结构失衡：全章零对话（流水账旁白体）或全章 85%+ 对话（剧本化）
         structureFixes.push(...scanStructureBalance(full));
 
+        // 5a1b) 对白比例量化 + 段落节奏 + 章尾钩子校验（v1.4.106 B4/B5/B6）：
+        // 三个免费启发式检测，初筛不达标进 structureFixes 定向润色；比例值落质量指标
+        const dlgRatio = scanDialogueRatio(full);
+        chapterDialogRatio = dlgRatio.ratio;
+        if (dlgRatio.hint) structureFixes.push(dlgRatio.hint);
+        const rhythmIssue = scanParagraphUniformity(full);
+        if (rhythmIssue) structureFixes.push(rhythmIssue);
+        const hookIssue2 = scanChapterEndHook(full);
+        chapterHookOk = hookIssue2 == null;
+        if (hookIssue2) structureFixes.push(hookIssue2);
+
         // 5a2) 硬逻辑矛盾（免费正则，模型无关）：
         //      时间倒置（先"凌晨三点"后"凌晨两点四十七分"且无回溯标记）→ 触发重生成；
         //      称呼身份矛盾（"老爹"被介绍成"爷爷的老伙计"）、场景元素错位（殡仪馆出现监护仪）→ 定向润色。
@@ -6350,6 +6524,61 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         }
       } catch { /* 结构检测失败不阻塞 */ }
 
+      // 6) 章间衔接 LLM 校验（v1.4.106 B3）：正则 seam 检测抓不到的语义级脱节（结尾悬念被
+      //    无视/结尾冲突被开头无视/人物位置矛盾）由轻量单轮判定补齐。fail 时优先定向重写
+      //    开头 2-3 段（代价远低于整章重生成），重写失败才升级为整章重生成问题。
+      if (prevChapter && String(prevChapter.content || '').length > 300 && idx > 1) {
+        try {
+          const jRes = await chat({
+            config,
+            task: 'quality',
+            wantsJson: true,
+            messages: [
+              { role: 'system', content: JUNCTION_CHECK_SYSTEM },
+              { role: 'user', content: `【上一章结尾】\n…${String(prevChapter.content).slice(-500)}\n\n【本章开头】\n${full.slice(0, 600)}` }
+            ],
+            maxTokens: 400
+          });
+          const jd = extractJson(jRes.content) || {};
+          const junctionFail = jd.ok === false;
+          junctionOk = !junctionFail;
+          if (junctionFail) {
+            if (llmRewriteBudget > 0 && full.length > 1500) {
+              send({ type: 'status', message: `章间衔接校验未通过（${String(jd.reason || '开头与上一章结尾脱节').slice(0, 50)}），正在定向重写本章开头…` });
+              // 拼接点：原开头累计超过 400 字的第一个段落边界，重写头只替换这段
+              const paras0 = full.split('\n');
+              let acc0 = 0, cut0 = -1;
+              for (let pi = 0; pi < paras0.length; pi++) {
+                acc0 += paras0[pi].length;
+                if (acc0 >= 400) { cut0 = pi; break; }
+              }
+              if (cut0 < 0) cut0 = Math.min(2, paras0.length - 1);
+              const restText = paras0.slice(cut0 + 1).join('\n');
+              const rjRes = await chat({
+                config,
+                task: 'writing',
+                messages: [
+                  { role: 'system', content: JUNCTION_REWRITE_SYSTEM },
+                  { role: 'user', content: `【上一章结尾】\n…${String(prevChapter.content).slice(-500)}\n\n【本章原开头（剧情功能须保留，接入方式重写）】\n${paras0.slice(0, cut0 + 1).join('\n').slice(0, 900)}\n\n【审核意见】${String(jd.reason || '')}\n【重写指引】${String(jd.rewrite_hint || '第一段直接承接上一章结尾')}\n\n【原开头的后续内容（你重写的段落结尾必须能自然接上这一句）】\n${restText.slice(0, 200)}` }
+                ],
+                maxTokens: 2000
+              });
+              const newHead = (rjRes.content || '').trim().replace(/^第[一二三四五六七八九十百千\d]+章[^\n]*\n?/, '');
+              if (newHead && newHead.length >= 150 && newHead.length <= 1500) {
+                full = newHead + (restText ? '\n' + restText : '');
+                junctionOk = true;
+                send({ type: 'status', message: '开头已按上一章结尾重写完成' });
+              } else {
+                send({ type: 'status', message: '开头重写产物不可用，保留原版并记录衔接问题' });
+              }
+              llmRewriteBudget -= 1;
+            } else if (full.length > 1500) {
+              problems.push({ desc: `章间衔接断裂：${String(jd.reason || '本章开头与上一章结尾脱节')}。${String(jd.rewrite_hint || '')}本章开头必须从上一章结尾的场面直接续写` });
+            }
+          }
+        } catch { /* 衔接校验失败不阻塞 */ }
+      }
+
       lastProblems = problems;
       if (problems.length === 0) break; // 全部通过
 
@@ -6388,7 +6617,8 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
               ...buildStyleInjection(novel, full.slice(0, 2000))
             }
           });
-          if (fixed.text && fixed.text.trim()) {
+          // 字数守卫（v1.4.106 F3）：润色产物长度骤降 30% 以上视为截断/失控，保留原稿
+          if (fixed.text && fixed.text.trim() && fixed.text.trim().length >= Math.floor(full.length * 0.7)) {
             full = fixed.text.trim();
             finalDetect = fixed.lastDetect;
             finalBlacklist = fixed.blacklist;
@@ -6422,6 +6652,36 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
       } catch { /* 补拟失败不阻塞，落库用原占位 */ }
     }
 
+    // 标题防重（v1.4.106 F1）：同一本书两章同名是方案/标题生成的常见小事故，读者会困惑。
+    // 命中重名时带"禁用标题清单"重拟一次，仍重名则追加章号区分（保证唯一性优先于重拟成本）
+    try {
+      const dupRow = db.prepare(
+        "SELECT chapter_index FROM chapters WHERE novel_id = ? AND chapter_index != ? AND title = ? AND title != ''"
+      ).get(novel.id, idx, String(title || '').trim());
+      if (dupRow && title) {
+        const takenTitles = db.prepare(
+          "SELECT title FROM chapters WHERE novel_id = ? AND chapter_index != ? AND title != ''"
+        ).all(novel.id, idx).map((r) => r.title).slice(0, 30);
+        let retried = '';
+        try {
+          const tRes4 = await chat({
+            config,
+            messages: [
+              { role: 'system', content: CHAPTER_TITLE_SYSTEM },
+              { role: 'user', content: `小说：《${novel.title}》（${novel.genre}）\n\n第 ${idx} 章正文开头：\n${full.replace(/^\s*第[一二三四五六七八九十百千\d]+章\s*/, '').trim().slice(0, 1000)}\n\n以下标题已被本书其他章节占用，严禁再拟其中任何一个或仅做微调：\n${takenTitles.map((t) => `- ${t}`).join('\n')}\n\n请拟一个 4-15 字、与上述清单完全不同的新标题，只输出标题本身。` }
+            ],
+            maxTokens: 100
+          });
+          let raw4 = (tRes4.content || '').trim();
+          raw4 = raw4.replace(/["'《》「」『』]/g, '').replace(/^第[一二三四五六七八九十百千\d]+章\s*/g, '').replace(/\n+/g, ' ').trim();
+          const t4 = raw4.slice(0, 15);
+          if (t4 && !isPlaceholderTitle(t4) && !takenTitles.includes(t4)) retried = t4;
+        } catch { /* 重拟失败走后缀方案 */ }
+        title = retried || `${String(title).slice(0, 12)}（${idx}）`;
+        send({ type: 'status', message: `本章标题与其他章重名，已调整为「${title}」` });
+      }
+    } catch { /* 标题查重失败不阻塞 */ }
+
     // 自动去除 AI 味（autoPolish 开关）：质量门通过后，若开启则再跑一轮 iteratePolish，
     // 从机制上进一步压低 AI 分，此时只要求不再命中高频词即为收敛（避免与质量门双重过头）。
     // 质量门已达标（评分低于阈值且无黑名单词）时直接跳过——对已干净的原稿再跑整章改写只会
@@ -6445,7 +6705,8 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
               ...buildStyleInjection(novel, full.slice(0, 2000))
             }
           });
-          if (iter.text && iter.text.trim()) {
+          // 字数守卫（v1.4.106 F3）：润色产物长度骤降 30% 以上视为截断/失控，保留原稿
+          if (iter.text && iter.text.trim() && iter.text.trim().length >= Math.floor(full.length * 0.7)) {
             full = iter.text.trim();
             finalDetect = iter.lastDetect;
             finalBlacklist = iter.blacklist;
@@ -6462,6 +6723,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
     // 采用"检测→润色→复检"迭代（最多 4 轮），让低分文笔真正被改写到达标，而不是只改一遍就放行。
     // JSON 解析失败或分数缺失时按"需润色"处理（降级兜底），避免文笔门被静默跳过。
     // 放在落库之前运行，润色只改写 full，随后统一落库，避免重复插入。
+    let wqFinalScore = null; // 文笔门最终得分（v1.4.106 C2 落质量指标用）
     if (strictMode()) {
       const wqKnowledgeIds = getNovelKnowledgeIds(novel);
       const wqKnowledgeBlock = formatKnowledgeBlock(wqKnowledgeIds);
@@ -6486,7 +6748,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
             const wq = extractJson(wqRes.content);
             wqScore = wq?.overall?.score ?? null;
             wqIssues = (wq?.overall?.weaknesses || []).slice(0, 2).join('、');
-            if (wqScore != null) wqWeak[0] = wqIssues;
+            if (wqScore != null) { wqWeak[0] = wqIssues; wqFinalScore = wqScore; }
             // 逐维度扫描，把评分 <7 的维度（含感知主次/情绪外化/细节筛选等新维度）转成润色指令，
             // 让文笔门评出的短板真正进到润色轮里被修复，而不是只停留在状态消息
             const wqDimHints = [];
@@ -6631,6 +6893,18 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
       saveDetection(novel.id, idx, finalRounds.at(-1)?.score ?? finalDetect.score ?? 0, finalDetect.issues, finalBlacklist, 'quality_gate');
       send({ type: 'status', message: `第 ${idx} 章已完成自动检查并保存${lastProblems.length ? `（残留 ${lastProblems.length} 处问题待处理）` : '（全部通过）'}` });
     } catch { /* 记录失败不阻塞 */ }
+
+    // 质量指标落库（v1.4.106 C2）：每章一行可量化指标，供统计卡与质量巡检
+    try {
+      saveQualityMetric(novel.id, idx, {
+        hookOk: chapterHookOk,
+        dialogRatio: chapterDialogRatio,
+        junctionOk,
+        rewriteCount: attemptUsed,
+        durationMs: Date.now() - chapterStartTs,
+        wqScore: wqFinalScore
+      });
+    } catch { /* 指标落库失败不阻塞 */ }
 
     // 风格 DNA 偏差校验：量化成章与目标文风的差距，超阈值提示一键重润
     try {

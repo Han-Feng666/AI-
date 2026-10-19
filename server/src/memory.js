@@ -279,6 +279,24 @@ export function getOverdueForeshadowings(novelId, currentIdx) {
     .all(novelId, currentIdx, currentIdx);
 }
 
+// 伏笔逾期统计（v1.4.106 D2）：expected_recall_chapter 缺失时按"埋设章 + 20"兜底，
+// 与 LLM 预测回收章并用——规则兜底保证未预测过的伏笔也会被巡检捕获
+export function getOverdueForeshadowStats(novelId, currentIdx) {
+  const maxIdx = Number(currentIdx) || 0;
+  const rows = db.prepare("SELECT id, content, chapter_index, expected_recall_chapter, note FROM foreshadowings WHERE novel_id = ? AND status = 'open' ORDER BY chapter_index").all(novelId);
+  const overdue = [];
+  for (const f of rows) {
+    const plantedAt = Number(f.chapter_index) || 0;
+    if (plantedAt <= 0) continue;
+    const expected = Number(f.expected_recall_chapter) || plantedAt + 20;
+    if (expected <= maxIdx) {
+      overdue.push({ ...f, expected_recall_chapter: expected, overdue_by: maxIdx - expected });
+    }
+  }
+  overdue.sort((a, b) => b.overdue_by - a.overdue_by);
+  return { total: rows.length, overdueCount: overdue.length, overdue: overdue.slice(0, 50) };
+}
+
 export function setExpectedRecall(novelId, foreshadowId, chapter) {
   db.prepare('UPDATE foreshadowings SET expected_recall_chapter = ? WHERE id = ?').run(chapter, foreshadowId);
 }
@@ -420,6 +438,9 @@ export function formatCharacterVoices(novelId) {
     if (r.tone) parts.push(`基调：${r.tone}`);
     return `- ${parts.join('；')}`;
   });
+  // 口癖使用纪律（v1.4.106 B7）：口头禅是人物标识不是每章必播——
+  // 密集复读口头禅与没有口癖一样出戏，且会触发跨章口癖固化检测
+  lines.push('（使用纪律：口头禅/惯用词是人物标识，单个角色每章最多出现 1-2 次，严禁为"强化人设"而让口头禅密集复读；本章未出场或只出场一次的角色，其口头禅禁止出现）');
   return lines.join('\n');
 }
 

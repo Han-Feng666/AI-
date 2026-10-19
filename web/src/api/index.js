@@ -228,6 +228,12 @@ export const api = {
   updateForeshadowing: (id, fid, data) => http.put(`/novels/${id}/foreshadowings/${fid}`, data),
   deleteForeshadowing: (id, fid) => http.delete(`/novels/${id}/foreshadowings/${fid}`),
   analyzeForeshadowings: (id) => http.post(`/novels/${id}/foreshadowings/analyze`),
+  // 逾期伏笔（v1.4.106 D3）：超过预计回收章节仍未回收的伏笔清单
+  getOverdueForeshadows: (id) => http.get(`/novels/${id}/foreshadows/overdue`),
+  // 世界观硬矛盾检测（v1.4.106 D4）：AI 逐条比对设定，找出互相冲突的条目
+  detectWorldConflicts: (id) => http.post(`/novels/${id}/world-conflicts`),
+  // 质量指标（v1.4.106 C4/C3）：逐章生成质量与整体统计
+  getQualityMetrics: (id) => http.get(`/novels/${id}/quality-metrics`),
 
   // AI 味检测 / 文风基准
   detectChapter: (id, idx) => http.post(`/novels/${id}/chapters/${idx}/detect`),

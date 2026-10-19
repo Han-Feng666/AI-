@@ -1,5 +1,7 @@
 import { db } from './db.js';
-import { getNovel, getCharacters, getRelationships, getChapters, getChapter } from './lib.js';
+import { getNovel, getCharacters, getRelationships, getChapters, getChapter, getMaxChapterIndex } from './lib.js';
+import { getQualityStats } from './db.js';
+import { getOverdueForeshadowStats } from './memory.js';
 import { getActiveJobByNovel } from './jobs.js';
 import { webSearch, formatSearchResults } from './web_search.js';
 
@@ -309,6 +311,52 @@ export const toolRegistry = {
       const bingEndpoint = bingEpRow ? bingEpRow.value : '';
       const data = await webSearch(query, { engine, searxUrl, bingApiKey, bingEndpoint, count: 8, fetchContent: true });
       return { query: data.query, engine: data.engine, resultCount: data.results.length, results: data.results.slice(0, 5), formatted: formatSearchResults(data) };
+    }
+  },
+
+  quality_patrol: {
+    needsAuth: false,
+    schema: {
+      type: 'function',
+      function: {
+        name: 'quality_patrol',
+        description: '对某部小说做质量巡检：汇总章节质量指标（章尾钩子达标率/衔接达标率/平均对白占比/平均文笔分/平均重生次数）、逾期未回收伏笔清单（按逾期章数降序）、章节完成进度。用于回答"这本书质量怎么样/有没有坑没填/进度如何"类问题。',
+        parameters: {
+          type: 'object',
+          properties: {
+            novel_id: { type: 'integer' }
+          },
+          required: ['novel_id']
+        }
+      }
+    },
+    executor: async ({ novel_id }) => {
+      const novel = getNovel(novel_id);
+      if (!novel) return { ok: false, error: '小说不存在' };
+      const stats = getQualityStats(novel_id);
+      const maxIdx = getMaxChapterIndex(novel_id);
+      const foreshadows = getOverdueForeshadowStats(novel_id, maxIdx);
+      const written = db.prepare("SELECT COUNT(*) n FROM chapters WHERE novel_id = ? AND content != ''").get(novel_id).n;
+      const planned = db.prepare("SELECT COUNT(*) n FROM chapters WHERE novel_id = ?").get(novel_id).n;
+      return {
+        ok: true,
+        novel: { id: novel.id, title: novel.title, target_chapters: novel.target_chapters },
+        progress: { written, planned },
+        quality: {
+          measured_chapters: stats.chapters,
+          hook_rate: `${stats.hookRate}%`,
+          junction_rate: `${stats.junctionRate}%`,
+          avg_dialog_ratio: `${stats.avgDialogRatio}%`,
+          avg_wq_score: stats.avgWqScore,
+          avg_rewrites: stats.avgRewrites
+        },
+        foreshadow_overdue: {
+          open_total: foreshadows.total,
+          overdue_count: foreshadows.overdueCount,
+          overdue_top: foreshadows.overdue.slice(0, 5).map((f) => ({ content: String(f.content).slice(60), planted_at: f.chapter_index, overdue_by: f.overdue_by }))
+        },
+        hint: stats.chapters === 0 ? '本书暂无质量指标（指标随正文生成逐章记录）' : undefined
+      };
     }
   }
 };

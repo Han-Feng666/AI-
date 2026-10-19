@@ -56,6 +56,16 @@ const genStats = ref(null);
 const detectStats = ref(null);
 const loadingGen = ref(false);
 
+// v1.4.106 C4：章节质量体检（逐章生成质量指标汇总）
+const qStats = ref(null);
+
+async function loadQualityStats() {
+  try {
+    const data = await api.getQualityMetrics(store.novelId);
+    qStats.value = data.stats || null;
+  } catch { qStats.value = null; }
+}
+
 async function loadGenStats() {
   loadingGen.value = true;
   try {
@@ -87,7 +97,7 @@ const PIPE_LABELS = {
   manager: 'AI总管'
 };
 
-onMounted(loadGenStats);
+onMounted(() => { loadGenStats(); loadQualityStats(); });
 </script>
 
 <template>
@@ -212,6 +222,35 @@ onMounted(loadGenStats);
           <div class="card-num">{{ shortest.word_count }} 字</div>
           <div class="card-sub">第 {{ shortest.chapter_index }} 章</div>
         </div>
+      </div>
+
+      <div class="stats-block">
+        <div class="block-head">
+          <span class="block-label">章节质量体检</span>
+          <span class="block-value" v-if="qStats?.chapters">{{ qStats.chapters }} 章已记录</span>
+        </div>
+        <div v-if="!qStats?.chapters" class="empty-hint">尚无质量记录，生成章节后此处会展示章尾钩子、衔接、对话占比与文笔分。</div>
+        <template v-else>
+          <div class="q-grid">
+            <div class="q-item">
+              <div class="q-num">{{ qStats.hookRate }}<span class="q-unit">%</span></div>
+              <div class="q-label">章尾钩子达标</div>
+            </div>
+            <div class="q-item">
+              <div class="q-num">{{ qStats.junctionRate }}<span class="q-unit">%</span></div>
+              <div class="q-label">章节衔接通过</div>
+            </div>
+            <div class="q-item">
+              <div class="q-num">{{ qStats.avgDialogRatio }}<span class="q-unit">%</span></div>
+              <div class="q-label">平均对话占比</div>
+            </div>
+            <div class="q-item">
+              <div class="q-num">{{ qStats.avgWqScore != null ? qStats.avgWqScore : '—' }}</div>
+              <div class="q-label">平均文笔分</div>
+            </div>
+          </div>
+          <div class="block-foot" v-if="qStats.avgRewrites">平均每章重生成 {{ qStats.avgRewrites }} 次（质检不过自动重写）</div>
+        </template>
       </div>
 
       <div class="stats-block">

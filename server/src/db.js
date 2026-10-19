@@ -668,6 +668,63 @@ ensureColumn('import_jobs', 'source_type', "source_type TEXT DEFAULT 'fanqie'");
 ensureColumn('import_jobs', 'book_url', "book_url TEXT DEFAULT ''");
 ensureColumn('import_jobs', 'source_site', "source_site TEXT DEFAULT ''");
 
+// ===== 章节质量指标（v1.4.106）：正文管线每章落一行可量化指标，供统计卡与质量巡检 =====
+db.exec(`
+CREATE TABLE IF NOT EXISTS quality_metrics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  novel_id INTEGER NOT NULL,
+  chapter_index INTEGER NOT NULL,
+  hook_ok INTEGER DEFAULT 0,
+  dialog_ratio REAL DEFAULT 0,
+  junction_ok INTEGER DEFAULT 1,
+  rewrite_count INTEGER DEFAULT 0,
+  duration_ms INTEGER DEFAULT 0,
+  wq_score REAL,
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime')),
+  UNIQUE(novel_id, chapter_index)
+);
+CREATE INDEX IF NOT EXISTS idx_quality_metrics_novel ON quality_metrics(novel_id, chapter_index);
+`);
+ensureColumn('novels', 'plan_extras', "plan_extras TEXT DEFAULT ''");
+ensureColumn('chapters', 'intensity', "intensity INTEGER DEFAULT 0");
+
+function saveQualityMetric(novelId, chapterIndex, m = {}) {
+  db.prepare(`
+    INSERT INTO quality_metrics (novel_id, chapter_index, hook_ok, dialog_ratio, junction_ok, rewrite_count, duration_ms, wq_score)
+    VALUES (?,?,?,?,?,?,?,?)
+    ON CONFLICT(novel_id, chapter_index) DO NOTHING
+  `).run(
+    Number(novelId), Number(chapterIndex),
+    m.hookOk ? 1 : 0, Number(m.dialogRatio || 0),
+    m.junctionOk === false ? 0 : 1, Number(m.rewriteCount || 0),
+    Number(m.durationMs || 0), m.wqScore == null ? null : Number(m.wqScore)
+  );
+}
+
+function getQualityMetrics(novelId) {
+  return db.prepare('SELECT * FROM quality_metrics WHERE novel_id = ? ORDER BY chapter_index').all(Number(novelId));
+}
+
+function getQualityStats(novelId) {
+  const rows = getQualityMetrics(novelId);
+  if (!rows.length) return { chapters: 0, hookRate: 0, junctionRate: 0, avgDialogRatio: 0, avgWqScore: null, avgRewrites: 0 };
+  const n = rows.length;
+  const hookOk = rows.filter((r) => r.hook_ok).length;
+  const junctionOk = rows.filter((r) => r.junction_ok).length;
+  const dialogSum = rows.reduce((s, r) => s + (r.dialog_ratio || 0), 0);
+  const wqScores = rows.map((r) => r.wq_score).filter((v) => v != null);
+  const rewrites = rows.reduce((s, r) => s + (r.rewrite_count || 0), 0);
+  return {
+    chapters: n,
+    hookRate: Math.round((hookOk / n) * 100),
+    junctionRate: Math.round((junctionOk / n) * 100),
+    avgDialogRatio: Math.round((dialogSum / n) * 100),
+    avgWqScore: wqScores.length ? Math.round((wqScores.reduce((s, v) => s + v, 0) / wqScores.length) * 10) / 10 : null,
+    avgRewrites: Math.round((rewrites / n) * 10) / 10
+  };
+}
+
 function getSetting(key, fallback = '') {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value : fallback;
@@ -687,4 +744,4 @@ function touchNovel(id) {
   db.prepare('UPDATE novels SET updated_at = ? WHERE id = ?').run(now(), id);
 }
 
-export { getSetting, setSetting, touchNovel };
+export { getSetting, setSetting, touchNovel, saveQualityMetric, getQualityMetrics, getQualityStats };

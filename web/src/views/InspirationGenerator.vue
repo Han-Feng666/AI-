@@ -365,7 +365,9 @@ async function confirmAdjust() {
       potential_risk: orig.potential_risk,
       // 题材适配字段必须透传，否则调整后建书丢失时代背景/叙事引擎
       world_stage: orig.world_stage || null,
-      story_engine: orig.story_engine || null
+      story_engine: orig.story_engine || null,
+      // opening_hook（v1.4.106 E3）：第一幕画面也必须透传，否则调整后建书丢失开场画面
+      opening_hook: orig.opening_hook || null
     };
     const concept = (adjustForm.value.concept.trim() || formatIdeaAsConcept(idea)) + lockedConceptSuffix(idea);
     adjustOpen.value = false;
@@ -381,6 +383,33 @@ async function createFromIdea(id) {
   const it = ideas.value.find((x) => x.id === id);
   if (!it) return;
   await buildNovelFromIdea(it, formatIdeaAsConcept(it) + lockedConceptSuffix(it));
+}
+
+// v1.4.106 E4：整批创意一键复制为纯文本，方便导出到笔记/选题会
+async function copyAllIdeas() {
+  if (!ideas.value.length) return;
+  const lines = [];
+  ideas.value.forEach((it, i) => {
+    lines.push(`【${i + 1}】《${it.title || '未命名'}》（${it.genre || '未知题材'}）`);
+    if (it.logline) lines.push(`一句话故事：${it.logline}`);
+    if (it.hook) lines.push(`开篇钩子：${it.hook}`);
+    if (it.opening_hook) lines.push(`第一幕画面：${it.opening_hook}`);
+    if (it.world_stage) lines.push(`时代背景：${it.world_stage}`);
+    if (it.protagonist?.name) {
+      const p = [it.protagonist.identity, it.protagonist.golden_finger ? `金手指：${it.protagonist.golden_finger}` : ''].filter(Boolean).join('，');
+      lines.push(`主角：${it.protagonist.name}${p ? `（${p}）` : ''}`);
+    }
+    if (it.selling_point?.length) lines.push(`核心卖点：${it.selling_point.join('；')}`);
+    lines.push('');
+  });
+  const text = lines.join('\n').trim();
+  try {
+    await navigator.clipboard.writeText(text);
+    ElMessage.success(`已复制 ${ideas.value.length} 条创意到剪贴板`);
+  } catch {
+    // 剪贴板 API 不可用（非 https 等）时回退为弹层展示
+    ElMessageBox.alert(`<pre style="white-space:pre-wrap;max-height:50vh;overflow:auto">${text.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</pre>`, '本批创意', { dangerouslyUseHTMLString: true, confirmButtonText: '关闭' });
+  }
 }
 
 // 定制锁定字段并入 concept：让方案层在生成世界/大纲/角色时尊重这些硬约束
@@ -554,6 +583,9 @@ onBeforeUnmount(() => {
                <el-icon style="margin-right: 6px"><MagicStick /></el-icon>
                {{ generating ? '构思中…' : (ideas.length ? '重新生成（换一批创意）' : '批量生成创意') }}
              </el-button>
+             <el-button v-if="ideas.length" size="large" plain @click="copyAllIdeas" :disabled="generating">
+               复制本批创意（{{ ideas.length }}）
+             </el-button>
              <el-button v-if="historyIdeas.length" size="large" text @click="historyIdeas = []" :disabled="generating">
                清空去重记录（{{ historyIdeas.length }}）
              </el-button>
@@ -599,6 +631,7 @@ onBeforeUnmount(() => {
         <div class="idea-logline">{{ it.logline }}</div>
         <div v-if="it.world_stage" class="idea-world">{{ it.world_stage }}</div>
         <div class="idea-hook">开篇钩子：{{ it.hook }}</div>
+        <div v-if="it.opening_hook" class="idea-opening">第一幕画面：{{ it.opening_hook }}</div>
         <div v-if="it.protagonist && (it.protagonist.identity || it.protagonist.golden_finger)" class="idea-meta">
           <span v-if="it.protagonist.identity">{{ it.protagonist.identity }}</span>
           <span v-if="it.protagonist.golden_finger">金手指：{{ it.protagonist.golden_finger }}</span>
@@ -627,6 +660,10 @@ onBeforeUnmount(() => {
               <div v-if="it.protagonist2.relation">与主角关系：{{ it.protagonist2.relation }}</div>
             </div>
           </template>
+          <div v-if="it.opening_hook" class="idea-detail-block">
+            <div class="idea-detail-title">第一章第一幕画面</div>
+            <div>{{ it.opening_hook }}</div>
+          </div>
           <div v-if="it.world_stage" class="idea-detail-block">
             <div class="idea-detail-title">世界观格局</div>
             <div>{{ it.world_stage }}</div>
@@ -857,6 +894,12 @@ onBeforeUnmount(() => {
 .idea-hook {
   font-size: 13px;
   color: #6b7280;
+  line-height: 1.6;
+  margin-bottom: 6px;
+}
+.idea-opening {
+  font-size: 13px;
+  color: #8a6d3b;
   line-height: 1.6;
   margin-bottom: 6px;
 }

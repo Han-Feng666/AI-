@@ -2,11 +2,31 @@
 import { ref, computed } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useEditorStore } from '../stores/editor';
+import { api } from '../api';
 
 const store = useEditorStore();
 
 const openCount = computed(() => store.foreshadowings.filter((f) => f.status === 'open').length);
 const closedCount = computed(() => store.foreshadowings.length - openCount.value);
+
+// v1.4.106 D3：逾期伏笔检查
+const overdueOpen = ref(false);
+const overdueLoading = ref(false);
+const overdueList = ref([]);
+
+async function runOverdueCheck() {
+  if (overdueLoading.value) return;
+  overdueLoading.value = true;
+  try {
+    const data = await api.getOverdueForeshadows(store.novelId);
+    overdueList.value = data.overdue || [];
+    overdueOpen.value = true;
+  } catch (e) {
+    ElMessage.error(e.message || '逾期检查失败');
+  } finally {
+    overdueLoading.value = false;
+  }
+}
 
 const addOpen = ref(false);
 const analyzing = ref(false);
@@ -84,6 +104,11 @@ async function runAnalyze() {
         <span class="stat-closed" :title="`${closedCount} 条已回收`">{{ closedCount }} 已回收</span>
       </div>
       <div class="foreshadow-ops">
+        <el-tooltip content="找出超过预计回收章节仍未回收的伏笔，避免烂尾" placement="top">
+          <el-button size="small" :loading="overdueLoading" @click="runOverdueCheck">
+            <el-icon style="margin-right:4px"><AlarmClock /></el-icon>逾期检查
+          </el-button>
+        </el-tooltip>
         <el-tooltip content="AI 分析最近一章，自动识别新伏笔与已回收伏笔" placement="top">
           <el-button size="small" :loading="analyzing" @click="runAnalyze">
             <el-icon style="margin-right:4px"><MagicStick /></el-icon>智能分析
@@ -123,6 +148,24 @@ async function runAnalyze() {
         </div>
       </div>
     </div>
+
+    <el-dialog v-model="overdueOpen" title="逾期伏笔清单" width="560px">
+      <el-empty v-if="!overdueList.length" description="没有逾期伏笔，埋的坑都在按计划回收" :image-size="60" />
+      <div v-else class="overdue-list">
+        <div v-for="f in overdueList" :key="f.id" class="overdue-item">
+          <div class="overdue-content">{{ f.content }}</div>
+          <div class="overdue-meta">
+            <span>第 {{ f.chapter_index }} 章埋设</span>
+            <span v-if="f.expected_recall_chapter">预计第 {{ f.expected_recall_chapter }} 章回收</span>
+            <el-tag size="small" type="danger" effect="plain">已逾期 {{ f.overdue_by }} 章</el-tag>
+          </div>
+          <div v-if="f.note" class="overdue-plan">备注：{{ f.note }}</div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="overdueOpen = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="addOpen" title="添加伏笔" width="420px">
       <el-form :model="form" label-width="80px">
@@ -184,4 +227,15 @@ async function runAnalyze() {
 .foreshadow-actions .act:hover { color: #059669; }
 .foreshadow-actions .act.danger:hover { color: #ef4444; }
 .empty-tip { font-size: 12px; color: #9ca3af; line-height: 1.7; max-width: 220px; }
+.overdue-list { max-height: 50vh; overflow-y: auto; }
+.overdue-item {
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+}
+.overdue-content { font-size: 13px; color: #7f1d1d; line-height: 1.7; }
+.overdue-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11px; color: #b45309; }
+.overdue-plan { margin-top: 4px; font-size: 12px; color: #92400e; line-height: 1.6; }
 </style>

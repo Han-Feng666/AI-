@@ -1063,6 +1063,15 @@ async function onUpdateFileChosen(e) {
           <span class="polish-tip" style="margin-left: 10px">越小越严苛（默认 15）：归入 15 以内要求文风几乎无 AI 痕迹；若频繁触发整章重写导致生成过慢，可放宽到 20~25。</span>
         </el-form-item>
 
+        <el-form-item label="质量管线">
+          <div class="quality-pipeline">
+            <div class="qp-row"><span class="qp-stage">规划阶段</span><span class="qp-desc">创作方案自动产出黄金三章递进链、卷结构与伏笔台账；逐章规划带冲突强度（1-5），高潮章给足代价与后果，过渡章控制节奏。</span></div>
+            <div class="qp-row"><span class="qp-stage">正文阶段</span><span class="qp-desc">按章节类型注入定向要求：开篇章保信息量与主角登场、高潮章升烈度、低强度章做余韵；同时注入感官密度锚点与角色口癖纪律。</span></div>
+            <div class="qp-row"><span class="qp-stage">质检阶段</span><span class="qp-desc">AI 味检测、结构平衡、对话占比（过少显干/过多像剧本）、段落节奏均匀度、章尾钩子共 5 项启发式检查，问题汇总后定向润色；衔接断裂时 AI 只重写开头段落，避免整章重写。</span></div>
+            <div class="qp-row"><span class="qp-stage">落库阶段</span><span class="qp-desc">每章的钩子达标、衔接通过、对话占比、重写次数、耗时与文笔分写入质量指标，在「创作统计」面板的「章节质量体检」中查看趋势。</span></div>
+          </div>
+        </el-form-item>
+
         <el-form-item label="总管发送方式">
           <el-radio-group v-model="store.managerSendBy">
             <el-radio value="enter">回车直接发送（Shift+Enter 换行）</el-radio>
@@ -1655,6 +1664,19 @@ async function onUpdateFileChosen(e) {
 
 .auto-learn-section { margin-top: 16px; border-top: 1px solid #f0f0f0; padding-top: 16px; }
 .subsection-title { margin: 0 0 8px; font-size: 14px; color: #1e1b4b; font-weight: 700; }
+.quality-pipeline { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.qp-row { display: flex; gap: 10px; align-items: flex-start; }
+.qp-stage {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #4f46e5;
+  background: #eef2ff;
+  padding: 2px 10px;
+  border-radius: 10px;
+  margin-top: 2px;
+}
+.qp-desc { font-size: 12.5px; color: #6b7280; line-height: 1.7; }
 .auto-learn-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
 .auto-learn-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .auto-learn-info { display: flex; align-items: center; gap: 12px; margin: 8px 0; font-size: 12px; color: #6b7280; }

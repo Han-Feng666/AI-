@@ -2,6 +2,7 @@
 import { ref, computed } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useEditorStore } from '../stores/editor';
+import { api } from '../api';
 
 const store = useEditorStore();
 
@@ -10,6 +11,26 @@ const CATEGORIES = ['人物', '地点', '势力', '物品', '时间线', '法术
 const addOpen = ref(false);
 const editId = ref(null);
 const form = ref({ category: '其他', name: '', content: '' });
+
+// v1.4.106 D4：世界观硬矛盾检测
+const conflictsOpen = ref(false);
+const conflictsLoading = ref(false);
+const conflictList = ref([]);
+
+async function runConflictCheck() {
+  if (conflictsLoading.value) return;
+  if (!store.worldSettings.length) return ElMessage.warning('还没有设定条目，先添加或从方案导入');
+  conflictsLoading.value = true;
+  try {
+    const data = await api.detectWorldConflicts(store.novelId);
+    conflictList.value = data.conflicts || [];
+    conflictsOpen.value = true;
+  } catch (e) {
+    ElMessage.error(e.response?.data?.error || e.message || '冲突检测失败');
+  } finally {
+    conflictsLoading.value = false;
+  }
+}
 
 const grouped = computed(() => {
   const map = {};
@@ -80,6 +101,11 @@ async function importFromPlan() {
     <div class="ws-head">
       <span class="ws-title">世界观设定</span>
       <div class="ws-head-ops">
+        <el-tooltip content="AI 逐条比对全部设定，找出互相冲突的硬矛盾" placement="top">
+          <el-button size="small" :loading="conflictsLoading" @click="runConflictCheck">
+            <el-icon style="margin-right:4px"><Warning /></el-icon>矛盾检测
+          </el-button>
+        </el-tooltip>
         <el-button size="small" :loading="importing" @click="importFromPlan">从方案导入</el-button>
         <el-button size="small" type="primary" plain @click="openAdd">
           <el-icon style="margin-right:4px"><Plus /></el-icon>新增设定
@@ -106,6 +132,21 @@ async function importFromPlan() {
         </div>
       </div>
     </div>
+
+    <el-dialog v-model="conflictsOpen" title="世界观矛盾检测" width="620px">
+      <el-empty v-if="!conflictList.length" description="未发现互相冲突的设定" :image-size="60" />
+      <div v-else class="conflict-list">
+        <div v-for="(c, i) in conflictList" :key="i" class="conflict-item">
+          <div class="conflict-desc">{{ c.conflict }}</div>
+          <div v-if="c.a || c.b" class="conflict-pair">
+            <span>{{ c.a }}</span><span class="vs">冲突</span><span>{{ c.b }}</span>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="conflictsOpen = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="addOpen" :title="editId ? '编辑设定' : '新增设定'" width="440px">
       <el-form label-width="64px">
@@ -168,6 +209,18 @@ async function importFromPlan() {
 .ws-name { font-size: 13px; font-weight: 600; color: #374151; }
 .ws-content { display: block; font-size: 12px; color: #6b7280; margin-top: 2px; line-height: 1.6; }
 .ws-item-ops { display: flex; flex-shrink: 0; }
+.conflict-list { max-height: 55vh; overflow-y: auto; }
+.conflict-item {
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  border-radius: 8px;
+}
+.conflict-desc { font-size: 13px; color: #7c2d12; line-height: 1.7; }
+.conflict-pair { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 12px; color: #9a3412; font-weight: 600; }
+.conflict-pair .vs { color: #dc2626; font-weight: 700; }
+.conflict-suggestion { margin-top: 6px; font-size: 12px; color: #92400e; line-height: 1.6; }
 .ellipsis-2 {
   display: -webkit-box;
   -webkit-line-clamp: 2;

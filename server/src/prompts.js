@@ -62,7 +62,12 @@ export function buildNovelContext(novel, characters = [], recentChapters = [], h
         budget -= t;
       } else if (budget > 600 && c.content) {
         const cut = Math.max(200, Math.floor((budget / Math.max(1, t)) * c.content.length));
-        kept.push(`第${c.chapter_index}章 ${escapePromptInput(c.title)}\n${escapePromptInput(c.content.slice(0, cut))}…（本章内容较长，已按上下文上限截断）`);
+        // 保留结尾（v1.4.106 F2）：正文衔接最依赖上一章结尾的场面，截断时结尾 200 字必须保住
+        const TAIL_KEEP = 200;
+        const body = c.content.length > cut + TAIL_KEEP
+          ? `${c.content.slice(0, cut)}…（中间内容较长，已截断）…${c.content.slice(-TAIL_KEEP)}`
+          : c.content.slice(0, cut);
+        kept.push(`第${c.chapter_index}章 ${escapePromptInput(c.title)}\n${escapePromptInput(body)}…（本章内容较长，已按上下文上限截断）`);
         budget = 0;
       } else {
         break;
@@ -185,6 +190,8 @@ export function formatIdeaAsConcept(idea = {}) {
   if (coreContrast) lines.push(`反差内核：${coreContrast}`);
   if (logline) lines.push(`一句话梗概：${logline}`);
   if (hook) lines.push(`开篇钩子：${hook}`);
+  const openingHook = String(it.opening_hook || '').trim();
+  if (openingHook) lines.push(`第一章开头第一幕：${openingHook}`);
   const se = it.story_engine && typeof it.story_engine === 'object' ? it.story_engine : {};
   const seBits = [
     se.central_question && `中心问题：${String(se.central_question).trim()}`,
@@ -552,6 +559,17 @@ ${CONCEPT_FIDELITY_CORE}
   "genre": "类型",
   "world_view": "世界观设定，600-1000字，按顺序覆盖：核心规则/社会结构与机构运转/地理与势力格局（3+区域，势力制衡关系，顶层棋局）/历史底蕴/核心矛盾/力量或权力体系上限与主角起点的差距/信息揭露节奏",
   "outline": "全书剧情大纲，分卷描述，600-1200字：每卷一段，含本卷主题、对手的具体动作、主角的代价与得失、收束时留的钩子；卷与卷之间赌注升阶要看得见（个人→势力/州府→顶层棋局）",
+  "golden_three": [
+    "第1章目标：第一章要完成的核心任务与读者钩子（40字内，具体到事件与悬念，如'主角带着穿来的身体在陌生坊市求生，靠信息差做成第一笔交易，结尾被人盯上'）",
+    "第2章目标：第二章要完成的核心任务与升级点（40字内，与第1章目标递进而非并列）",
+    "第3章目标：第三章要完成的核心任务与开局收束（40字内，第三章结束时应让读者看清主线方向与第一层对手）"
+  ],
+  "volumes": [
+    {"name": "卷名", "chapter_range": "第1-40章（起止章节号）", "goal": "本卷核心目标与主要冲突（一句话）", "end_hook": "卷末钩子：本卷收束时留下的悬念（一句话）"}
+  ],
+  "foreshadow_ledger": [
+    {"item": "伏笔内容（具体到物/人/事件）", "plant": "埋设位置（第几章或哪一卷初）", "payoff": "回收位置（第几章或哪一卷）", "payoff_way": "回收方式（一句话：怎么兑现它的意义）"}
+  ],
   "story_arcs": [
     {"name": "弧线名", "type": "main|sub|dark", "description": "弧线描述，一句话30字内", "key_chapters": "关键节点章节范围"}
   ],
@@ -564,7 +582,12 @@ ${CONCEPT_FIDELITY_CORE}
   "relationships": [
     {"a": "角色A名", "b": "角色B名", "relation_type": "关系类型", "description": "关系说明（一句15-25字，标注是否会变化）"}
   ]
-}`;
+}
+
+【三个新增字段的质量要求】
+- golden_three（黄金三章）：三条目标必须构成递进链——第1章立主角与困境，第2章给金手指/优势首次兑现，第3章看清主线与第一层对手。每条具体到事件，禁写"展现主角性格"这类空话。
+- volumes（卷结构）：短篇至少 1 卷，中篇 2-3 卷，长篇 3-6 卷，超长篇 5-8 卷。chapter_range 必须连续覆盖全部章节、无重叠无断档；卷与卷的 goal 要体现赌注升阶。
+- foreshadow_ledger（伏笔台账）：至少 3 条（长篇 5 条以上）。每条伏笔的 plant 与 payoff 位置必须明确，payoff 必须晚于 plant 至少 5 章；台账就是全书的欠账清单，正文创作时按它埋设与回收。`;
 
 // 分阶段方案生成·第二阶段：章节规划。每次只生成一段章节，保持输出可解析
 export const PLAN_CHAPTERS_SYSTEM = `你是一位中文小说剧情规划师，擅长设计有节奏感的章节序列。请根据作品骨架，规划指定编号范围的章节。
@@ -604,10 +627,11 @@ export const PLAN_CHAPTERS_SYSTEM = `你是一位中文小说剧情规划师，�
 12. arc_hint 必须点明本章主推的弧线（主线/暗线/支线），与骨架中的 story_arcs 名称对应；同时标注本章埋/收的悬念或伏笔（如"主线推进+埋下 X 的伏笔"）。
 13. hook 是本章结尾必须留下的钩子/悬念：一句未完成的对话、一个异常发现、一个突然出现的人、一个情绪转折。它要让读者想翻下一章。写清楚"本章结尾读者会被什么勾住"（如"结尾主角在包裹里发现一枚刻着自己名字的铜牌"）。正文创作时必须落实这个 hook。
 14. 输出篇幅纪律：单章五个字段合计不超过 110 个汉字（summary 一句话说清"谁在什么处境下做了什么"即可，emotion/arc_hint/hook 各十几个字）。这是硬性要求：篇幅超标会导致整批 JSON 超出输出上限被截断，截断的 JSON 等于全部作废——宁可每章少写几个字，也必须保证 JSON 完整闭合。
+15. intensity 是本章冲突强度（1-5 整数）：1=日常/过渡/喘息章，2=铺垫/信息章，3=推进/小冲突章，4=强冲突/转折章，5=高潮/决战章。必须与概要内容匹配（概要写大冲突却标 1 视为错误），整批 intensity 必须有起伏曲线（连续 5 章同为 3 视为节奏失败），高潮章（4-5）之前应有铺垫章（2）。正文创作时按 intensity 决定本章的笔墨密度。
 
 你只能输出一个 JSON 数组，不要输出任何其他文字或代码块标记。结构如下：
 [
-  {"title": "第X章标题", "summary": "本章剧情概要（1-2句，具体到人物与事件）", "emotion": "本章情绪基调（具体到开收场情绪）", "arc_hint": "推进了哪条线，埋/收了什么伏笔", "hook": "本章结尾钩子（具体到物/人/事件，供正文收尾）"},
+  {"title": "第X章标题", "summary": "本章剧情概要（1-2句，具体到人物与事件）", "emotion": "本章情绪基调（具体到开收场情绪）", "arc_hint": "推进了哪条线，埋/收了什么伏笔", "hook": "本章结尾钩子（具体到物/人/事件，供正文收尾）", "intensity": 3},
   ...
 ]`;
 
@@ -633,12 +657,20 @@ ${CONCEPT_FIDELITY_CORE}
 你只能输出一个 JSON 对象，不要输出任何其他文字或代码块标记。结构同当前方案：
 {
   "title": "小说标题", "genre": "类型", "world_view": "世界观", "outline": "大纲",
+  "golden_three": ["第1章目标", "第2章目标", "第3章目标"],
+  "volumes": [{"name": "卷名", "chapter_range": "起止章节号", "goal": "本卷目标", "end_hook": "卷末钩子"}],
+  "foreshadow_ledger": [{"item": "伏笔内容", "plant": "埋设位置", "payoff": "回收位置", "payoff_way": "回收方式"}],
   "story_arcs": [{"name": "弧线名", "type": "main|sub|dark", "description": "弧线描述", "key_chapters": "关键节点章节范围"}],
   "characters": [{"name":"...","role_type":"...","personality":"...","background":"...","description":"...","faction":"...","goal":"...","ability":"...","arc":"..."}],
   "factions": [{"name":"...","type":"...","description":"..."}],
   "relationships": [{"a":"角色A","b":"角色B","relation_type":"...","description":"..."}],
-  "chapters": [{"title":"...","summary":"...","emotion":"本章情绪基调","arc_hint":"推进哪条线","hook":"本章结尾钩子"}]
-}`;
+  "chapters": [{"title":"...","summary":"...","emotion":"本章情绪基调","arc_hint":"推进哪条线","hook":"本章结尾钩子","intensity":3}]
+}
+
+【新增字段修订规则】
+- golden_three/volumes/foreshadow_ledger 在当前方案中已存在时 MUST 保持原样，除非用户反馈明确要求改动（如调整卷结构/新增伏笔）。
+- 当前方案缺失这些字段时，按修订后的方案补全（黄金三章三条递进、卷结构覆盖全部章节、伏笔台账至少 3 条）。
+- 每章的 intensity（1-5 冲突强度）必须保留或补齐：日常/过渡章 1-2，推进章 3，冲突/高潮章 4-5。`;
 
 export const CHAPTER_SYSTEM = `你是一位职业中文小说作者，作品是面向读者的连载小说正文。你深谙"好小说是改出来的"，但你写第一遍就要达到发表水准。
 
@@ -1732,6 +1764,80 @@ function enforceSysBudget(text, maxChars = 28000) {
   return remaining;
 }
 
+// ===== 章节分型注入块（v1.4.106）：按章节位置与冲突强度给正文不同的写作指令 =====
+// 开篇章（idx<=3）：首因效应区，读者留不留就在这三章；注入方案 golden_three 对应目标
+// 高潮章（intensity>=4）：冲突强度拉满，笔墨密度与情绪烈度按高潮章标准
+// 感官密度（B8）：通用条目，随分型块一并注入，不膨胀主 SYSTEM
+export function buildChapterTypeBlock({ idx = 0, intensity = null, goldenThree = [] } = {}) {
+  const parts = [];
+  const i = Number(idx) || 0;
+  const inten = Number.isFinite(Number(intensity)) ? Number(intensity) : null;
+  if (i >= 1 && i <= 3) {
+    const lines = [`【本章为黄金三章之第 ${i} 章（全书开局，读者去留在此一举，最高优先级执行）】`];
+    const goal = String((Array.isArray(goldenThree) ? goldenThree : [])[i - 1] || '').trim();
+    if (goal) lines.push(`- 本章核心目标（方案已定，正文必须真实完成它）：${goal}`);
+    lines.push(`- 开头 300 字是全书生死线：第一段就要有具体的画面/动作/异常，前 100 字内必须出现主角名字与一个正在发生的事件；严禁用天气、景物、回忆、世界观介绍开场`);
+    lines.push(`- 本章信息量配额：只立主角与本章目标相关的最少设定；与本章动作无关的世界观（势力格局/体系等级/历史沿革）一律不写，留给后续章节自然带出`);
+    if (i === 3) lines.push(`- 第 3 章收束要求：读完本章，读者应能看清主线方向与第一层对手是谁；本章结尾埋下让读者必须点开第 4 章的钩子`);
+    parts.push(lines.join('\n'));
+  }
+  if (inten != null && inten >= 4) {
+    const lines = [`【本章为高强度${inten >= 5 ? '高潮' : '冲突'}章（intensity=${inten}，正文笔墨密度须与之匹配）】`];
+    lines.push(`- 冲突要有真实的代价与后果：有人受伤、有东西失去、有关系破裂或决定做出——高潮章结束时局面必须与开局不同，严禁"打了一架什么都没变"式空转高潮`);
+    lines.push(`- 节奏纪律：删掉一切与本场冲突无关的闲笔；叙述句短促、动作句直接、对话句带锋；心理描写只在决策点出现，不做长段内心独白`);
+    lines.push(`- 情绪烈度靠具体细节撑：拳头擦破的皮、喊哑的嗓子、抖得握不住的东西——用身体与物证写烈度，严禁用"惊天动地""热血沸腾"等概括词`);
+    parts.push(lines.join('\n'));
+  }
+  if (inten != null && inten <= 2) {
+    parts.push(`【本章为低强度${inten <= 1 ? '喘息' : '铺垫'}章（intensity=${inten}）】低强度不等于注水：用日常/铺垫推进人物关系、埋设后续冲突的种子、或让上一场冲突的后果发酵；至少留一处让读者会心一笑或心里一紧的具体细节；章尾仍须有钩子。`);
+  }
+  parts.push(`【感官密度】全章每 800 字至少一处具体的五感锚点（气味/声音/温度/触感/光线任选其一），锚点须与当下场景和人物状态相关，随机分布——连续 1500 字纯对话或纯叙述无任何感官细节即为不合格。`);
+  return parts.length ? parts.join('\n\n') : '';
+}
+
+// 章间衔接 LLM 校验（v1.4.106 B3）：正则 seam 检测（seamLocationGap/SEAM_STATE）抓不到的
+// 语义级脱节（结尾悬念被无视、结尾情绪与开头气质断裂）由这里补判。轻量单轮：只给上一章
+// 结尾片段与本章开头片段，只输出 JSON 判定；fail 时由管线做"仅重写开头"的定向修复。
+export const JUNCTION_CHECK_SYSTEM = `你是小说章节衔接审核员。给你【上一章结尾】和【本章开头】两段文字，只判断一件事：本章开头是否自然承接上一章结尾的场面。
+
+判定 fail 的情形（满足其一即 fail）：
+1. 上一章结尾处在明确的事件/动作/对话中，本章开头却另起炉灶换了场景，且没有任何过渡交代；
+2. 上一章结尾留下的悬念/未完成动作被完全无视，开头直接推进到无关的新事件；
+3. 状态断裂：结尾在激烈冲突/重伤/逃亡/情绪崩溃，开头却若无其事地平静日常（结尾冲突已在开头前几段内被合理收束的除外）；
+4. 开头出现的人物/地点/物件与结尾场面明显矛盾（结尾在 A 地与甲在一起，开头无交代地在 B 地与乙在一起）。
+
+判定 pass 的情形：开头直接延续结尾的动作/对话/悬念；或开头用一句过渡（时间流逝/场景切换有明确交代）后自然续接；或结尾的冲突在开头被合理回应。
+
+只输出 JSON，不要其他文字：
+{"ok": true/false, "reason": "一句话判定理由（ok 为 false 时具体指出断裂点）", "rewrite_hint": "ok 为 false 时给一句重写指引：本章第一段应该怎么接上一章结尾（ok 为 true 时为空字符串）"}`;
+
+// 衔接定向重写（v1.4.106 B3 配套）：衔接校验 fail 时只重写本章开头 2-3 段，
+// 其余正文原样保留——比整章重生成的代价低一个量级，且能保住已通过质检的中后段。
+export const JUNCTION_REWRITE_SYSTEM = `你是中文小说作者。给定的这一章开头与上一章结尾脱节，需要你重写本章的开头部分（只写开头 2-3 段，300-500 字），让它自然承接上一章结尾。
+
+要求：
+1. 第一段直接从上一章结尾的最后一个动作/对话/悬念续写，读者读起来两章是连续的；时间/地点/在场人物必须与上一章结尾一致。
+2. 保留原开头的剧情功能：原开头承担的信息（本章要引出的人/事/物件）要保留，只是接入方式改为从上一章结尾顺下来。
+3. 最后一段的结尾必须能自然接上"原开头的后续内容"（会给你原开头之后的 100 字），人物位置与话题要能无缝续下去。
+4. 文风与原正文保持一致：同样的叙述口吻、同样的段落密度；严禁总结腔、严禁"与此同时/另一边"式跳转话术开场。
+
+只输出重写后的开头段落本身，不要任何解释、标题或引导语。`;
+
+// 世界观设定冲突检测（v1.4.106 D4）：设定面板条目之间最容易积累"同一事物两处说法
+// 不一致"（地名两种写法/时间线对不上/人物关系矛盾/规则互斥）。连载越长越难人工排查，
+// 由 LLM 全量比对一次，只报硬矛盾（设定好坏/详略不论）。
+export const WORLD_CONFLICT_CHECK_SYSTEM = `你是小说设定审查员。给你一部小说的世界观设定条目列表（含类别、名称、内容），只找出条目之间的硬矛盾：
+
+1. 同一事物两处说法冲突（同一组织/地点/人物在不同条目里的定位、归属、能力、规模不一致）；
+2. 数字与时间矛盾（年份/年龄/时长/数量在条目间对不上）；
+3. 人物关系矛盾（A 条目说两人是师徒，B 条目说是父子；亲属/从属关系互斥）;
+4. 规则互斥（力量/制度规则在两条目中定义冲突）。
+
+不报的问题：设定好坏、详略、重复相近、文笔、逻辑瑕疵（只要互不矛盾）。拿不准的不报。
+
+只输出 JSON 数组（没有冲突输出 []），不要其他文字：
+[{"a": "条目A名称", "b": "条目B名称", "conflict": "矛盾描述（一句话，指出两处各说了什么）"}]`;
+
 export function buildChapterSystem(styles, baseline, samples, presets, opts = {}) {
   let sys = CHAPTER_SYSTEM;
   if (presets && presets.length) {
@@ -1750,6 +1856,10 @@ export function buildChapterSystem(styles, baseline, samples, presets, opts = {}
   // 注入角色语音档案
   if (opts.characterVoices && String(opts.characterVoices).trim()) {
     sys += `\n\n【角色语音档案（每个角色的说话方式，写对话时必须严格匹配，不得让角色说出不符合其语音档案的话）】\n${String(opts.characterVoices).trim()}`;
+  }
+  // 注入章节分型块（v1.4.106）：开篇章/高潮章/低强度章分型指令 + 感官密度要求
+  if (opts.chapterTypeBlock && String(opts.chapterTypeBlock).trim()) {
+    sys += `\n\n${String(opts.chapterTypeBlock).trim()}`;
   }
   // 注入学习库：仅保留范文句段（concrete_examples），砍掉抽象分析
   if (opts.knowledgeBlock && String(opts.knowledgeBlock).trim()) {
@@ -3056,7 +3166,7 @@ export const IDEAS_SYSTEM = `你是中文长篇小说创意总监，深谙当前
 - 句式反同构：整批严禁复用同一种钩子句式，"时间钳子+异常物+命运转折"类句法最多一次；标杆只学结构，禁止照抄句式。
 - 用户指定槽位时必须严格采用。
 
-每个创意必须满足：题材贴合；标题 4-8 字一眼见钩子；黄金开篇钩子绑定核心困境且因果完整；core_contrast 与 story_engine 四项写全写具体；world_stage 写出大势力与体系上限；主角身份/性格/优势一句话说清（双女主用 protagonist/protagonist2）；selling_point 三条、每条是一个能画面的场景（谁在哪做了什么、撞出什么反常），禁机制罗列；outline_H5 五条、每条写该章具体事件（谁在哪做了什么、代价）。
+每个创意必须满足：题材贴合；标题 4-8 字一眼见钩子；黄金开篇钩子绑定核心困境且因果完整；opening_hook 写出第一章开头的第一幕画面（谁、在哪、正在做什么、撞上什么反常，60 字内——这是未来第一章开头 200 字的直接蓝图，必须可直接开写）；core_contrast 与 story_engine 四项写全写具体；world_stage 写出大势力与体系上限；主角身份/性格/优势一句话说清（双女主用 protagonist/protagonist2）；selling_point 三条、每条是一个能画面的场景（谁在哪做了什么、撞出什么反常），禁机制罗列；outline_H5 五条、每条写该章具体事件（谁在哪做了什么、代价）。
 
 文笔底线：hook/logline 须通顺有画面，禁名词堆叠与病句。正面示范：具体场景里某人做某动作撞出一件反常，一句就懂还想看下去。
 
@@ -3068,6 +3178,7 @@ export const IDEAS_SYSTEM = `你是中文长篇小说创意总监，深谙当前
     "core_contrast": "反差内核：这个设定最反常识的一点（一句话）",
     "world_stage": "世界观格局（60字内）：时代与舞台 + 2-3个相互制衡的大势力/区域 + 力量或权力体系上限 + 主角起点与天花板的差距",
     "hook": "黄金开篇钩子（第一万字内发生，绑定核心困境）",
+    "opening_hook": "第一章开头第一幕的画面（60字内：谁、在哪、正在做什么、撞上什么反常）",
     "logline": "一句话梗概（主角+目标+对手+核心阻力）",
     "story_engine": {
       "central_question": "全书核心问题（主角能否……）",
