@@ -11,6 +11,7 @@ import {
   getStageMemories, formatStageMemories, upsertStageMemory,
   getCharacterProfiles, upsertCharacterProfile, formatCharacterProfiles,
   scanAiPatterns, blacklistPenalty, blacklistFlagWords, cleanAiText, scanTopicDrift, scanIdeaAdjHeavy,
+  scanBorrowedNames, getStylesBorrowedNames, scrubNames,
   scanStructureBalance, scanCrossChapterRepeats, longestDuplicateLength, findDuplicateDialogues,
   scanDialogueRatio, scanParagraphUniformity, scanChapterEndHook,
   scanTimelineContradiction, scanKinshipTitleConflict, scanSceneElementMismatch,
@@ -58,6 +59,7 @@ import {
   ADAPTATION_PLAN_SYSTEM, ADAPTATION_CHAPTER_SYSTEM, LYRICS_TO_NOVEL_SYSTEM,
   IDEAS_SYSTEM, IDEAS_SUGGESTIONS_SYSTEM, IDEAS_QUALITY_REVIEW_SYSTEM,
   buildNovelContext, buildChapterSystem, buildPolishSystem,
+  buildBorrowedNamesBlock, buildPlanScaleBlock,
   buildChapterTypeBlock, JUNCTION_CHECK_SYSTEM, JUNCTION_REWRITE_SYSTEM, WORLD_CONFLICT_CHECK_SYSTEM,
   buildPolishWithIssues, buildPlotFixSystem, buildElevateSystem, extractJson, extractArray, buildReviseSystem,
 getGenreGuide, getGenreGuides, buildPlanGenreConformity,
@@ -111,7 +113,7 @@ import {
   updateCorpusStatus, saveSamples, clearSamples, getSamples, getCorpusAnalysis,
   updateSampleTags, setCorpusTagStatus, getCorpusTagStats,
   getKnowledgeByGenres, formatKnowledgeBlock, getSampleSnippets,
-  getNovelKnowledgeIds
+  getNovelKnowledgeIds, getCorpusBorrowedNames
 } from './knowledge_store.js';
 import { getNovelSkillIds, getSkills, formatSkillsBlock, parseSkillFile, recommendSkillsForGenre } from './skill_store.js';
 import { KNOWLEDGE_LEARN_SYSTEM, KNOWLEDGE_SAMPLE_INTRO, PER_CHUNK_ANALYSIS_SYSTEM, FINAL_SYNTHESIS_SYSTEM, SCENE_TAG_SYSTEM, DNA_POLISH_HINT } from './prompts.js';
@@ -1343,7 +1345,8 @@ function buildStyleInjection(novel, query) {
     const styleIdList = parseStyleIds(novel);
     if (styleIdList.length) {
       const sr = getNovelStyleSnippets(styleIdList, query || novel.title || '', { topK: 4, maxChars: 3000 });
-      if (sr.snippets) out.styleSnippets = sr.snippets;
+      // v1.4.111 风格范文中的原作人名清洗（润色/改写链路统一走这里）
+      if (sr.snippets) out.styleSnippets = scrubNames(sr.snippets, getStylesBorrowedNames(styleIdList));
       const dnas = getStyles(styleIdList)
         .map((s) => { try { return s.style_dna ? JSON.parse(s.style_dna) : null; } catch { return null; } })
         .filter(Boolean);
@@ -1839,6 +1842,17 @@ function scanLateMilestones(text) {
     if (m) hits.push({ hit: m[0], label: rule.label });
   }
   return hits;
+}
+
+// v1.4.111 汇总一本书的参考作品人物黑名单：知识学习库 + 风格库的人名/称谓。
+// knowledgeIds 传入时直接用（避免重复查询），否则按 novel 关联取
+function getNovelBorrowedNames(novel, knowledgeIds) {
+  const ids = (Array.isArray(knowledgeIds) && knowledgeIds.length)
+    ? knowledgeIds
+    : getNovelKnowledgeIds(novel);
+  const styleIds = parseStyleIds(novel);
+  const names = [...getCorpusBorrowedNames(ids), ...getStylesBorrowedNames(styleIds)];
+  return [...new Set(names.map((n) => String(n || '').trim()).filter((n) => n.length >= 2))];
 }
 
 function checkSeamlessConnection(prevTail, head) {
@@ -4016,7 +4030,8 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
     if (knowledgeIds.length) {
       planSamples = knowledgeIds.map((id) => {
         const s = getSampleSnippets(id, 2000);
-        return s ? `【片段】${s.slice(0, 500)}` : null;
+        // v1.4.111 片段中的原作人名/称谓清洗为泛称，输入侧断掉人名泄漏
+        return s ? `【片段】${scrubNames(s.slice(0, 500), getCorpusBorrowedNames([id]))}` : null;
       }).filter(Boolean).join('\n');
     }
     const planKnowledgeBlock = knowledgeBlock + (planSamples ? `\n\n【已导入小说剧情参考（仅借鉴其节奏与冲突设置，禁止照抄剧情、禁止使用其中任何人物名/地名/情节）】\n${planSamples}` : '');
@@ -4050,9 +4065,23 @@ ${parts.join('\n\n')}
     // 注入题材贴合硬约束（现实向题材禁穿越/重生/系统/召唤/契约，青春题材锁学生身份）
     const planConformityBlock = buildPlanGenreConformity(genre || novel.genre || '');
 
+    // v1.4.111 参考作品人物隔离黑名单：学习库/风格库人名严禁进方案（情节/世界观/地名/势力可参考）
+    const planBorrowedNames = getNovelBorrowedNames(novel, knowledgeIds);
+    const planBorrowedNamesBlock = buildBorrowedNamesBlock(planBorrowedNames);
+    if (planBorrowedNames.length) {
+      send({ type: 'status', message: `已加载参考人物隔离名单（${planBorrowedNames.length} 个原作人名/称谓，严禁用于本书）` });
+    }
+
+    // v1.4.111 世界观规模量化：按目标章节数分档给出势力/角色/境界/分卷硬下限，
+    // 灵感写明的位面/世界结构逐一展开（解决长篇方案规模塌缩）
+    const planScaleBlock = buildPlanScaleBlock(target, conceptText || concept || '');
+    if (planScaleBlock) {
+      send({ type: 'status', message: `已按 ${target} 章体量注入世界观规模硬要求` });
+    }
+
     // 阶段 1：作品骨架
     // 预算裁剪：防止系统提示词超限导致模型输出乱码/垃圾
-    const sysContent = PLAN_SKELETON_SYSTEM + planKnowledgeBlock + planSkillsBlock + planGenreBlock + planStyleBlock + (planConformityBlock ? `\n\n${planConformityBlock}` : '');
+    const sysContent = PLAN_SKELETON_SYSTEM + planBorrowedNamesBlock + planKnowledgeBlock + planSkillsBlock + planGenreBlock + planStyleBlock + planScaleBlock + (planConformityBlock ? `\n\n${planConformityBlock}` : '');
     const sysTokens = estimateTokens(sysContent);
     const budget = contextBudget(config);
     const trimmedSys = sysTokens > budget - estimateTokens(userPrompt) - 1024
@@ -4072,7 +4101,12 @@ ${parts.join('\n\n')}
     if (skeleton) {
       const violations = detectConceptViolations(conceptText, skeleton);
       const coherenceIssues = await checkPlanCoherence(skeleton, send, config);
-      const allIssues = [...violations, ...coherenceIssues];
+      // v1.4.111 骨架人物名挪用校验：黑名单人名出现在角色表/关系网/世界观中即重试
+      const skeletonStr = JSON.stringify(skeleton);
+      const borrowedIssues = scanBorrowedNames(skeletonStr, planBorrowedNames)
+        .slice(0, 6)
+        .map((h) => `挪用参考作品人物名「${String(h.word).replace(/^挪用参考人物「|」$/g, '')}」——学习库人物严禁进入本书`);
+      const allIssues = [...violations, ...coherenceIssues, ...borrowedIssues];
       if (allIssues.length) {
         send({ type: `status`, message: `骨架问题：${allIssues.join('；')}，正在按灵感重生成…` });
         const retryPrompt = userPrompt + `\n\n【强制修正】上一次骨架存在以下问题：${allIssues.join('；')}。请严格按灵感重写方案，灵感中写明的主角身份、金手指、开篇钩子、卖点、前五章方向必须原样保留。方案负责把种子展开成全书，不得另换金手指或开局身份。角色设定与剧情行为必须自洽：角色的学识/技能/职业背景与其展现的能力必须匹配，穿越者的知识边界要写实（懂什么、不懂什么、为什么懂）。`;
@@ -4088,9 +4122,14 @@ ${parts.join('\n\n')}
         if (retry) {
           const retryViolations = detectConceptViolations(conceptText, retry);
           const retryCoherence = await checkPlanCoherence(retry, send, config);
-          if (retryViolations.length + retryCoherence.length < allIssues.length) {
+          const retryBorrowed = scanBorrowedNames(JSON.stringify(retry), planBorrowedNames).length;
+          if (retryViolations.length + retryCoherence.length + retryBorrowed < allIssues.length) {
             skeleton = retry;
             send({ type: 'status', message: '骨架已按灵感修正。' });
+          } else if (borrowedIssues.length && !retryBorrowed && retryViolations.length + retryCoherence.length === 0) {
+            // 重试骨架清零了人物名挪用：即使其他问题数持平也采纳（人名隔离是硬性要求）
+            skeleton = retry;
+            send({ type: 'status', message: '骨架已按灵感修正（参考人物名已清除）。' });
           }
         }
       }
@@ -4166,7 +4205,7 @@ ${parts.join('\n\n')}
           : '';
         const batch = await jsonFrom(
           [
-            { role: 'system', content: PLAN_CHAPTERS_SYSTEM },
+            { role: 'system', content: PLAN_CHAPTERS_SYSTEM + planBorrowedNamesBlock },
             { role: 'user', content: `${conceptRule}
 
 ${existingBlock ? `${existingBlock}\n` : ''}作品骨架：
@@ -4280,7 +4319,7 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
       try {
         const fixRes = await jsonFrom(
           [
-            { role: 'system', content: PLAN_CHAPTERS_SYSTEM },
+            { role: 'system', content: PLAN_CHAPTERS_SYSTEM + planBorrowedNamesBlock },
             { role: 'user', content: `${conceptRule}\n\n作品骨架：\n${brief}\n\n【强制修正】下面是第 ${i + 1} 章的章节规划，但它包含了只应在数十章后出现的中后期里程碑剧情（${hits.map((h) => h.label).join('、')}：${hits.map((h) => h.hit).join('；')}）。开篇章节必须写主角的初始处境：初入新世界、实力低微、初步冲突与生存压力，把中后期里程碑从本章删除，只保留符合开篇节奏的内容。\n\n原章节规划：\n${JSON.stringify({ [i + 1]: { title: ch.title, summary: ch.summary, emotion: ch.emotion, arc_hint: ch.arc_hint, hook: ch.hook } }, null, 2)}\n\n请重写第 ${i + 1} 章的规划，JSON 键为章节号"${i + 1}"，字段保持 title/summary/emotion/arc_hint/hook。` }
           ],
           `正在重写第 ${i + 1} 章开篇规划…`,
@@ -4479,6 +4518,9 @@ router.post('/novels/:id/plan/revise', async (req, res) => {
   const curChapters = getChapters(novel.id).map((c) => `第${c.chapter_index}章 ${c.title}`);
   const anchor = `\n\n【不可变锚点】\n当前角色名清单：${curChars.length ? curChars.join('、') : '（无）'}\n当前章节标题清单：${curChapters.length ? curChapters.join('；') : '（无）'}\n（用户未明确提及替换的角色名/章节标题 MUST 保持不变。）`;
 
+  // v1.4.111 修订也受参考人物隔离约束：新增角色严禁借用学习库人名
+  const reviseBorrowedNamesBlock = buildBorrowedNamesBlock(getNovelBorrowedNames(novel));
+
   const userPrompt = `${buildConceptFidelityRule(novel.concept || '')}
 
 以下是当前的小说创作方案：
@@ -4498,7 +4540,7 @@ ${buildPlanGenreConformity(novel.genre) || `【题材边界提醒】本书类型
     // 此前一次失败即报"无法解析为方案"。重试时追加格式强化提示
     const REVISE_FORMAT_REMINDER = '\n\n【重要提醒】你上一次的输出无法被解析为 JSON。输出前先在脑内构造完整、合法、可解析的 JSON，再一次性输出。只输出一个 JSON 对象，不要输出任何说明文字、markdown 代码块标记（```）、注释或多余字符。确保所有字符串值中的双引号用 \\" 转义，换行用 \\n 转义。不要输出 think/thinking 内容。';
     const baseMsgs = [
-      { role: 'system', content: PLAN_REVISE_SYSTEM },
+      { role: 'system', content: PLAN_REVISE_SYSTEM + reviseBorrowedNamesBlock },
       { role: 'user', content: userPrompt }
     ];
     let plan = null;
@@ -5278,10 +5320,18 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
     return end({ type: 'error', message: '缺少章节号' });
   }
 
+  // v1.4.111 参考作品人物隔离黑名单（路由早期计算：开篇规划重写与正文生成都要用）。
+  // 与下方 knowledgeIds 同源：手动关联 + 按题材自动匹配，保证黑名单覆盖全部启用库
+  const genManualIds = getNovelKnowledgeIds(novel);
+  const genAutoIds = getKnowledgeByGenres([novel.genre || ''], 2)
+    .map((k) => k.id)
+    .filter((id) => !genManualIds.includes(id));
+  const genBorrowedNames = getNovelBorrowedNames(novel, [...genManualIds, ...genAutoIds]);
+  const genBorrowedNamesBlock = buildBorrowedNamesBlock(genBorrowedNames);
+
   // Job 化
   let jobTry = tryCreateJob(novel.id, 'generate_chapter', { mode, chapterIndex: idx, targetWords });
-  if (jobTry.conflict) {
-    // 存在残留 running 的 generate_chapter 任务：abort 旧任务再新建（用户点生成/重新生成，意图明确）
+  if (jobTry.conflict) {    // 存在残留 running 的 generate_chapter 任务：abort 旧任务再新建（用户点生成/重新生成，意图明确）
     // 覆盖场景：上次生成中断后 job 残留 running，导致"已有进行中的章节生成任务"永远无法重试
     const staleId = jobTry.jobId;
     if (staleId) abortJob(staleId);
@@ -5351,7 +5401,7 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
           const fixed = await streamJsonWithRetry(config, {
             ctrl, send,
             baseMsgs: [
-              { role: 'system', content: PLAN_CHAPTERS_SYSTEM },
+              { role: 'system', content: PLAN_CHAPTERS_SYSTEM + genBorrowedNamesBlock },
               { role: 'user', content: `${buildConceptFidelityRule(novel.concept || '')}\n\n【小说背景】《${novel.title}》（${novel.genre || '未注明'}），全书 ${novel.target_chapters || '?'} 章。当前要重写第 ${idx} 章的章节规划。\n${nextSums.length ? `后续章节概要（供参考剧情走向，这些内容第 ${idx} 章不得提前写）：\n${nextSums.map((s, i) => `第${idx + i + 1}章：${s}`).join('\n')}` : ''}\n\n【强制修正】下面这份第 ${idx} 章规划把只应在数十章后出现的中后期里程碑写进了开篇（${summaryHits.map((h) => `${h.label}：${h.hit}`).join('；')}）。第 ${idx} 章是全书开篇，必须写主角的初始处境：初入环境、实力/资源低微、面对最初的小冲突或生存压力。请重写该章规划：删除中后期里程碑情节，保留符合开篇节奏的核心（主角登场、初始困境、第一个小目标），并让结尾钩子自然引出后续剧情。\n\n原规划：\n${JSON.stringify({ [idx]: { title: existing.title, summary: existing.summary, emotion: existing.emotion, arc_hint: existing.arc_hint, hook: existing.hook } }, null, 2)}\n\n输出重写后的第 ${idx} 章规划，JSON 键为"${idx}"，字段保持 title/summary/emotion/arc_hint/hook。` }
             ],
             maxTokens: Math.max(4096, Number(config.maxTokens) || 8192),
@@ -5530,7 +5580,7 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
     let knowledgeSamples = '';
     let plotReferenceBlock = '';
     if (knowledgeIds.length) {
-      knowledgeSamples = knowledgeIds.map((id) => getSampleSnippets(id, 1800)).filter(Boolean).join('\n\n---\n\n').slice(0, 5000);
+      knowledgeSamples = knowledgeIds.map((id) => { const s = getSampleSnippets(id, 1800); return s ? scrubNames(s, getCorpusBorrowedNames([id])) : null; }).filter(Boolean).join('\n\n---\n\n').slice(0, 5000);
       // 汇总剧情参考：从各知识库提取可借鉴的剧情结构信息（只取结构描述，不注入含角色的原文片段）
       const plotRefs = knowledgeIds.map((id) => {
         const snippets = getSampleSnippets(id, 2000);
@@ -5544,7 +5594,7 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
           if (/[:：]"/.test(s) || /"[:：]/.test(s)) return false;
           return true;
         });
-        const brief = lines.slice(0, 3).join(' ').slice(0, 200);
+        const brief = scrubNames(lines.slice(0, 3).join(' ').slice(0, 200), getCorpusBorrowedNames([id]));
         return brief || null;
       }).filter(Boolean);
       if (plotRefs.length) {
@@ -5571,7 +5621,9 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       chapterTypeBlock,
       knowledgeBlock: (knowledgeBlock + (knowledgeSamples ? KNOWLEDGE_SAMPLE_INTRO + knowledgeSamples : '') + plotReferenceBlock).trim(),
       skillsBlock,
-      genre: novel.genre
+      genre: novel.genre,
+      // v1.4.111 参考作品人物隔离铁律块（空名单时为空串，buildChapterSystem 自会跳过）
+      borrowedNamesBlock: genBorrowedNamesBlock
     };
 
     // 写作备忘注入（v1.4.107 C17）：方案提炼的一页速览，每章生成时随系统提示带入，
@@ -5648,13 +5700,13 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       // 知识库动态召回：成功则替换固定取样
       if (knowledgeIds.length) {
         const kr = getNovelKnowledgeSnippets(knowledgeIds, recallQuery, { topK: 5, maxChars: 4000 });
-        if (kr.snippets) dynKnowledgeSamples = kr.snippets;
+        if (kr.snippets) dynKnowledgeSamples = scrubNames(kr.snippets, genBorrowedNames);
       }
       // 风格范文动态召回 + DNA 融合注入
       const styleIdList = parseStyleIds(novel);
       if (styleIdList.length) {
         const sr = getNovelStyleSnippets(styleIdList, recallQuery, { topK: 4, maxChars: 3000 });
-        if (sr.snippets) dynStyleSnippets = sr.snippets;
+        if (sr.snippets) dynStyleSnippets = scrubNames(sr.snippets, genBorrowedNames);
         const enabledStyles = getStyles(styleIdList);
         const dnas = enabledStyles
           .map((s) => { try { return s.style_dna ? JSON.parse(s.style_dna) : null; } catch { return null; } })
@@ -6280,9 +6332,18 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         if (logicSoftHits.length >= 2 && problems.length === 0) {
           structureFixes.push(`场景对话逻辑待修（${logicSoftHits.length} 类）：${logicSoftHits.slice(0, 3).map((h) => String(h.word).split(/[（(]/)[0]).join('、')}——请按系统提示的对话与场景军规逐条修复，剧情与信息不变`);
         }
-        // v1.4.110：本地已命中逻辑硬伤/软档/形容词超标时跳过 LLM 深度检测——
+        // v1.4.111 参考作品人物名挪用检测（本地零成本）：学习库人名出现在正文即硬伤
+        let borrowedHits = [];
+        try {
+          borrowedHits = scanBorrowedNames(full, genBorrowedNames);
+          if (borrowedHits.length && problems.length === 0) {
+            problems.push({ desc: `挪用参考作品人物名/称谓（${borrowedHits.length} 处）：${borrowedHits.slice(0, 3).map((h) => h.word).join('；')}——学习库只允许借鉴情节/世界观/写法，人物名与称谓严禁出现在本书，涉及角色全部换原创名字` });
+          }
+        } catch { /* 黑名单检测失败不阻塞 */ }
+        // v1.4.110：本地已命中逻辑硬伤/软档/形容词超标/人名挪用时跳过 LLM 深度检测——
         // 章节已注定走重生成或修复循环，省一次 LLM 调用；其余维持原判定路径
         const skipDeepDetect = logicHits.length > 0
+          || borrowedHits.length > 0
           || (logicSoftHits.length >= 2 && problems.length === 0)
           || (adjHits.length >= 2 && problems.length === 0);
         if (!skipDeepDetect) {
@@ -6791,6 +6852,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
               knowledgeBlock, skillsBlock, genre: novel.genre,
               novelVoice: buildNovelVoiceAnchor(novel, idx),
               extraIssues: problems.filter((p) => !logicProblems.includes(p)).map(p => p.desc).slice(0, 5),
+              borrowedNamesBlock: genBorrowedNamesBlock,
               ...buildStyleInjection(novel, full.slice(0, 2000))
             }
           });
@@ -6879,6 +6941,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
               knowledgeBlock, skillsBlock, genre: novel.genre,
               novelVoice: buildNovelVoiceAnchor(novel, idx),
               extraIssues: structureFixes.length ? structureFixes : undefined,
+              borrowedNamesBlock: genBorrowedNamesBlock,
               ...buildStyleInjection(novel, full.slice(0, 2000))
             }
           });
@@ -6954,7 +7017,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
             const wIter = await iteratePolish(config, novel, full, {
               onStatus: (m) => send({ type: 'status', message: m }),
               maxRounds: 1,
-              opts: { knowledgeBlock: wqKnowledgeBlock, skillsBlock: wqSkillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, idx), extraIssues: structureFixes, ...buildStyleInjection(novel, full.slice(0, 2000)) }
+              opts: { knowledgeBlock: wqKnowledgeBlock, skillsBlock: wqSkillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, idx), extraIssues: structureFixes, borrowedNamesBlock: genBorrowedNamesBlock, ...buildStyleInjection(novel, full.slice(0, 2000)) }
             });
             if (wIter.text && wIter.text.trim() && wIter.text.trim().length >= Math.floor(full.length * 0.5)) {
               full = wIter.text.trim();
@@ -6988,7 +7051,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
               const cIter = await iteratePolish(reviewerCfg, novel, full, {
                 onStatus: (m) => send({ type: 'status', message: m }),
                 maxRounds: 1,
-                opts: { knowledgeBlock, skillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, idx), extraIssues: [...crossIssues, ...structureFixes], ...buildStyleInjection(novel, full.slice(0, 2000)) }
+                opts: { knowledgeBlock, skillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, idx), extraIssues: [...crossIssues, ...structureFixes], borrowedNamesBlock: genBorrowedNamesBlock, ...buildStyleInjection(novel, full.slice(0, 2000)) }
               });
               if (cIter.text && cIter.text.trim() && cIter.text.trim().length >= Math.floor(full.length * 0.5)) {
                 full = cIter.text.trim();
@@ -7630,6 +7693,8 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
   if (!chapter) return res.status(404).json({ error: '章节不存在' });
   if (!chapter.content) return res.status(400).json({ error: '本章还没有内容可润色' });
 
+  // v1.4.111 参考作品人物隔离黑名单（独立润色路由自算）
+  const polishBorrowedNamesBlock = buildBorrowedNamesBlock(getNovelBorrowedNames(novel));
   const { ctrl, send, end } = startSSE(req, res);
   send({ type: 'status', message: `正在去除「${chapter.title}」的 AI 味…` });
   send({ type: 'progress', progress: 5, message: `正在去除「${chapter.title}」的 AI 味…` });
@@ -7647,7 +7712,7 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
       const iter = await iteratePolish(config, novel, chapter.content, {
         onStatus: (m) => send({ type: 'status', message: m }),
         maxRounds: AI_MAX_ROUNDS,
-        opts: { knowledgeBlock, skillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, chapter.chapter_index), ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }
+        opts: { knowledgeBlock, skillsBlock, genre: novel.genre, novelVoice: buildNovelVoiceAnchor(novel, chapter.chapter_index), borrowedNamesBlock: polishBorrowedNamesBlock, ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }
       });
       if (!iter.text.trim()) return end({ type: 'error', message: 'AI 未返回内容，请重试。' });
       const finalText = cleanAiText(iter.text.trim());
@@ -7681,7 +7746,7 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
       const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
       const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
       await runLLMStream(config, [
-        { role: 'system', content: buildPolishSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }) },
+        { role: 'system', content: buildPolishSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: polishBorrowedNamesBlock, ...buildStyleInjection(novel, String(chapter.content || '').slice(0, 2000)) }) },
         { role: 'user', content: `以下是一章小说原稿。请按人类写作风格整体改写，彻底去除一切 AI 痕迹，保留剧情与人设。\n\n原稿：\n${chapter.content}` }
       ], {
         ctrl,
@@ -7727,6 +7792,9 @@ router.post('/novels/:id/chapters/:idx/revise', async (req, res) => {
   const instructions = String(req.body?.instructions || '').trim();
   if (!instructions) return res.status(400).json({ error: '请填写修改要求' });
 
+  // v1.4.111 参考作品人物隔离黑名单（按要求修改路由自算）
+  const reviseBorrowedNamesBlock = buildBorrowedNamesBlock(getNovelBorrowedNames(novel));
+
   const { ctrl, send, end } = startSSE(req, res);
   send({ type: 'status', message: `正在按您的要求修改「${chapter.title}」…` });
   send({ type: 'progress', progress: 5, message: `正在按您的要求修改「${chapter.title}」…` });
@@ -7741,7 +7809,7 @@ router.post('/novels/:id/chapters/:idx/revise', async (req, res) => {
     const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
     const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
     await runLLMStream(config, [
-      { role: 'system', content: buildReviseSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, ...buildStyleInjection(novel, instructions + ' ' + String(chapter.content || '').slice(0, 1500)) }) },
+      { role: 'system', content: buildReviseSystem(getStyles(parseStyleIds(novel)), novel.style_baseline, novel.style_samples, parseStylePresets(novel), { knowledgeBlock, skillsBlock, genre: novel.genre, borrowedNamesBlock: reviseBorrowedNamesBlock, ...buildStyleInjection(novel, instructions + ' ' + String(chapter.content || '').slice(0, 1500)) }) },
       { role: 'user', content: `以下是第 ${idx} 章《${chapter.title}》原稿与作者的修改要求。请只按修改要求改写，未被要求的段落保持原样，输出改写后的完整正文。
 
 【作者的修改要求】

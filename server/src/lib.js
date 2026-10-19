@@ -85,6 +85,57 @@ export function getStyle(id) {
   return db.prepare('SELECT * FROM styles WHERE id = ?').get(id);
 }
 
+// v1.4.111 从风格库学习结果提取原作人物名/称谓黑名单（analysis JSON 的 characters 字段）
+export function getStylesBorrowedNames(ids) {
+  const styles = getStyles(ids);
+  const names = [];
+  for (const s of styles) {
+    try {
+      let parsed = JSON.parse(s.analysis || '');
+      // 兼容 {"object": {...}} 包装结构（与 formatKnowledgeBlock 同款防护）
+      if (parsed && typeof parsed === 'object' && parsed.object && typeof parsed.object === 'object') parsed = parsed.object;
+      if (parsed && Array.isArray(parsed.characters)) names.push(...parsed.characters);
+    } catch { /* analysis 是纯文本或为空 */ }
+  }
+  return names.filter((n) => String(n || '').trim().length >= 2);
+}
+
+// v1.4.111 参考作品人名清洗：把参考文本中的原作人名/称谓替换为"原作角色N"，
+// 让模型在输入侧就看不到原人名（想抄都没得抄），与输出侧 scanBorrowedNames 形成双保险。
+// 长名优先替换，避免短名先替换破坏长名匹配
+export function scrubNames(text, names) {
+  let s = String(text || '');
+  if (!s || !names || !names.length) return s;
+  const uniq = [...new Set(names.map((n) => String(n || '').trim()).filter((n) => n.length >= 2))];
+  uniq.sort((a, b) => b.length - a.length);
+  uniq.forEach((n, i) => { s = s.split(n).join(`原作角色${i + 1}`); });
+  return s;
+}
+
+// v1.4.111 参考作品人物名挪用检测：黑名单子串匹配，零 LLM 成本。
+// 命中即硬伤——学习库只允许借鉴情节/世界观/地名/势力，人物名与称谓严禁进本书
+export function scanBorrowedNames(text, names) {
+  const s = String(text || '');
+  if (!s || !names || !names.length) return [];
+  const hits = [];
+  const seen = new Set();
+  for (const raw of names) {
+    const n = String(raw || '').trim();
+    if (n.length < 2 || seen.has(n)) continue;
+    seen.add(n);
+    let count = 0;
+    let idx = s.indexOf(n);
+    while (idx !== -1) {
+      count++;
+      idx = s.indexOf(n, idx + n.length);
+    }
+    if (count > 0) {
+      hits.push({ word: `挪用参考人物「${n}」`, count, template: true });
+    }
+  }
+  return hits;
+}
+
 export function parseStyleIds(novel) {
   if (!novel) return [];
   const v = novel.style_ids;

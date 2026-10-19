@@ -685,6 +685,62 @@ ${CONCEPT_FIDELITY_CORE}
 - 当前方案缺失这些字段时，按修订后的方案补全（黄金三章三条递进、卷结构覆盖全部章节、伏笔台账至少 3 条）。
 - 每章的 intensity（1-5 冲突强度）必须保留或补齐：日常/过渡章 1-2，推进章 3，冲突/高潮章 4-5。`;
 
+// v1.4.111 参考作品人物隔离黑名单块：从学习库/风格库提取的原作人名与称谓，
+// 注入方案生成/大纲/正文/润色全链路——情节、世界观、地名、势力名可参考，
+// 人物角色名与尊号/称谓严禁使用（用户硬性要求，软警告无效后升级为黑名单硬拦截）
+export function buildBorrowedNamesBlock(names) {
+  const list = [...new Set((names || []).map((n) => String(n || '').trim()).filter((n) => n.length >= 2))];
+  if (!list.length) return '';
+  const shown = list.slice(0, 80).join('、');
+  return `\n\n【参考作品人物隔离铁律（最高优先级，违反即废稿）】
+以下人名/尊号/称谓来自参考学习库中的其他作品，全部属于别人书里的角色：
+${shown}${list.length > 80 ? `\n（共 ${list.length} 个，仅列前 80 个）` : ''}
+
+硬性要求：
+1. 上述任何人名、尊号、专属称谓（含其变体、谐音、拆字、增删一字）严禁用作本书任何角色名，严禁在本书正文、对话、角色表中以任何身份出现；
+2. 本书全部角色必须原创命名，与上述名单零重叠；用户灵感中写明的主角名除外（以用户灵感为准）；
+3. 允许参考的只有：情节结构、剧情推进节奏、世界观组织方式、场景写法、地名与势力名的命名风格——学习"怎么取名"，严禁照搬名字本身指代的那些角色；
+4. 输出前逐一核对角色表、关系网、对话提及，出现名单中的任何名字即重写该处。`;
+}
+
+// v1.4.111 世界观规模量化块：按目标章节数分档给出势力/角色/境界/分卷的硬下限，
+// 灵感中写明的位面/世界结构必须逐一展开（解决"1600 章只给几个势力几个人物、
+// 三位面设定被无视"的规模塌缩问题）
+export function buildPlanScaleBlock(target, concept = '') {
+  const t = Number(target) || 0;
+  if (t < 20) return '';
+  const supernatural = /(玄幻|仙侠|修真|修仙|洪荒|灵异|异能|科幻|西幻|魔法|克苏鲁|奇幻|系统|穿越|重生)/.test(String(concept || ''));
+  let factions, characters, realms, volumes, wvMin, wvMax;
+  if (t >= 1000) {
+    factions = 16; characters = 30; realms = Math.max(12, Math.ceil(t / 80)); volumes = Math.ceil(t / 120); wvMin = 1500; wvMax = 2600;
+  } else if (t >= 500) {
+    factions = 12; characters = 28; realms = Math.max(10, Math.ceil(t / 80)); volumes = Math.ceil(t / 120); wvMin = 1200; wvMax = 2000;
+  } else if (t >= 100) {
+    factions = 10; characters = 22; realms = 8; volumes = Math.ceil(t / 120); wvMin = 1000; wvMax = 1600;
+  } else {
+    factions = 6; characters = 16; realms = 5; volumes = Math.max(2, Math.ceil(t / 40)); wvMin = 600; wvMax = 1200;
+  }
+  // 位面/多世界结构识别：灵感写明了 N 个位面/界域/大陆，就必须逐一命名展开
+  const conceptStr = String(concept || '');
+  const planeMatches = conceptStr.match(/[一二两三四五六七八九十\d]+\s*(个|重|层|大)?\s*(位面|界域|界面|世界|大陆|大世界|小世界)/g) || [];
+  const planeBlock = planeMatches.length ? `
+
+【多世界/位面结构展开（灵感硬要求，无视即废稿）】
+灵感中写明的世界结构（${[...new Set(planeMatches)].join('、')}）必须逐一定名并展开：
+- 每一个位面/界域/大陆必须有独立的名字、地理与规则特征、主导势力（每个位面至少 2 个）与该位面的力量层级上限；
+- 写明主角的跨位面/跨大陆成长路线：什么契机进入下一个位面、每个位面收获什么成长、付出什么代价、留下什么未了局；
+- world_view 中每个位面单独成段展开，严禁一句话带过整个位面；factions 中跨位面势力与各面地方势力都要有。` : '';
+  return `
+
+【世界观规模硬要求（按 ${t} 章体量规划，规模不足即废稿）】
+1. 势力/组织至少 ${factions} 个（factions 数组不得少于 ${factions} 项）：按地理/位面/层级分布，其中至少 ${Math.max(2, Math.floor(factions / 4))} 个是跨区域顶层势力；每个势力写明核心人物（1-3 人）、行事风格、资源底盘与对主角的态度；
+2. 角色至少 ${characters} 个（characters 数组不得少于 ${characters} 项）：分布在全部主要势力与各卷登场，严禁前 10 章的人物演完全书；同辈对手/暗线人物/跨卷中层反派必须各至少 1 个；
+3. ${supernatural ? `力量体系境界至少 ${realms} 层：境界名自创、层层有质变（后一层碾压前一层），境界与地图/位面挂钩（什么境界才配去什么地图，写进 world_view 与大纲）` : '力量体系按现实向规则（武功/谋略/权术），不设修炼境界'}；
+4. 大纲至少分 ${volumes} 卷（每卷 80-150 章）：每卷一个主地图/主势力圈/一个大事件，卷与卷之间有成长台阶与代价，outline 按卷分述不得一段带过全书；
+5. world_view 字数 ${wvMin}-${wvMax} 字，必须覆盖：核心规则、力量体系全层级、地理与位面分布、全部势力的制衡格局、历史传说、核心矛盾；
+6. story_arcs 按卷组织：每卷至少 1 条主线弧 + 1 条暗线弧。${planeBlock}`;
+}
+
 export const CHAPTER_SYSTEM = `你是一位职业中文小说作者，作品是面向读者的连载小说正文。你深谙"好小说是改出来的"，但你写第一遍就要达到发表水准。
 
 ${ANTI_AI_STYLE}
@@ -1775,6 +1831,7 @@ JSON 结构：
   "narrative_technique": "叙事技法：时间线处理（顺叙/倒叙/插叙）、信息揭露节奏、多线叙事方式、视角切换策略",
   "plot_structure": "剧情结构特征：章节间衔接方式、冲突设置模式（内外冲突配比）、高潮布局（每章小高潮/全书大高潮）、伏笔埋设与回收节奏",
   "character_method": "人物塑造手法：出场方式（外貌/动作/他人评价）、性格展现方式（通过行为/对话/心理）、配角与主角的互动模式、反派设计逻辑",
+  "characters": "原文出现的具体人名与专属尊号/称谓（数组，如[\"陈舟\",\"青云剑尊\"]）。只收具体人名和含姓氏/特定修饰的专属称谓，泛称（老者/少年/中年人）不收；用于生成阶段的参考隔离黑名单，务必全面",
   "example": ["典型句段1", "典型句段2", "典型句段3"]
 }`;
 
@@ -2080,6 +2137,10 @@ export function buildChapterSystem(styles, baseline, samples, presets, opts = {}
   if (opts.scenePrecheck !== false) {
     sys += `\n\n${SCENE_LOGIC_PRECHECK}`;
   }
+  // v1.4.111 参考作品人物隔离铁律：学习库/风格库原作人名严禁进正文
+  if (opts.borrowedNamesBlock && String(opts.borrowedNamesBlock).trim()) {
+    sys += `\n\n${String(opts.borrowedNamesBlock).trim()}`;
+  }
   // 注入学习库：仅保留范文句段（concrete_examples），砍掉抽象分析
   if (opts.knowledgeBlock && String(opts.knowledgeBlock).trim()) {
     const ke = String(opts.knowledgeBlock).trim();
@@ -2096,6 +2157,10 @@ export function buildPolishSystem(styles, baseline, samples, presets, opts = {})
   let sys = POLISH_SYSTEM;
   // v1.4.110：对话与场景逻辑修复军规始终注入——润色循环是逻辑问题定向修复的执行层
   sys += `\n\n${DIALOGUE_SCENE_RULES}`;
+  // v1.4.111：参考作品人物隔离——润色也不得为"补人"引入学习库人名
+  if (opts.borrowedNamesBlock && String(opts.borrowedNamesBlock).trim()) {
+    sys += `\n\n${String(opts.borrowedNamesBlock).trim()}`;
+  }
   if (presets && presets.length) {
     sys += `\n\n【创作风格要求】
 本作选定的创作风格：${presets.join('、')}。
@@ -2878,7 +2943,8 @@ export const PER_CHUNK_ANALYSIS_SYSTEM = `你是一位资深小说编辑。请�
   "character_craft": "本段人物塑造手法：出场方式、性格刻画",
   "scene_patterns": "本段场景模式：是什么类型的场景（对峙/追逃/密谋/独白/群戏等），核心冲突和情绪走向",
   "replicable_techniques": "本段最值得学习的 1-2 个技法（如'用环境暗示心理''对话中埋伏笔'）",
-  "concrete_examples": "从本段摘录 1-2 个最能代表写作特点的句段（每段不超过 80 字），原样保留"
+  "concrete_examples": "从本段摘录 1-2 个最能代表写作特点的句段（每段不超过 80 字），原样保留",
+  "characters": "本段出现的具体人名与专属尊号/称谓（数组，如[\"陈舟\",\"青云剑尊\"]）。只收具体人名和含姓氏/特定修饰的专属称谓，泛称（老者/少年/中年人/弟子）不收；没有则空数组"
 }`;
 
 // 多段分析结果综合合成 prompt
@@ -2898,7 +2964,8 @@ export const FINAL_SYNTHESIS_SYSTEM = `你是资深小说编辑和写作分析�
   "character_craft": "人物塑造分析",
   "scene_patterns": "可复用场景模式",
   "replicable_techniques": "可复用技法",
-  "concrete_examples": "从原文中摘录 3 个最能代表上述写作特点的句段（每段不超过 80 字），原样保留"
+  "concrete_examples": "从原文中摘录 3 个最能代表上述写作特点的句段（每段不超过 80 字），原样保留",
+  "characters": "全书出现的具体人名与专属尊号/称谓清单（数组，合并各片段结果并去重）。只收具体人名和专属称谓，泛称不收；用于生成阶段的参考隔离黑名单，务必全面"
 }
 
 只输出 JSON，不要其他文字。`;

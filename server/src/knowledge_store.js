@@ -1,4 +1,5 @@
 import { db } from './db.js';
+import { scrubNames } from './lib.js';
 
 /**
  * 知识学习库管理 — 导入小说 txt，LLM 学习文笔/剧情/逻辑/世界观/人物塑造
@@ -112,6 +113,29 @@ export function getKnowledgeByGenres(genres, limit = 3) {
 }
 
 /**
+ * v1.4.111 从知识库学习结果提取原作人物名/称谓黑名单（analysis JSON 的 characters 字段）。
+ * 用于生成阶段的人物隔离铁律：情节/世界观/地名/势力可参考，人物名严禁使用
+ */
+export function getCorpusBorrowedNames(corporaIds) {
+  if (!corporaIds || !corporaIds.length) return [];
+  const ids = Array.isArray(corporaIds) ? corporaIds : String(corporaIds).split(',').filter(Boolean);
+  if (!ids.length) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db.prepare(
+    `SELECT analysis FROM knowledge_corpora WHERE id IN (${placeholders}) AND status = 'learned'`
+  ).all(...ids);
+  const names = [];
+  for (const r of rows) {
+    try {
+      let parsed = JSON.parse(r.analysis || '');
+      if (parsed && typeof parsed === 'object' && parsed.object && typeof parsed.object === 'object') parsed = parsed.object;
+      if (parsed && Array.isArray(parsed.characters)) names.push(...parsed.characters);
+    } catch { /* analysis 纯文本或为空 */ }
+  }
+  return names.filter((n) => String(n || '').trim().length >= 2);
+}
+
+/**
  * 组装知识注入块（供方案生成/章节生成 prompt 使用）
  * 输出具体可操作的写作规则，而非抽象分析
  * v1.4.109：加 maxChars 上限——多库同时注入时全量 analysis 会撑爆上下文
@@ -136,17 +160,21 @@ export function formatKnowledgeBlock(corporaIds, maxChars = 4000) {
         parsed = parsed.object;
       }
       if (parsed && typeof parsed === 'object') {
+        // v1.4.111 人名清洗：分析字段与范文片段里的原作人名/称谓替换为"原作角色N"，
+        // 输入侧断掉人名泄漏（characters 字段本身不渲染，仅供黑名单）
+        const borrowed = Array.isArray(parsed.characters) ? parsed.characters : [];
+        const scrub = (s) => (borrowed.length ? scrubNames(s, borrowed) : s);
         const parts = [];
-        if (parsed.writing_style) parts.push(`文笔：${parsed.writing_style}`);
-        if (parsed.plot_patterns) parts.push(`剧情：${parsed.plot_patterns}`);
-        if (parsed.logic_rules) parts.push(`逻辑：${parsed.logic_rules}`);
-        if (parsed.worldview) parts.push(`世界观：${parsed.worldview}`);
-        if (parsed.character_craft) parts.push(`人物：${parsed.character_craft}`);
-        if (parsed.scene_patterns) parts.push(`场景：${parsed.scene_patterns}`);
-        if (parsed.replicable_techniques) parts.push(`技法：${parsed.replicable_techniques}`);
-        if (parsed.concrete_examples) parts.push(`范文：${parsed.concrete_examples}`);
+        if (parsed.writing_style) parts.push(`文笔：${scrub(parsed.writing_style)}`);
+        if (parsed.plot_patterns) parts.push(`剧情：${scrub(parsed.plot_patterns)}`);
+        if (parsed.logic_rules) parts.push(`逻辑：${scrub(parsed.logic_rules)}`);
+        if (parsed.worldview) parts.push(`世界观：${scrub(parsed.worldview)}`);
+        if (parsed.character_craft) parts.push(`人物：${scrub(parsed.character_craft)}`);
+        if (parsed.scene_patterns) parts.push(`场景：${scrub(parsed.scene_patterns)}`);
+        if (parsed.replicable_techniques) parts.push(`技法：${scrub(parsed.replicable_techniques)}`);
+        if (parsed.concrete_examples) parts.push(`范文：${scrub(parsed.concrete_examples)}`);
         analysis = parts.join('\n');
-        if (parsed.concrete_examples) examples = parsed.concrete_examples;
+        if (parsed.concrete_examples) examples = scrub(parsed.concrete_examples);
       }
     } catch { /* analysis 本身就是纯文本 */ }
     return `【参考作品 ${i+1}】《${r.title}》（${r.genre}）\n${analysis}${examples ? '\n' + examples : ''}`;
