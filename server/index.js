@@ -1,5 +1,4 @@
 import express from 'express';
-import cors from 'cors';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,8 +35,25 @@ process.on('unhandledRejection', (reason) => {
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+// v1.4.114 安全收紧：桌面模式（Electron 会传 HOST=127.0.0.1）只监听回环；
+// 服务器/容器部署默认监听全部网卡，可用 HOST 环境变量覆盖
+const HOST = process.env.HOST || '0.0.0.0';
 
-app.use(cors());
+// v1.4.114：默认不再允许任意站点跨域读取 API（防止恶意网页跨域窃取
+// localhost 上的 LLM API Key 与全书内容）。需要跨域访问时用 CORS_ORIGIN 环境变量
+// 配置允许的来源（逗号分隔）；前端由本服务同源托管，桌面应用不受影响
+const corsOrigins = (process.env.CORS_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
+if (process.env.VITE_DEV_SERVER_URL) corsOrigins.push(process.env.VITE_DEV_SERVER_URL);
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && corsOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+  }
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
 app.use(express.json({ limit: '200mb' }));
 
 app.get('/api/health', (req, res) => res.json({ ok: true, name: 'novel-studio-server' }));
@@ -77,7 +93,7 @@ ensureRoot().then(() => {
       "DELETE FROM pending_tool_calls WHERE status != 'pending' AND created_at < datetime('now','localtime','-7 days')"
     ).run();
   } catch { /* 清理失败不阻塞启动 */ }
-  app.listen(PORT, () => {
-    console.log(`Novel Studio server running at http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Novel Studio server running at http://localhost:${PORT} (bind ${HOST})`);
   });
 });

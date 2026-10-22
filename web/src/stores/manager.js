@@ -85,7 +85,10 @@ export const useManagerStore = defineStore('manager', {
         this.statusText = '';
         throw e;
       } finally {
-        if (this.loadedNovelId === originId) this.busy = false;
+        // v1.4.114：busy 是全局互斥锁，与当前加载的是哪本书无关——
+        // 原实现按 loadedNovelId===originId 才复位，请求期间切书会让 busy 永远为 true，
+        // AI 助手面板此后永久转圈无法再发消息
+        this.busy = false;
       }
     },
 

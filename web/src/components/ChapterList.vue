@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { useEditorStore } from '../stores/editor';
+import { workspaceEventBus } from '../utils/workspaceEventBus';
 import BatchGenerateDialog from './BatchGenerateDialog.vue';
 import api from '../api';
 
@@ -9,6 +10,29 @@ const store = useEditorStore();
 const useReference = ref(false);
 const showBatch = ref(false);
 const batchResume = ref(null);
+
+// v1.4.114：长篇性能——章节列表窗口化渲染。千章级书一次渲染全部节点
+// （每项约 8-10 个 DOM）会在滚动与生成期间明显掉帧；按窗口渐进渲染，
+// 滚动近底部时扩窗，活动章变化时保证其落在窗口内
+const WINDOW_STEP = 200;
+const renderCount = ref(WINDOW_STEP);
+const visibleChapters = computed(() => store.chapters.slice(0, renderCount.value));
+const hiddenCount = computed(() => Math.max(0, store.chapters.length - renderCount.value));
+
+function onListScroll(e) {
+  const el = e.target;
+  if (el.scrollHeight - el.scrollTop - el.clientHeight < 500 && renderCount.value < store.chapters.length) {
+    renderCount.value = Math.min(store.chapters.length, renderCount.value + WINDOW_STEP);
+  }
+}
+
+watch(() => store.activeChapter?.chapter_index, (idx) => {
+  if (idx == null) return;
+  const pos = store.chapters.findIndex((c) => c.chapter_index === idx);
+  if (pos >= renderCount.value) renderCount.value = Math.min(store.chapters.length, pos + Math.floor(WINDOW_STEP / 2));
+});
+
+watch(() => store.novelId, () => { renderCount.value = WINDOW_STEP; });
 
 onMounted(async () => {
   // 刷新后检测未完成的批量任务断点：显示"继续生成"入口
@@ -27,6 +51,11 @@ async function resumeBatch() {
   batchResume.value = null;
 }
 
+// v1.4.114：打开全局搜索（Editor.vue 挂载弹窗，经事件总线通知）
+function openSearch() {
+  workspaceEventBus.emit('search:open');
+}
+
 const written = computed(() => store.chapters.filter((c) => c.word_count > 0).length);
 const target = computed(() => Number(store.novel?.target_chapters) || store.chapters.length || 0);
 const progressPct = computed(() => {
@@ -41,7 +70,7 @@ function aiDotCls(score) {
 }
 </script>
 <template>
-  <div class="chapter-list">
+  <div class="chapter-list" @scroll="onListScroll">
     <el-button
       type="primary"
       class="gen-next-btn"
@@ -64,6 +93,12 @@ function aiDotCls(score) {
       生成多章
     </el-button>
 
+    <!-- v1.4.114：全局搜索入口 -->
+    <el-button class="gen-batch-btn" @click="openSearch">
+      <el-icon style="margin-right:6px"><Search /></el-icon>
+      全局搜索
+    </el-button>
+
     <BatchGenerateDialog v-model:visible="showBatch" />
 
     <div class="gen-options">
@@ -81,7 +116,7 @@ function aiDotCls(score) {
       上次批量生成还有 {{ batchResume.total - batchResume.done }} 章未完成，点击继续
     </div>
     <div
-      v-for="c in store.chapters"
+      v-for="c in visibleChapters"
       :key="c.chapter_index"
       class="chapter-item"
       :class="{ active: store.activeChapter && store.activeChapter.chapter_index === c.chapter_index }"
@@ -108,6 +143,7 @@ function aiDotCls(score) {
       </div>
       <div v-if="c.status === 'planned' && !c.word_count" class="chapter-badge">规划</div>
     </div>
+    <div v-if="hiddenCount > 0" class="list-more-hint">已显示前 {{ renderCount }} 章，下拉加载其余 {{ hiddenCount }} 章</div>
     <el-empty v-if="!store.chapters.length" description="尚未生成章节规划" :image-size="60" />
   </div>
 </template>
@@ -137,6 +173,12 @@ function aiDotCls(score) {
   align-items: center;
 }
 .batch-resume-bar:hover { background: #ffedd5; }
+.list-more-hint {
+  padding: 8px 0;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+}
 .lp-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
 .lp-text { font-size: 11.5px; color: #6b7280; }
 .lp-pct { font-size: 11.5px; font-weight: 700; color: #4f46e5; }

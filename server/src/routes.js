@@ -41,7 +41,8 @@ import {
 import { chat, contextBudget } from './llm.js';
 import { acquire as rateLimitAcquire, onRateLimited, getLimiterState, resetLimiter } from './rate_limit.js';
 import {
-  getModels, saveModels, getTaskConfig, getActiveModels, genModelId, TASK_TYPES
+  getModels, saveModels, getTaskConfig, getActiveModels, genModelId, TASK_TYPES,
+  getModelForDisplay
 } from './model_router.js';
 import {
   NOVEL_PLAN_SYSTEM, PLAN_SKELETON_SYSTEM, PLAN_CHAPTERS_SYSTEM, PLAN_REVISE_SYSTEM,
@@ -3368,23 +3369,35 @@ router.put('/novels/:id', async (req, res) => {
 
 router.delete('/novels/:id', async (req, res) => {
   const novel = getNovel(req.params.id);
-  db.prepare('DELETE FROM novels WHERE id = ?').run(req.params.id);
-  db.prepare('DELETE FROM chapters WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM characters WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM relationships WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM foreshadowings WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM world_settings WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM chat_messages WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM ai_detections WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM chapter_backups WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM novel_key_moments WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM novel_stage_memories WHERE novel_id = ?').run(req.params.id);
-  db.prepare('DELETE FROM novel_character_profiles WHERE novel_id = ?').run(req.params.id);
-  if (novel) {
-    try {
-      await deleteNovelFolder(novel);
-    } catch { /* 目录清理失败不阻塞 */ }
+  if (!novel) return res.status(404).json({ error: '小说不存在' });
+  // v1.4.114：全部 DELETE 包进事务，且 novel 行最后删——中途失败不再产生
+  // "novel 行已删但其余表残留孤儿数据"的不可达状态
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM chapters WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM characters WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM relationships WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM foreshadowings WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM world_settings WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM chat_messages WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM ai_detections WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM chapter_backups WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM novel_key_moments WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM novel_stage_memories WHERE novel_id = ?').run(req.params.id);
+    db.prepare('DELETE FROM novel_character_profiles WHERE novel_id = ?').run(req.params.id);
+    // v1.4.114：这些表没有 FK 级联（历史上漏删），一并清掉避免孤儿数据
+    for (const t of ['generation_stats', 'manager_messages', 'manager_memory', 'pending_tool_calls', 'memory_archive', 'quality_metrics']) {
+      try { db.prepare(`DELETE FROM ${t} WHERE novel_id = ?`).run(req.params.id); } catch { /* 表不存在则跳过 */ }
+    }
+    db.prepare('DELETE FROM novels WHERE id = ?').run(req.params.id);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 忽略 */ }
+    throw e;
   }
+  try {
+    await deleteNovelFolder(novel);
+  } catch { /* 目录清理失败不阻塞 */ }
   res.json({ ok: true });
 });
 
@@ -3552,51 +3565,55 @@ async function applyPlan(novel, plan, opts = {}) {
     }
   }
 
-  db.prepare('DELETE FROM relationships WHERE novel_id = ?').run(novel.id);
-  db.prepare('DELETE FROM characters WHERE novel_id = ?').run(novel.id);
-  db.prepare('DELETE FROM chapters WHERE novel_id = ?').run(novel.id);
-  db.prepare('DELETE FROM factions WHERE novel_id = ?').run(novel.id);
-  // 章节全部重置，剧情日志同步清空（保留空文件占位，下次生成时自动重建）
-  try { writeStoryLogFile(novel, ''); } catch { /* 日志清理失败不阻塞 */ }
-
-  // 保存势力
-  let factionMap = {};
-  const factions = Array.isArray(plan.factions) ? plan.factions : [];
-  for (const f of factions) {
-    if (!f || !f.name) continue;
-    const info = db.prepare('INSERT INTO factions (novel_id, name, type, description, power_level, territory, leader, stance) VALUES (?,?,?,?,?,?,?,?)')
-      .run(novel.id, String(f.name), String(f.type || '帮派'), String(f.description || ''), String(f.power_level || ''), String(f.territory || ''), String(f.leader || ''), String(f.stance || '中立'));
-    factionMap[String(f.name)] = info.lastInsertRowid;
-  }
-
-  let charMap = {};
+  // v1.4.114：尊号补名是异步 LLM 调用，必须放在删除之前——原实现先删光四张表
+  // 再等 LLM 返回，期间进程中断/重启会让小说的章节、角色、势力被清空且无法恢复
   let chars = Array.isArray(plan.characters) ? plan.characters : [];
-  // 检测尊号型名字，尝试 LLM 补名
   const llmCfg = getLLMConfig();
   if (llmCfg && llmCfg.apiKey && chars.some((c) => c && c.name && looksLikeHonorific(c.name))) {
     try { chars = await fixHonorificNames(chars, llmCfg); } catch { /* 补名失败保留原名 */ }
     plan = { ...plan, characters: chars };
   }
-  for (const c of chars) {
-    if (!c || !c.name) continue;
-    const factionName = String(c.faction || '');
-    const factionId = factionMap[factionName] || null;
-    const info = db.prepare('INSERT INTO characters (novel_id, name, role_type, personality, background, description, faction, age, goal, ability) VALUES (?,?,?,?,?,?,?,?,?,?)')
-      .run(novel.id, String(c.name), String(c.role_type || '配角'), String(c.personality || ''), String(c.background || ''), String(c.description || ''), factionName, String(c.age || ''), String(c.goal || ''), String(c.ability || ''));
-    charMap[String(c.name)] = info.lastInsertRowid;
-  }
 
-  const rels = Array.isArray(plan.relationships) ? plan.relationships : [];
-  for (const r of rels) {
-    if (!r || !r.a || !r.b) continue;
-    const a = charMap[String(r.a)];
-    const b = charMap[String(r.b)];
-    if (!a || !b) continue;
-    db.prepare('INSERT INTO relationships (novel_id, source_id, target_id, relation_type, description) VALUES (?,?,?,?,?)')
-      .run(novel.id, a, b, String(r.relation_type || '朋友'), String(r.description || ''));
-  }
+  // v1.4.114：删除+重建整体包进显式事务（node:sqlite 无 db.transaction API），
+  // 任一步失败整体回滚，杜绝"章节清空但角色只插一半"的半完成状态
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM relationships WHERE novel_id = ?').run(novel.id);
+    db.prepare('DELETE FROM characters WHERE novel_id = ?').run(novel.id);
+    db.prepare('DELETE FROM chapters WHERE novel_id = ?').run(novel.id);
+    db.prepare('DELETE FROM factions WHERE novel_id = ?').run(novel.id);
 
-  const chapters = Array.isArray(plan.chapters) ? plan.chapters : [];
+    // 保存势力
+    let factionMap = {};
+    const factions = Array.isArray(plan.factions) ? plan.factions : [];
+    for (const f of factions) {
+      if (!f || !f.name) continue;
+      const info = db.prepare('INSERT INTO factions (novel_id, name, type, description, power_level, territory, leader, stance) VALUES (?,?,?,?,?,?,?,?)')
+        .run(novel.id, String(f.name), String(f.type || '帮派'), String(f.description || ''), String(f.power_level || ''), String(f.territory || ''), String(f.leader || ''), String(f.stance || '中立'));
+      factionMap[String(f.name)] = info.lastInsertRowid;
+    }
+
+    let charMap = {};
+    for (const c of chars) {
+      if (!c || !c.name) continue;
+      const factionName = String(c.faction || '');
+      const factionId = factionMap[factionName] || null;
+      const info = db.prepare('INSERT INTO characters (novel_id, name, role_type, personality, background, description, faction, age, goal, ability) VALUES (?,?,?,?,?,?,?,?,?,?)')
+        .run(novel.id, String(c.name), String(c.role_type || '配角'), String(c.personality || ''), String(c.background || ''), String(c.description || ''), factionName, String(c.age || ''), String(c.goal || ''), String(c.ability || ''));
+      charMap[String(c.name)] = info.lastInsertRowid;
+    }
+
+    const rels = Array.isArray(plan.relationships) ? plan.relationships : [];
+    for (const r of rels) {
+      if (!r || !r.a || !r.b) continue;
+      const a = charMap[String(r.a)];
+      const b = charMap[String(r.b)];
+      if (!a || !b) continue;
+      db.prepare('INSERT INTO relationships (novel_id, source_id, target_id, relation_type, description) VALUES (?,?,?,?,?)')
+        .run(novel.id, a, b, String(r.relation_type || '朋友'), String(r.description || ''));
+    }
+
+    const chapters = Array.isArray(plan.chapters) ? plan.chapters : [];
   const intensityOf = (ch) => {
     const n = Number(ch?.intensity);
     return Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : 0;
@@ -3636,6 +3653,14 @@ async function applyPlan(novel, plan, opts = {}) {
       .run(novel.id, extraIdx, String(w.title || `第${extraIdx}章`), String(w.summary || ''), String(w.content), Number(w.word_count) || 0, w.ai_score ?? null);
     preservedChapters++;
   }
+
+  // 事务提交：全部插入成功才生效；章节日志清空也放到提交之后，避免回滚后日志被误清
+  db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 忽略 */ }
+    throw e;
+  }
+  try { writeStoryLogFile(novel, ''); } catch { /* 日志清理失败不阻塞 */ }
 
   touchNovel(novel.id);
   // 把方案中的世界观/人物/势力同步到「设定」页，保证设定面板非空
@@ -5214,6 +5239,70 @@ router.get('/novels/:id/chapters', (req, res) => {
   res.json(getChapters(req.params.id));
 });
 
+// v1.4.114 新功能：跨章节全局搜索（标题/正文/摘要），返回命中章节与上下文片段。
+// 千章长篇找"某个伏笔在哪章提过"的核心工具；SQL LIKE 粗筛 + JS 精确计数与片段提取
+router.get('/novels/:id/chapters/search', (req, res) => {
+  const novel = getNovel(req.params.id);
+  if (!novel) return res.status(404).json({ error: '小说不存在' });
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: '请输入搜索词' });
+  if (q.length > 100) return res.status(400).json({ error: '搜索词过长（最多 100 字）' });
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 30));
+  const like = `%${q.replace(/([%_\\])/g, '\\$1')}%`;
+  let rows;
+  try {
+    rows = db.prepare(
+      `SELECT chapter_index, title, content, summary FROM chapters
+       WHERE novel_id = ? AND (content LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')
+       ORDER BY chapter_index ASC LIMIT 500`
+    ).all(novel.id, like, like, like);
+  } catch {
+    return res.status(500).json({ error: '搜索执行失败' });
+  }
+  const results = [];
+  let totalMatches = 0;
+  for (const row of rows) {
+    if (results.length >= limit) break;
+    const ql = q.toLowerCase();
+    let count = 0;
+    const hits = [];
+    const fields = [
+      ['正文', String(row.content || '')],
+      ['标题', String(row.title || '')],
+      ['摘要', String(row.summary || '')]
+    ];
+    for (const [fieldName, text] of fields) {
+      if (!text) continue;
+      const low = text.toLowerCase();
+      let pos = 0;
+      while (count < 999) {
+        const i = low.indexOf(ql, pos);
+        if (i < 0) break;
+        count++;
+        // 每章最多取 3 个正文片段（带前后各 25 字上下文）
+        if (fieldName === '正文' && hits.length < 3) {
+          const start = Math.max(0, i - 25);
+          const end = Math.min(text.length, i + q.length + 25);
+          hits.push((start > 0 ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : ''));
+        }
+        pos = i + Math.max(1, ql.length);
+      }
+      if (count >= 999) break;
+    }
+    if (count > 0) {
+      results.push({ chapter_index: row.chapter_index, title: row.title || `第${row.chapter_index}章`, count, hits });
+      totalMatches += count;
+    }
+  }
+  res.json({
+    query: q,
+    chapterCount: results.length,
+    totalMatches,
+    truncated: rows.length >= 500 || results.length >= limit,
+    results
+  });
+});
+
 router.get('/novels/:id/chapters/:idx', (req, res) => {
   const ch = getChapter(req.params.id, Number(req.params.idx));
   if (!ch) return res.status(404).json({ error: '章节不存在' });
@@ -5277,6 +5366,14 @@ router.post('/novels/:id/chapters/batch/start', (req, res) => {
   ).get(novel.id);
   if (existing) {
     const meta = (() => { try { return JSON.parse(existing.params || '{}'); } catch { return {}; } })();
+    // v1.4.114：本次请求的章数与旧断点不一致时按新任务处理（重置进度），
+    // 避免脏断点让进度条跳变、"共生成 N 章"计数虚高
+    const stale = Number(meta.total || 0) !== total;
+    if (stale) {
+      db.prepare("UPDATE generation_jobs SET params = ?, progress = 0, updated_at = datetime('now','localtime') WHERE id = ?")
+        .run(JSON.stringify({ total, done: 0 }), existing.id);
+      return res.json({ jobId: existing.id, total, done: 0, resumed: false });
+    }
     return res.json({ jobId: existing.id, total: meta.total || 0, done: meta.done || 0, resumed: true });
   }
   const r = db.prepare(
@@ -8860,12 +8957,44 @@ function setLLMPresets(arr) {
   setSetting('llm_presets', JSON.stringify(arr));
 }
 
+// ===== v1.4.114 apiKey 脱敏与还原 =====
+// 脱敏格式：sk-******** + 尾 4 位。前端展示与回传都用脱敏值；
+// 保存接口识别到脱敏值时按 mergeMaskedLLMConfig 规则还原真实 Key
+function maskApiKey(k) {
+  const s = String(k || '');
+  if (!s) return '';
+  return 'sk-' + '*'.repeat(8) + s.slice(-4);
+}
+function isMaskedKey(k) {
+  return /\*{4}/.test(String(k || ''));
+}
+function maskLLMConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  return { ...cfg, apiKey: cfg.apiKey ? maskApiKey(cfg.apiKey) : '' };
+}
+// 把请求里可能带的脱敏 Key 还原：优先沿用同实体旧值，其次匹配当前全局配置的 Key
+function resolveMaskedApiKey(incoming, prevApiKey) {
+  const inc = String(incoming || '');
+  if (!isMaskedKey(inc)) return inc;
+  if (prevApiKey) return prevApiKey;
+  const cur = getLLMConfig();
+  if (cur.apiKey && maskApiKey(cur.apiKey) === inc) return cur.apiKey;
+  return '';
+}
+function mergeMaskedLLMConfig(incoming, prevCfg) {
+  const cfg = { ...incoming };
+  if (cfg.apiKey !== undefined) cfg.apiKey = resolveMaskedApiKey(cfg.apiKey, prevCfg?.apiKey);
+  return cfg;
+}
+
 router.get('/settings', (req, res) => {
+  // v1.4.114：apiKey 一律脱敏回传（只露尾号），真实值永不离开服务端。
+  // 配合保存逻辑：前端原样带回脱敏值时服务端识别并保留旧 Key
   res.json({
-    llm_config: getLLMConfig(),
-    llm_models: getModels(),
+    llm_config: maskLLMConfig(getLLMConfig()),
+    llm_models: getModels().map(getModelForDisplay),
     llm_tasks: TASK_TYPES,
-    llm_presets: getLLMPresets(),
+    llm_presets: getLLMPresets().map((p) => ({ ...p, llm_config: maskLLMConfig(p.llm_config) })),
     novels_root: getNovelsRoot(),
     strict_ai_mode: getSetting('strict_ai_mode', '1'),
     ai_score_pass: Number(getSetting('ai_score_pass', String(AI_SCORE_PASS_DEFAULT))),
@@ -8876,7 +9005,7 @@ router.get('/settings', (req, res) => {
 router.put('/settings', async (req, res) => {
   const { llm_config, novels_root, migrate_novels, strict_ai_mode, ai_score_pass, managerSendBy } = req.body || {};
   if (llm_config && typeof llm_config === 'object') {
-    setSetting('llm_config', JSON.stringify(normalizeLLMConfig(llm_config)));
+    setSetting('llm_config', JSON.stringify(normalizeLLMConfig(mergeMaskedLLMConfig(llm_config))));
   }
   if (strict_ai_mode !== undefined) {
     setSetting('strict_ai_mode', strict_ai_mode ? '1' : '0');
@@ -8901,7 +9030,7 @@ router.put('/settings', async (req, res) => {
 
 // ---------- LLM 预设管理 ----------
 router.get('/settings/llm-presets', (req, res) => {
-  res.json({ presets: getLLMPresets() });
+  res.json({ presets: getLLMPresets().map((p) => ({ ...p, llm_config: maskLLMConfig(p.llm_config) })) });
 });
 
 router.post('/settings/llm-presets', (req, res) => {
@@ -8909,9 +9038,10 @@ router.post('/settings/llm-presets', (req, res) => {
   if (!name || !llm_config) return res.status(400).json({ error: '缺少预设名称或配置' });
   const presets = getLLMPresets();
   const id = Date.now().toString();
-  presets.push({ id, name: String(name), llm_config: normalizeLLMConfig(llm_config), created_at: new Date().toISOString() });
+  const cfg = normalizeLLMConfig(mergeMaskedLLMConfig(llm_config));
+  presets.push({ id, name: String(name), llm_config: cfg, created_at: new Date().toISOString() });
   setLLMPresets(presets);
-  res.json({ ok: true, preset: { id, name: String(name), llm_config: normalizeLLMConfig(llm_config) } });
+  res.json({ ok: true, preset: { id, name: String(name), llm_config: maskLLMConfig(cfg) } });
 });
 
 router.put('/settings/llm-presets/:pid', (req, res) => {
@@ -8920,9 +9050,9 @@ router.put('/settings/llm-presets/:pid', (req, res) => {
   const idx = presets.findIndex((p) => p.id === req.params.pid);
   if (idx < 0) return res.status(404).json({ error: '预设不存在' });
   if (name) presets[idx].name = String(name);
-  if (llm_config) presets[idx].llm_config = llm_config;
+  if (llm_config) presets[idx].llm_config = normalizeLLMConfig(mergeMaskedLLMConfig(llm_config, presets[idx].llm_config));
   setLLMPresets(presets);
-  res.json({ ok: true, preset: presets[idx] });
+  res.json({ ok: true, preset: { ...presets[idx], llm_config: maskLLMConfig(presets[idx].llm_config) } });
 });
 
 router.delete('/settings/llm-presets/:pid', (req, res) => {
@@ -8934,14 +9064,16 @@ router.delete('/settings/llm-presets/:pid', (req, res) => {
 router.post('/settings/llm-presets/:pid/apply', (req, res) => {
   const preset = getLLMPresets().find((p) => p.id === req.params.pid);
   if (!preset) return res.status(404).json({ error: '预设不存在' });
-  const cfg = normalizeLLMConfig(preset.llm_config);
+  // 应用预设时若其 Key 是历史遗留的脱敏串，尝试用当前配置的真实 Key 还原
+  const raw = mergeMaskedLLMConfig(preset.llm_config);
+  const cfg = normalizeLLMConfig(raw);
   setSetting('llm_config', JSON.stringify(cfg));
-  res.json({ ok: true, llm_config: cfg });
+  res.json({ ok: true, llm_config: maskLLMConfig(cfg) });
 });
 
 // ---------- 多 AI 大模型管理（同时启用多个模型，按任务路由） ----------
 router.get('/settings/llm-models', (req, res) => {
-  res.json({ models: getModels(), tasks: TASK_TYPES, active: getActiveModels() });
+  res.json({ models: getModels().map(getModelForDisplay), tasks: TASK_TYPES, active: getActiveModels() });
 });
 
 router.post('/settings/llm-models', (req, res) => {
@@ -8951,10 +9083,10 @@ router.post('/settings/llm-models', (req, res) => {
     name: String(name || '新模型'),
     enabled: true,
     tasks: Array.isArray(tasks) ? tasks : [],
-    config: config || {}
+    config: mergeMaskedLLMConfig(config || {})
   };
   const models = saveModels([...getModels(), model]);
-  res.json({ ok: true, model, models });
+  res.json({ ok: true, model: { ...model, config: maskLLMConfig(model.config) }, models: models.map(getModelForDisplay) });
 });
 
 router.put('/settings/llm-models/:mid', (req, res) => {
@@ -8965,14 +9097,14 @@ router.put('/settings/llm-models/:mid', (req, res) => {
   if (name !== undefined) models[idx].name = String(name);
   if (enabled !== undefined) models[idx].enabled = !!enabled;
   if (tasks !== undefined) models[idx].tasks = Array.isArray(tasks) ? tasks : [];
-  if (config !== undefined) models[idx].config = config;
+  if (config !== undefined) models[idx].config = mergeMaskedLLMConfig(config, models[idx].config);
   models = saveModels(models);
-  res.json({ ok: true, model: models[idx], models });
+  res.json({ ok: true, model: { ...models[idx], config: maskLLMConfig(models[idx].config) }, models: models.map(getModelForDisplay) });
 });
 
 router.delete('/settings/llm-models/:mid', (req, res) => {
   const models = saveModels(getModels().filter((m) => m.id !== req.params.mid));
-  res.json({ ok: true, models });
+  res.json({ ok: true, models: models.map(getModelForDisplay) });
 });
 
 // 多模型路由测试：给定任务类型，返回实际会被使用到的模型配置（不含 apiKey 明文回显）
@@ -9080,12 +9212,14 @@ router.post('/settings/test', async (req, res) => {
   if (!llm_config || !llm_config.baseUrl || !llm_config.model) {
     return res.status(400).json({ error: '请填写 Base URL 与模型名称' });
   }
-  if (!llm_config.apiKey && llm_config.provider !== 'ollama') {
+  // v1.4.114：前端回传的可能是脱敏 Key，先还原成真实值再测试
+  const cfg = normalizeLLMConfig(mergeMaskedLLMConfig(llm_config));
+  if (!cfg.apiKey && cfg.provider !== 'ollama') {
     return res.status(400).json({ error: '请填写 API Key' });
   }
   try {
     const r = await chat({
-      config: llm_config,
+      config: cfg,
       messages: [{ role: 'user', content: '回复"连接成功"四个字即可，不要输出其他内容。' }],
       maxTokens: 50
     });
@@ -9946,13 +10080,14 @@ router.post('/sources', (req, res) => {
   }
   let saved = 0;
   for (const it of items) {
+    // v1.4.114：更新已有书源时保留用户改过的 status（禁用不被导入重置），
+    // 与内置书源 seed 的行为对齐
     db.prepare(
       `INSERT INTO book_sources (name, source_url, search_url, rules_json, partial_json, status)
        VALUES (?, ?, ?, ?, ?, 'enabled')
        ON CONFLICT(source_url) DO UPDATE SET
          name = excluded.name, search_url = excluded.search_url,
-         rules_json = excluded.rules_json, partial_json = excluded.partial_json,
-         status = 'enabled'`
+         rules_json = excluded.rules_json, partial_json = excluded.partial_json`
     ).run(it.name, it.sourceUrl, it.searchUrl, JSON.stringify(it.rules), JSON.stringify(it.partial));
     saved++;
   }
@@ -9979,7 +10114,11 @@ router.delete('/sources/:id', (req, res) => {
 });
 
 // 聚合搜索：向所有启用书源并发搜索，单源失败不阻塞其余结果。
-// 并发池限制同时请求数：书源量大（数百条）时避免打爆本机文件描述符与下游站点
+// 并发池限制同时请求数：书源量大（数百条）时避免打爆本机文件描述符与下游站点。
+// v1.4.114：加全局截止时间——书源多时最坏 ceil(N/16)*15s 会远超前端 300s 超时，
+// 到点返回已完成的部分结果（未完成书源计入 failures，标明"超时未返回"）
+const AGGREGATE_SEARCH_DEADLINE_MS = Number(process.env.SOURCE_SEARCH_DEADLINE_MS) || 30000;
+
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
   let next = 0;
@@ -9989,8 +10128,10 @@ async function mapLimit(items, limit, fn) {
       out[i] = await fn(items[i], i);
     }
   });
-  await Promise.all(workers);
-  return out;
+  const p = Promise.all(workers).then(() => out);
+  // v1.4.114：暴露渐进结果视图——聚合搜索全局超时可读取已完成的部分
+  p.partial = out;
+  return p;
 }
 
 // 聚合搜索：向所有启用书源并发搜索，单源失败不阻塞其余结果
@@ -10001,7 +10142,8 @@ router.post('/sources/search', async (req, res) => {
   const rows = db.prepare("SELECT * FROM book_sources WHERE status = 'enabled' ORDER BY id ASC").all();
   if (!rows.length) return res.status(400).json({ error: '还没有可用的书源，请先导入' });
 
-  const values = await mapLimit(rows, 16, async (row) => {
+  const deadline = new Promise((resolve) => setTimeout(() => resolve('timeout'), AGGREGATE_SEARCH_DEADLINE_MS));
+  const work = mapLimit(rows, 16, async (row) => {
     const source = getSourceById(row.id);
     try {
       const { results } = await searchBook(source, kw);
@@ -10014,9 +10156,21 @@ router.post('/sources/search', async (req, res) => {
       return { ok: false, sourceId: row.id, sourceName: row.name, error: msg };
     }
   });
+  const raced = await Promise.race([work, deadline]);
   const results = [];
   const failures = [];
-  for (const v of values) {
+  if (raced === 'timeout') {
+    // 到点返回已完成的部分结果；后台聚合继续跑完（结果丢弃），不让请求挂到前端超时
+    work.catch(() => {});
+    for (const v of work.partial) {
+      if (!v) continue; // 尚未完成的源
+      if (v.ok) results.push(...v.items);
+      else failures.push({ sourceId: v.sourceId, sourceName: v.sourceName, error: v.error });
+    }
+    failures.push({ sourceId: null, sourceName: '聚合搜索', error: `部分书源在 ${Math.round(AGGREGATE_SEARCH_DEADLINE_MS / 1000)} 秒内未返回，已略过（可重试）` });
+    return res.json({ results, failures, timedOut: true });
+  }
+  for (const v of raced) {
     if (v.ok) results.push(...v.items);
     else failures.push({ sourceId: v.sourceId, sourceName: v.sourceName, error: v.error });
   }

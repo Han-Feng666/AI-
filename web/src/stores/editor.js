@@ -298,6 +298,10 @@ export const useEditorStore = defineStore('editor', {
       if (idx == null) { this.activeChapter = null; return; }
       const req = ++this._chapterReq;
       this.chapterLoading = true;
+      // v1.4.114：切章立即退出编辑态并清空编辑缓冲——旧值若残留，
+      // 下一次 editContent watcher 或保存动作会把上一章内容写进新章
+      this.chapterEdit = false;
+      this.editContent = '';
       // 拉取失败时用本地列表章节兜底（避免切界面后空白）
       const localCh = this.chapters.find((c) => c.chapter_index === idx) || null;
       try {

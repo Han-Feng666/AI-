@@ -351,18 +351,48 @@ export function buildSearchRequest(tpl, keyword) {
 }
 
 function decodeBody(buf, charset) {
-  if (charset.startsWith('gb')) {
+  const cs = normalizeCharset(charset);
+  if (cs.startsWith('gb')) {
     try {
-      return new TextDecoder(charset === 'gbk' ? 'gbk' : charset).decode(buf);
+      return new TextDecoder(cs === 'gbk' ? 'gbk' : cs).decode(buf);
     } catch {
-      /* fallthrough */
+      // v1.4.114：环境缺 gbk 解码器时用 iconv-lite 兜底，避免 GBK 站点静默乱码
+      try { return iconv.decode(buf, cs === 'gbk' ? 'gbk' : cs); } catch { /* fallthrough */ }
     }
   }
   try {
-    return new TextDecoder(charset).decode(buf);
+    return new TextDecoder(cs).decode(buf);
   } catch {
     return buf.toString('utf-8');
   }
+}
+
+// v1.4.114：编码规范化（gb2312 视同 gbk，后者是前者超集）
+function normalizeCharset(cs) {
+  const s = String(cs || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
+  if (s === 'gb2312' || s === 'gb-2312' || s === 'gb18030') return 'gbk';
+  return s || 'utf-8';
+}
+
+// v1.4.114：GBK 站点编码嗅探。优先级：响应头 Content-Type > HTML meta 标签 >
+// searchUrl 模板声明的 charset（GBK 站点的强信号）> utf-8。
+// 原实现详情/目录/正文三处固定按 utf-8 解码，GBK 站导入全变 U+FFFD 乱码
+function sniffCharset(buf, contentType, hint) {
+  const fromHeader = /charset=([\w-]+)/i.exec(String(contentType || ''));
+  if (fromHeader) return normalizeCharset(fromHeader[1]);
+  try {
+    const head = buf.subarray(0, 4096).toString('latin1');
+    const meta = /<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)/i.exec(head) || /charset\s*=\s*["']?([\w-]+)/i.exec(head);
+    if (meta) return normalizeCharset(meta[1]);
+  } catch { /* 忽略 */ }
+  if (hint) return normalizeCharset(hint);
+  return 'utf-8';
+}
+
+// 从书源 searchUrl 模板提取编码声明（如 `searchKey,{"charset":"gbk"}`）
+function sourceCharsetHint(source) {
+  const m = /charset["'\s:=]+["']?([\w-]+)/i.exec(String(source?.searchUrl || ''));
+  return m ? m[1] : '';
 }
 
 const lastHitByHost = new Map();
@@ -393,7 +423,12 @@ async function requestPage(url, init, charset, fetchImpl) {
     });
     if (!res.ok) throw new BookSourceError(`站点返回 HTTP ${res.status}`, { code: 'HTTP_ERROR' });
     const buf = Buffer.from(await res.arrayBuffer());
-    return decodeBody(buf, charset);
+    // v1.4.114：显式传入的 charset 仍按原样解码（搜索路径模板语义不变），
+    // 传 { sniff: true, hint } 时自动嗅探响应头/meta/模板声明
+    const cs = (charset && typeof charset === 'object' && charset.sniff)
+      ? sniffCharset(buf, res.headers?.get?.('content-type') || '', charset.hint)
+      : charset;
+    return decodeBody(buf, cs);
   } catch (e) {
     if (e instanceof BookSourceError) throw e;
     if (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR')) {
@@ -498,7 +533,7 @@ export async function fetchBookInfo(source, bookUrl, fetchImpl) {
   if (!rb.name && !rb.author && !rb.intro) return {};
   try {
     await throttleHost(bookUrl);
-    const text = await requestPage(bookUrl, { method: 'GET', headers: source.headers || {} }, 'utf-8', fetchImpl);
+    const text = await requestPage(bookUrl, { method: 'GET', headers: source.headers || {} }, { sniff: true, hint: sourceCharsetHint(source) }, fetchImpl);
     const parsed = parseResponse(text);
     const ctx = rootCtx(parsed);
     return {
@@ -538,7 +573,7 @@ export async function fetchToc(source, bookUrl, fetchImpl) {
     seen.add(url);
     pages++;
     await throttleHost(url);
-    const text = await requestPage(url, { method: 'GET', headers: source.headers || {} }, 'utf-8', fetchImpl);
+    const text = await requestPage(url, { method: 'GET', headers: source.headers || {} }, { sniff: true, hint: sourceCharsetHint(source) }, fetchImpl);
     const parsed = parseResponse(text);
     const list = evalList(rt.chapterList, parsed);
     for (const item of list) {
@@ -572,7 +607,7 @@ export async function fetchContent(source, chapterUrl, fetchImpl) {
     seen.add(url);
     pages++;
     await throttleHost(url);
-    const text = await requestPage(url, { method: 'GET', headers: source.headers || {} }, 'utf-8', fetchImpl);
+    const text = await requestPage(url, { method: 'GET', headers: source.headers || {} }, { sniff: true, hint: sourceCharsetHint(source) }, fetchImpl);
     const parsed = parseResponse(text);
     const { main, purify } = splitPurify(rc.content);
     let raw;

@@ -1,8 +1,9 @@
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { getGenDraftMeta, clearGenDraft } from '../utils/format';
+import { workspaceEventBus } from '../utils/workspaceEventBus';
 import { useEditorStore } from '../stores/editor';
 import { useSettingsStore } from '../stores/settings';
 import NavBar from '../components/NavBar.vue';
@@ -21,6 +22,7 @@ import SkillsPanel from '../components/SkillsPanel.vue';
 import OutlinePanel from '../components/OutlinePanel.vue';
 import StatsPanel from '../components/StatsPanel.vue';
 import AdaptDialog from '../components/AdaptDialog.vue';
+import GlobalSearchDialog from '../components/GlobalSearchDialog.vue';
 import api from '../api';
 import { copyText, downloadText, formatWords, splitGenres } from '../utils/format';
 
@@ -31,6 +33,12 @@ const settings = useSettingsStore();
 const chatCollapsed = ref(false);
 const thinkCollapsed = ref(false);
 const leftCollapsed = ref(false);
+// v1.4.114：全局搜索弹窗（Ctrl+Shift+F 或章节列表按钮触发）。
+// 监听需在组件卸载时解绑，防止路由切换后残留
+const showGlobalSearch = ref(false);
+const onSearchOpen = () => { showGlobalSearch.value = true; };
+onMounted(() => workspaceEventBus.on('search:open', onSearchOpen));
+onUnmounted(() => workspaceEventBus.off('search:open', onSearchOpen));
 
 const novelId = computed(() => Number(route.params.id));
 const totalWords = computed(() => store.totalWords);
@@ -626,6 +634,7 @@ async function deleteNovel() {
       </el-dialog>
 
       <AdaptDialog />
+      <GlobalSearchDialog v-model:visible="showGlobalSearch" />
     </template>
   </div>
 </template>

@@ -46,8 +46,14 @@ export function mergeDNA(list) {
 
   const merged = {};
   for (const dim of DNA_DIMS) {
-    const vals = valid.map((d) => Number(d[dim.key]) || 0);
-    merged[dim.key] = Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+    // v1.4.114：只对确实存在该维度的 DNA 求均值——旧版风格缺新维度时
+    // 原实现按 0 参与平均，会生成"形容词 0.0/千字"这类与作者真实文风相反的目标值
+    const vals = valid
+      .map((d) => Number(d[dim.key]))
+      .filter((v) => Number.isFinite(v));
+    if (vals.length) {
+      merged[dim.key] = Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+    }
   }
   const words = [];
   for (const d of valid) {

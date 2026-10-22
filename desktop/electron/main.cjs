@@ -89,6 +89,7 @@ function startBackend() {
         env: {
           ...process.env,
           PORT: String(PORT),
+          HOST: '127.0.0.1', // 桌面模式只监听本机回环，避免局域网内其他设备直接访问内置服务与用户 API Key
           NOVEL_DATA_DIR: app.getPath('userData'),
           NOVELS_ROOT_DEFAULT: defaultNovelsRoot()
         },

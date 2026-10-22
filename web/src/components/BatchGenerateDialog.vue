@@ -142,9 +142,12 @@ function doBatch() {
       if (stopped.value) break;
       try {
         const r = await store.generateChapter({ mode: 'next' });
-        // generateChapter 被停止时返回 null（不抛错）：不计入完成数，直接退出
+        // generateChapter 被停止时返回 null（不抛错）：不计入完成数，直接退出。
+        // v1.4.114：必须上报 stop——否则服务端任务停留 running，章节列表永远
+        // 显示"上次批量生成还有 X 章未完成"，下次批量起步进度也是脏数据
         if (r === null) {
           stopped.value = true;
+          try { await api.batchProgress(store.novelId, 'stop', done.value); } catch { /* 上报失败不阻塞 */ }
           break;
         }
         done.value++;

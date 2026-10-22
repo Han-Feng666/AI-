@@ -189,6 +189,8 @@ export const api = {
   // 章节
   getChapters: (id) => http.get(`/novels/${id}/chapters`),
   getChapter: (id, idx) => http.get(`/novels/${id}/chapters/${idx}`),
+  // v1.4.114：跨章节全局搜索
+  searchChapters: (id, q, limit) => http.get(`/novels/${id}/chapters/search`, { params: { q, limit }, timeout: 20000 }),
   updateChapter: (id, idx, data) => http.put(`/novels/${id}/chapters/${idx}`, data),
   deleteChapter: (id, idx) => http.delete(`/novels/${id}/chapters/${idx}`),
   generateChapter: (id, data, handlers) => streamRequest(`/novels/${id}/chapters/generate`, data, { ...handlers, idleTimeout: 300000 }),

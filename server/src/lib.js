@@ -1221,7 +1221,7 @@ export function scanAiPatterns(text) {
   hits.push(...scanAdverbStack(text));
   hits.push(...scanEmptyAdjective(text));
   hits.push(...scanPunchlineExpand(text));
-  hits.push(...scanSimileOveruse(text));
+  // v1.4.114：scanSimileOveruse 在上方已调用过，重复调用会让明喻惩罚分双倍计入
   hits.push(...scanShortSentenceChop(text));
   hits.push(...scanCinematicNarration(text));
   hits.push(...scanExplainAside(text));

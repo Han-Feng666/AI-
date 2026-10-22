@@ -37,6 +37,15 @@ export const useThinkingStore = defineStore('thinking', {
         this._handle(msg);
       };
     },
+    // v1.4.114：关闭 SSE 连接并允许重连——原实现连接永不关闭，
+    // 离开编辑器页面后连接与消息处理常驻（EventSource 还会自动重连）
+    close() {
+      if (this._es) {
+        try { this._es.close(); } catch { /* 忽略 */ }
+        this._es = null;
+      }
+      this.connected = false;
+    },
     _handle(msg) {
       if (msg.type === 'snapshot') {
         this.sessions = [];

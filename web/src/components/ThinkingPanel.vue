@@ -125,6 +125,8 @@ watch(
 
 onUnmounted(() => {
   if (_textTimer) { clearTimeout(_textTimer); _textTimer = null; }
+  // v1.4.114：面板卸载时关闭思考流 SSE，避免离开页面后连接常驻自动重连
+  store.close();
 });
 
 store.connect();

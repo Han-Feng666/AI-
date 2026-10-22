@@ -76,22 +76,41 @@ const draftKey = computed(() => {
   return `novel_draft_${store.novelId}_${store.activeChapter.chapter_index}`;
 });
 let draftTimer = null;
+let pendingDraft = null; // { key, content }：已输入但尚未落盘的草稿（键在输入时捕获）
+
+function flushPendingDraft() {
+  clearTimeout(draftTimer);
+  if (pendingDraft) {
+    try {
+      if (pendingDraft.key && pendingDraft.content) localStorage.setItem(pendingDraft.key, pendingDraft.content);
+    } catch { /* 配额满/隐私模式静默失败 */ }
+    pendingDraft = null;
+  }
+}
 
 watch(
   () => store.editContent,
   () => {
     if (!store.chapterEdit) return;
     clearTimeout(draftTimer);
-    draftTimer = setTimeout(() => {
-      // localStorage 配额满/隐私模式会抛 QuotaExceededError，静默失败即可
-      try {
-        if (draftKey.value && store.editContent) localStorage.setItem(draftKey.value, store.editContent);
-      } catch { /* 存不进就算了 */ }
-    }, 1200);
+    // v1.4.114：键在输入时立刻捕获——原实现在 1.2 秒定时器回调里才读 draftKey.value，
+    // 期间切章会把 A 章正文写进 B 章的草稿（恢复后覆盖 B 章内容）
+    pendingDraft = { key: draftKey.value, content: store.editContent };
+    draftTimer = setTimeout(() => { flushPendingDraft(); }, 1200);
   }
 );
 
+// v1.4.114：切章时立即把挂起草稿落盘到捕获时的旧章键（绝不写进新章），并清定时器
+watch(
+  () => store.activeChapter?.chapter_index,
+  () => { flushPendingDraft(); },
+  { flush: 'sync' }
+);
+
 function clearDraft() {
+  // v1.4.114：清草稿时同时作废挂起写盘，避免刚删掉的草稿又被定时器写回
+  pendingDraft = null;
+  clearTimeout(draftTimer);
   try { if (draftKey.value) localStorage.removeItem(draftKey.value); } catch { /* ignore */ }
 }
 
@@ -362,7 +381,11 @@ async function generateBeats() {
 const localGenLoading = ref(false);
 const localGenLayer = ref(null);
 async function localGenerate() {
-  const idx = store.activeChapter.chapter_index;
+  // v1.4.114：并发守卫——云端生成进行中再点本地生成会互踩 genStream/busy 状态，
+  // 且 finally 的 store.busy=false 会让仍在跑的云端任务提前"解锁"
+  if (store.busy) { ElMessage.warning('当前有任务进行中，请等待完成或先停止'); return; }
+  const idx = store.activeChapter?.chapter_index;
+  if (idx == null) { ElMessage.warning('请先选择章节'); return; }
   try {
     await ElMessageBox.confirm(
       '将使用本地模型生成本章内容（Ollama 优先，无 Ollama 时用内置模板引擎），覆盖当前内容。确定吗？',
@@ -372,6 +395,7 @@ async function localGenerate() {
   } catch { return; }
   localGenLoading.value = true;
   localGenLayer.value = null;
+  const originId = store.novelId;
   store.busy = true;
   store.busyLabel = '本地模型生成中…';
   store.genStream = '';
@@ -385,8 +409,10 @@ async function localGenerate() {
       // v1.4.113：不传 onError——streamRequest 现在会把服务端 error 事件转为 Promise 拒绝，
       // 由下方 catch 统一弹错，避免失败后既弹错误又走成功提示
     });
-    await store.refresh();
-    await store.selectChapter(idx);
+    if (String(store.novelId) === String(originId)) {
+      await store.refresh();
+      await store.selectChapter(idx);
+    }
     ElMessage.success('本地模型生成完成');
   } catch (e) {
     ElMessage.error(e.message);
