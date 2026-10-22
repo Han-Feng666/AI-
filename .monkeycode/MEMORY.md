@@ -1436,3 +1436,16 @@ Entries discovered by the Agent during task execution should follow this format:
   - 前端 api/index.js streamRequest 契约：服务端 SSE 的 error 事件始终记录，流结束无 done 时 Promise 以真实错误消息 reject（本地生成/聊天/生成统一走 catch 弹错）；调用方按需传 onError 仅做即时提示。
   - 本机 smoke 端口：上一会话可能遗留服务占用 39999 端口（ss -tlnp | grep 端口 查 pid），每次 smoke 换新端口（如 39998）并先 curl /api/health 确认新实例生效。
   - 前端 store 契约：editor.js 多书状态切片用 _commit(originId, {...})/_fieldOf(originId, key)，finally 清理时必须用 _fieldOf 读回（直接读 this.busyLabel 会把 A 书状态写进 B 书切片）。
+
+[Project Knowledge Summary]
+- Date: 2026-10-19
+- Context: Discovered by Agent while进行全面体检第二轮（v1.4.114，安全+事务+书源编码+全局搜索）
+- Category: Troubleshooting & Debugging / Environment Configuration
+- Instructions:
+  - apiKey 脱敏契约：GET /settings 系列全部掩码回传（sk-********+尾4位）；保存端点用 mergeMaskedLLMConfig 还原（优先同实体旧值，其次匹配当前全局配置），新增含 apiKey 的接口必须走 maskLLMConfig/mergeMaskedLLMConfig，严禁裸回传或原样入库。
+  - CORS 已收紧：express 不再用 cors() 通配；跨域需求用 CORS_ORIGIN 环境变量；桌面模式经 main.cjs 传 HOST=127.0.0.1 只监听回环。
+  - node:sqlite 事务模式：删除+重建类路由用 db.exec('BEGIN')/COMMIT/ROLLBACK 包裹；异步 LLM 调用必须在事务外、删除之前完成（采纳方案 fixHonorificNames 的教训）。
+  - 书源抓取编码：requestPage 第三参传 { sniff: true, hint } 走嗅探（响应头>meta>searchUrl 模板声明>utf-8）；GBK 站点 gb2312/gb18030 统一按 gbk 解码，TextDecoder 失败回退 iconv-lite。
+  - 测试 fetchImpl 桩可能没有 headers 字段：读 res.headers?.get?.(...) 防御（booksource_api/rule 测试曾因此挂）。
+  - 前端草稿防抖模式：定时器回调里用的 key/content 必须在输入时捕获进闭包；切章用 flush:'sync' watcher 同步落盘旧章键（ChapterArea.vue pendingDraft 模式）。
+  - smoke 端口沿用教训：每次换新端口（39997/39998...），先 curl /api/health 确认新实例。
