@@ -167,7 +167,9 @@ export function analyzeConceptConstraints(concept = '') {
     soulTransmigration,
     noFamily: NO_FAMILY_RE.test(t),
     modernPerson: /现代人/.test(t),
-    accidentalDeath: /意外死亡|死后|死亡后/.test(t)
+    accidentalDeath: /意外死亡|死后|死亡后/.test(t),
+    dualHeroine: /双女主|两个女主|两位女主/.test(t),
+    dualMaleLead: /双男主|两个男主|两位男主/.test(t)
   };
 }
 
@@ -235,8 +237,42 @@ export function buildConceptFidelityRule(concept = '') {
   if (flags.modernPerson) {
     extra.push('【主角身份锁定：现代人】主角本尊是现代人，穿越后仍是这个现代人，只是环境换成了异世界。不要改成异世界土著少爷。');
   }
+  if (flags.dualHeroine) {
+    extra.push('【女主结构锁定：双女主】本作是双女主小说。人物表中必须同时给出两位女主（各自独立姓名），两人都必须有完整的人物小传、独立的关系线与剧情线，感情线/羁绊线两条都要写，严禁合并成一人或让第二女主沦为背景板。');
+  }
+  if (flags.dualMaleLead) {
+    extra.push('【主角结构锁定：双男主】本作是双男主小说。人物表中必须同时给出两位男主（各自独立姓名），两人都必须有完整的人物小传、独立的关系线与剧情线，严禁合并成一人或让第二男主沦为背景板。');
+  }
+  const hardRules = extractHardConstraints(t);
+  const hardBlock = hardRules.length
+    ? `\n【作者硬性约束——逐条遵守，每条都视为废稿红线，优先级高于一切套路与模板】\n${hardRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}\n以上每一条约束都必须在方案（world_view/outline/人物/分章概要）与正文中真实兑现。方案生成完毕后逐条自检，任何一条没有体现就重写对应部分。`
+    : '';
   const header = `【用户灵感原文 —— 必须逐字遵守，不得稀释】\n${safeT || '（空）'}\n`;
-  return header + CONCEPT_FIDELITY_CORE + (extra.length ? `\n${extra.join('\n')}` : '');
+  return header + hardBlock + CONCEPT_FIDELITY_CORE + (extra.length ? `\n${extra.join('\n')}` : '');
+}
+
+// 通用硬性约束抽取：从灵感原文中抽取带禁止/要求措辞的短句，编号重述。
+// 兜底场景：结构化卡片序列化丢失了用户写在自由文本里的"不要出现叛徒""必须是双女主"等约束。
+const HARD_CONSTRAINT_MARK_RE = /(不要|不能|不得|不许|不准|严禁|禁止|必须|一定要|务必要|千万|只可以|只能用|避免出现|绝对)/;
+const HARD_CONSTRAINT_SPLIT_RE = /[。；;！!？?\n]+/;
+
+export function extractHardConstraints(concept = '') {
+  const t = String(concept || '');
+  if (!t.trim()) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of t.split(HARD_CONSTRAINT_SPLIT_RE)) {
+    const s = String(raw || '').trim();
+    if (!s || s.length > 90 || s.length < 4) continue;
+    if (!HARD_CONSTRAINT_MARK_RE.test(s)) continue;
+    // 去重：内容相同（忽略空白差异）的约束只保留一条
+    const key = s.replace(/\s+/g, '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+    if (out.length >= 12) break;
+  }
+  return out;
 }
 
 // 正文层"无家人"违规 LLM 复核：正则命中亲属称谓后，由模型判定该亲属是否真是主角的家人（排除配角自呼其亲/比喻等误伤）
@@ -2126,6 +2162,35 @@ export function buildChapterSystem(styles, baseline, samples, presets, opts = {}
   }
   if (baseline && String(baseline).trim()) {
     sys += `\n\n【本作文风基准（全书统一标准，无论使用哪个模型都必须严格匹配以下文风特征，不得带入模型自身的默认风格）】\n${baseline}`;
+  }
+  // v1.4.115 风格库注入修复：此前 buildChapterSystem 只注入 baseline（style_baseline），
+  // 勾选的风格库书（style_ids → styleDNA/styleSnippets/analysis）在首稿 system prompt 中被静默丢弃，
+  // 润色链路（buildPolishSystem）却有完整注入——导致"勾了风格库正文照样 AI 味浓"。
+  // 首稿与润色两条链路的风格注入必须对齐。
+  if (opts.styleDNA && String(opts.styleDNA).trim()) {
+    sys += `\n\n${String(opts.styleDNA).trim()}`;
+  }
+  const dynamicSnippets = opts.styleSnippets && String(opts.styleSnippets).trim() ? String(opts.styleSnippets).trim() : '';
+  const styleExamples = [];
+  if (dynamicSnippets) {
+    styleExamples.push(dynamicSnippets);
+  } else {
+    if (samples && String(samples).trim()) {
+      styleExamples.push(String(samples).trim());
+    }
+    if (styles && styles.length) {
+      for (const s of styles) {
+        if (s.style_samples && String(s.style_samples).trim()) {
+          styleExamples.push(String(s.style_samples).trim());
+        }
+      }
+    }
+  }
+  if (styleExamples.length) {
+    sys += `\n\n【真人文风参照（选自真人作家作品，模仿其句子长短、语气、节奏与叙述口吻，模仿的是"写法"——禁止照搬其中的人物、情节、专有名词）】\n${styleExamples.join('\n\n---\n\n')}`;
+  }
+  if (styles && styles.length) {
+    sys += `\n\n【本作采用的写作风格参考】\n${styles.map((s) => `《${s.name}》：\n${s.analysis || ''}`).join('\n\n')}\n\n写作时向这些风格自然靠拢。`;
   }
   // 注入小说宪法（不可变规则）
   if (opts.constitution && String(opts.constitution).trim()) {

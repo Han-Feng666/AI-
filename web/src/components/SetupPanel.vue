@@ -343,9 +343,11 @@ watch(() => planForm.value.protagonistName, () => { if (planForm.value.protagoni
 watch(() => planForm.value.heroineName, () => { if (planForm.value.heroineName) nameDirty = true; });
 
 // 草稿自动保存：任一字段变化且与已保存值不同就写回后端
+// v1.4.115 修复"知识库勾选点生成方案后被自动取消"：watch 数组此前漏掉 knowledgeIds 与 lengthClass，
+// 勾选变更从不落库；生成方案完成后 novel 刷新，watch(store.novel) 用数据库旧值回填 → 勾选视觉上被重置
 let saveTimer = null;
 watch(
-  [planForm, styleIds, stylePresets],
+  [planForm, styleIds, stylePresets, knowledgeIds, lengthClass],
   () => {
     if (syncing || !store.novel) return;
     clearTimeout(saveTimer);
@@ -406,6 +408,9 @@ async function startPlan() {
   planGenerating.value = true;
   try {
     await store.saveStyles(styleIds.value);
+    // 知识库勾选与篇幅档在生成前强制落库：方案生成的知识库注入读的是数据库里的 knowledge_corpus_ids，
+    // 若只靠自动保存（600ms 防抖）可能还没写完就开跑，首版方案拿不到勾选的知识库
+    await store.saveNovelSettings({ knowledge_corpus_ids: knowledgeIds.value, length_class: lengthClass.value });
     const data = await store.generatePlan({
       ...planForm.value,
       genre: planForm.value.genre.join(','),

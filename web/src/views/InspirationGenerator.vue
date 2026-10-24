@@ -458,12 +458,17 @@ async function buildNovelFromIdea(idea, concept) {
     // 定制锁定的主角名优先于创意卡片自产名——避免锁定后被卡片名覆盖导致信息错乱
     const lockedName = String(lockedFields.protagonistName || '').trim();
     const finalName = lockedName || idea.protagonist?.name || '';
+    // v1.4.115 修复"想法里的约束被无视/双女主丢失"：创意卡片是 LLM 结构化输出，
+    // formatIdeaAsConcept 只序列化固定字段，用户在种子里手写的硬性约束（"不要家族叛徒""双女主"）
+    // 可能在结构化时被丢弃。把种子原文全文并入 concept，方案层的约束注入（buildConceptFidelityRule）才能看到它
+    const seed = String(seedIdea.value || '').trim();
+    const seedSuffix = seed ? `\n\n【用户原始灵感全文（含硬性约束，最高优先级，必须逐条遵守）】\n${seed}` : '';
     const novel = await api.createNovel({
       title: idea.title,
       genre: idea.genre || genres.value[0] || '玄幻',
       // 勾选题材全集随建书落库：方案生成的题材边界校验依赖它，只传卡片题材会让其余勾选题材丢失
       checkedGenres: [...genres.value],
-      concept: concept || formatIdeaAsConcept(idea),
+      concept: (concept || formatIdeaAsConcept(idea)) + seedSuffix,
       idea,
       protagonistName: finalName,
       chapterWordCount: 2000,

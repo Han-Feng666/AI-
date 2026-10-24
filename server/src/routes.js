@@ -3937,6 +3937,9 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
   // 最坏可挂数小时且 job 一直显示 running——这里下沉到 jsonFrom 每次尝试之间
   let planDeadlineTs = 0;
   let planHeartbeatFn = null;
+  // 停滞检测锚点：声明在 jsonFrom 同级作用域（jsonFrom 内每次成功取到流式响应都会刷新它，
+  // 让"慢但在动"的批次不会误触发停滞）。初值 0 表示停滞检测未启用
+  let planLastProgressAt = 0;
   const jsonFrom = async (messages, label, mt = maxOut, opts = {}) => {
     const maxAttempts = Number(opts.maxAttempts) > 0 ? opts.maxAttempts : 5;
     const cap = Number(opts.cap) > 0 ? opts.cap : maxOut;
@@ -3963,6 +3966,7 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
         : messages;
       try {
         lastText = await streamCollect(useMessages, attempt === 1 ? label : `${label}（重试 ${attempt}，${truncated ? '已要求压缩篇幅' : '已强化格式要求'}）`, mt);
+        if (planLastProgressAt) planLastProgressAt = Date.now(); // 流式取回成功即网关存活，刷新停滞锚点
       } catch (e) {
         if (e.name === 'AbortError') {
           // 超时 AbortError 可能来自流式空闲超时（非用户主动中止），尝试非流式降级
@@ -4060,9 +4064,16 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
 
   try {
     // 整体超时保护：防止极端情况下（慢模型/反复重试）无限拉长。到点后章节用占位补齐、细纲跳过剩余，保证方案完整收尾
-    const PLAN_DEADLINE_MS = 120 * 60 * 1000; // 120 分钟
+    // v1.4.115 修复"1500 章只规划到 200 多章就完毕"：旧的固定 120 分钟对超长篇必然不够
+    // （1500 章 ≈ 50 批 × 每批 2-3 分钟 ≈ 150 分钟起步，120 分钟到点即占位补齐）。
+    // 基线 120 分钟 + 超出 200 章的部分每章追加 0.5 分钟，上限 10 小时；另有 30 分钟无进展停滞检测（网关挂死场景），
+    // 健康的慢生成不会误杀，只有真挂死才提前占位收尾。
+    const PLAN_DEADLINE_MS = Math.min(120 * 60 * 1000 + Math.max(0, target - 200) * 30 * 1000, 600 * 60 * 1000);
+    const PLAN_STALL_MS = 30 * 60 * 1000;
     const planDeadline = Date.now() + PLAN_DEADLINE_MS;
+    planLastProgressAt = Date.now();
     const isPlanOverdue = () => Date.now() > planDeadline;
+    const isPlanStalled = () => planLastProgressAt > 0 && Date.now() - planLastProgressAt > PLAN_STALL_MS;
     planDeadlineTs = planDeadline;
     planHeartbeatFn = () => heartbeatJob(job.id);
     const estimatedBatches = Math.ceil(target / 30);
@@ -4318,6 +4329,12 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
           send({ type: 'status', message: `方案生成已到整体时限，剩余章节（第 ${start}-${target} 章）已用占位补齐，生成完成后可手动完善。` });
           break;
         }
+        if (isPlanStalled()) {
+          const remaining = generateFallbackChapters(start, target, brief);
+          allChapters.push(...remaining);
+          send({ type: 'status', message: `方案生成已连续 30 分钟无进展，剩余章节（第 ${start}-${target} 章）已用占位补齐，生成完成后可手动完善。` });
+          break;
+        }
         const batchEnd = Math.min(target, start + PLAN_BATCH - 1);
         const batchSize = batchEnd - start + 1;
 
@@ -4342,6 +4359,7 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
         } else {
           consecutiveFallbacks = 0; // 成功则重置
           allChapters.push(...got);
+          planLastProgressAt = Date.now(); // 批次成功即视为有进展，重置停滞计时
         }
 
         start = batchEnd + 1;
