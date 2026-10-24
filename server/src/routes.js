@@ -63,7 +63,7 @@ import {
   IDEAS_SYSTEM, IDEAS_SUGGESTIONS_SYSTEM, IDEAS_QUALITY_REVIEW_SYSTEM,
   buildNovelContext, buildChapterSystem, buildPolishSystem,
   buildBorrowedNamesBlock, buildPlanScaleBlock,
-  buildChapterTypeBlock, JUNCTION_CHECK_SYSTEM, JUNCTION_REWRITE_SYSTEM, WORLD_CONFLICT_CHECK_SYSTEM,
+  buildChapterTypeBlock, JUNCTION_CHECK_SYSTEM, JUNCTION_REWRITE_SYSTEM, TAIL_REWRITE_SYSTEM, OPENING_REWRITE_SYSTEM, WORLD_CONFLICT_CHECK_SYSTEM,
   buildPolishWithIssues, buildPlotFixSystem, buildElevateSystem, extractJson, extractArray, buildReviseSystem,
 getGenreGuide, getGenreGuides, buildPlanGenreConformity,
   detectIdeaCarrierDrift, hasTrueFantasyTag, buildIdeasEngineBlock,
@@ -6885,12 +6885,93 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         structureFixes.push(...scanBodyReactionCliche(full));
         structureFixes.push(...scanDoubleSimile(full));
         structureFixes.push(...scanFakePrecision(full));
-        for (const hookIssue of scanEndingHookCliche(full)) {
-          // 章尾是下章门面：模板钩子按硬伤处理，触发重生成
-          problems.push({ desc: hookIssue });
+        // v1.4.116 首尾外科手术：章尾模板/开局模板是 AI 味最重的指纹，但整章重生成会把
+        // 已达标的中后段一起洗回模型默认文风（叠加整章改写越多，AI 味越重）。前面硬伤全过
+        // （problems 为空）且还有改写预算时，先做定向重写（只换章尾/开头 2-3 段），
+        // 复检干净就地放行；失败或没做手术才按原逻辑升级为整章重生成硬伤。
+        const tailIssues = scanEndingHookCliche(full);
+        const openIssues = scanOpeningCliche(full);
+        let tailFixed = false, openFixed = false;
+        if (problems.length === 0 && full.length > 1500 && llmRewriteBudget > 0 && (tailIssues.length || openIssues.length)) {
+          if (tailIssues.length) {
+            try {
+              // 章尾切片：从末尾向前取段，累计 ≥ 350 字或满 3 段为止
+              const paras = full.split('\n');
+              let acc = 0, cutFrom = paras.length;
+              for (let pi = paras.length - 1; pi >= 0; pi--) {
+                acc += paras[pi].length;
+                if (acc >= 350 || paras.length - pi >= 3) { cutFrom = pi; break; }
+              }
+              const headText = paras.slice(0, cutFrom).join('\n');
+              const oldTail = paras.slice(cutFrom).join('\n');
+              if (oldTail.trim().length >= 120 && headText.trim().length >= 800) {
+                send({ type: 'status', message: `章尾撞 AI 模板收尾（${tailIssues[0].slice(0, 36)}…），正在定向重写章尾…` });
+                const trRes = await chat({
+                  config,
+                  task: 'writing',
+                  messages: [
+                    { role: 'system', content: TAIL_REWRITE_SYSTEM },
+                    { role: 'user', content: `【本章正文（节选，用于文风对齐；结尾已省略）】\n…${headText.slice(-600)}\n\n【原章尾（剧情功能须保留，收束方式重写）】\n${oldTail}\n\n【检测意见】${tailIssues[0]}` }
+                  ],
+                  maxTokens: 1500
+                });
+                const newTail = (trRes.content || '').trim().replace(/^第[一二三四五六七八九十百千\d]+章[^\n]*\n?/, '');
+                const cand = headText + '\n' + newTail;
+                if (newTail && newTail.length >= 100 && newTail.length <= oldTail.length * 2 + 400 && !scanEndingHookCliche(cand).length) {
+                  full = cand;
+                  tailFixed = true;
+                  send({ type: 'status', message: '章尾已重写为具体动作/新信息收束，模板收尾清除' });
+                } else {
+                  send({ type: 'status', message: '章尾重写未通过复检，保留原版走整章重生成' });
+                }
+                llmRewriteBudget -= 1;
+              }
+            } catch { /* 章尾手术失败不阻塞，走整章重生成 */ }
+          }
+          if (openIssues.length && llmRewriteBudget > 0) {
+            try {
+              // 开头切片：原开头累计超过 400 字的第一个段落边界
+              const paras = full.split('\n');
+              let acc = 0, cut = -1;
+              for (let pi = 0; pi < paras.length; pi++) { acc += paras[pi].length; if (acc >= 400) { cut = pi; break; } }
+              if (cut < 0) cut = Math.min(2, paras.length - 1);
+              const rest = paras.slice(cut + 1).join('\n');
+              const oldHead = paras.slice(0, cut + 1).join('\n');
+              if (rest.trim().length >= 600) {
+                send({ type: 'status', message: `开局撞 AI 模板（${openIssues[0].slice(0, 30)}…），正在定向重写开头…` });
+                const orRes = await chat({
+                  config,
+                  task: 'writing',
+                  messages: [
+                    { role: 'system', content: OPENING_REWRITE_SYSTEM },
+                    { role: 'user', content: `【本章原开头（剧情功能须保留，接入方式重写）】\n${oldHead.slice(0, 900)}\n\n【检测意见】${openIssues[0]}\n\n【原开头的后续内容（你重写的段落结尾必须能自然接上这一句）】\n${rest.slice(0, 200)}` }
+                  ],
+                  maxTokens: 1500
+                });
+                const newHead = (orRes.content || '').trim().replace(/^第[一二三四五六七八九十百千\d]+章[^\n]*\n?/, '');
+                const cand = newHead + (rest ? '\n' + rest : '');
+                if (newHead && newHead.length >= 150 && newHead.length <= 1600 && !scanOpeningCliche(cand).length) {
+                  full = cand;
+                  openFixed = true;
+                  send({ type: 'status', message: '开头已重写为事件中途切入，模板开局清除' });
+                } else {
+                  send({ type: 'status', message: '开头重写未通过复检，保留原版走整章重生成' });
+                }
+                llmRewriteBudget -= 1;
+              }
+            } catch { /* 开头手术失败不阻塞 */ }
+          }
         }
-        for (const openIssue of scanOpeningCliche(full)) {
-          problems.push({ desc: openIssue });
+        if (!tailFixed) {
+          for (const hookIssue of tailIssues) {
+            // 章尾是下章门面：手术失败时按硬伤处理，触发整章重生成
+            problems.push({ desc: hookIssue });
+          }
+        }
+        if (!openFixed) {
+          for (const openIssue of openIssues) {
+            problems.push({ desc: openIssue });
+          }
         }
         for (const premIssue of scanPremiseDrift(existing?.summary || '', full)) {
           problems.push({ desc: `概要设定缺失：${premIssue}` });

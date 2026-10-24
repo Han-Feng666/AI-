@@ -161,7 +161,8 @@ test('v115: InspirationGenerator 建书时并入种子原文', () => {
 
 // ===== 7. 版本号 =====
 
-test('v115: 版本号已升至 1.4.115', () => {
+test('v115: 版本号已升至 1.4.115 或更高', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '../package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.4.115');
+  const [a, b, c] = String(pkg.version || '').split('.').map(Number);
+  assert.ok(a > 1 || b > 4 || c >= 115, `版本 ${pkg.version} 应不低于 1.4.115`);
 });
