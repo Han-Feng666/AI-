@@ -1461,3 +1461,14 @@ Entries discovered by the Agent during task execution should follow this format:
   - buildChapterSystem/buildPolishSystem/buildReviseSystem 风格注入必须对齐：v1.4.115 前 buildChapterSystem 不处理 opts.styleDNA/styleSnippets 且 styles 参数从未使用——首稿链路风格库注入整体失效而润色链路正常，表现为"勾了风格库正文照样 AI 味浓"。改 system prompt 构建器时三个都要看。
   - explore/general 子任务 token 额度耗尽（Payment Required）时：改用 bash/read/grep 自查，routes.js 大文件用 sed -n 分段读 + grep -n 定位，不再依赖子代理。
   - 三处 package.json（server/web/desktop）版本号需同步升级；补丁基线取上一个交付 commit（本次 2e1c44e），产物 update-1.4.115.patch.json 27 文件 3.1MB。
+
+[Project Knowledge Summary]
+- Date: 2026-10-24
+- Context: Discovered by Agent while做 AI 味源头治理 (v1.4.116)
+- Category: Troubleshooting & Debugging / Build Methods
+- Instructions:
+  - AI 味治理杠杆排序：few-shot 改写对照（同剧情 AI 腔 vs 人味并置）> 生成后定向手术 > 抽象规则堆叠。检测器已 70+ 个，继续加检测器边际收益递减；改提示词时加"对照示范"比加规则有效。
+  - 整章重生成是 AI 味放大器：每轮整章 LLM 改写都会把文字向模型默认文风收敛（llmRewriteBudget=5 硬顶的原因）。章尾模板/开局模板这类"指纹在头尾"的问题，先走定向重写（TAIL_REWRITE_SYSTEM/OPENING_REWRITE_SYSTEM，只换 2-3 段并复检），失败才升级整章重生成；手术扣同一 llmRewriteBudget 池。
+  - enforceSysBudget 截断方向：从尾部硬切（参考范文/角色语音/小说宪法三块优先剥离），要保活的指令块放 ANTI_AI_STYLE/CHAPTER_SYSTEM 基座内或 system 前段，严禁放 system 最尾。
+  - 检测器测试样本长度坑：scanOpeningCliche 前 450 字且 ≥150 字才生效、scanChapterEndHook 要求 ≥1200 字——测试样本必须先满足长度阈值再验证判定（repeat 次数按 35 字/句估算）。
+  - 版本号回归断言写向后兼容（≥ 期望版本），否则每次升版都会打破上一个版本的测试文件。
