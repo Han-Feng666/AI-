@@ -1449,3 +1449,15 @@ Entries discovered by the Agent during task execution should follow this format:
   - 测试 fetchImpl 桩可能没有 headers 字段：读 res.headers?.get?.(...) 防御（booksource_api/rule 测试曾因此挂）。
   - 前端草稿防抖模式：定时器回调里用的 key/content 必须在输入时捕获进闭包；切章用 flush:'sync' watcher 同步落盘旧章键（ChapterArea.vue pendingDraft 模式）。
   - smoke 端口沿用教训：每次换新端口（39997/39998...），先 curl /api/health 确认新实例。
+
+[Project Knowledge Summary]
+- Date: 2026-10-24
+- Context: Discovered by Agent while修复用户实测报告的 4 个 bug（v1.4.115：想法约束/双女主/超长篇方案/知识库勾选/AI 味）
+- Category: Troubleshooting & Debugging / Workflow & Collaboration
+- Instructions:
+  - 灵感约束保真链路：创意卡片是 LLM 结构化输出，formatIdeaAsConcept 只序列化固定字段——用户写在种子原文里的自由约束（"不要叛徒""双女主"）结构化时可能被丢。建书时前端并入种子原文块（InspirationGenerator seedSuffix），服务端 buildConceptFidelityRule 用 extractHardConstraints 做通用禁止/必须措辞句抽取（编号重述+废稿红线声明）。新增结构化字段时同步审视这条链路。
+  - 方案生成 deadline 按章节数扩容：PLAN_DEADLINE_MS = min(120min + max(0, target-200)×0.5min, 600min)；固定时限对超长篇必然"规划到一半占位补齐却提示完毕"。停滞检测用 planLastProgressAt（jsonFrom 每次流式取回刷新，声明必须在 jsonFrom 同级作用域——jsonFrom 定义在 try 块外，try 内声明的变量它看不见）。
+  - SetupPanel 自动保存 watch 数组陷阱：新增草稿字段必须同时加进 watch 数组，否则改动从不落库，novel 刷新后视觉回滚（v1.4.115 knowledgeIds/lengthClass 即此坑）。生成类动作（startPlan）里对关键字段做生成前强制落库兜底。
+  - buildChapterSystem/buildPolishSystem/buildReviseSystem 风格注入必须对齐：v1.4.115 前 buildChapterSystem 不处理 opts.styleDNA/styleSnippets 且 styles 参数从未使用——首稿链路风格库注入整体失效而润色链路正常，表现为"勾了风格库正文照样 AI 味浓"。改 system prompt 构建器时三个都要看。
+  - explore/general 子任务 token 额度耗尽（Payment Required）时：改用 bash/read/grep 自查，routes.js 大文件用 sed -n 分段读 + grep -n 定位，不再依赖子代理。
+  - 三处 package.json（server/web/desktop）版本号需同步升级；补丁基线取上一个交付 commit（本次 2e1c44e），产物 update-1.4.115.patch.json 27 文件 3.1MB。
