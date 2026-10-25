@@ -6150,6 +6150,37 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
 请按上述问题整体重写本章：修正这些错误，其余内容保持人类写作风格，剧情与人设不变。禁止再使用"像/仿佛/如同/好似"等明喻句式，禁止连续3个以上超短句，禁止同词近距离重复。`;
     };
 
+    // v1.4.117 章尾定向手术助手：只重写章尾最后 2-3 段（累计 ≥350 字），其余正文原样保留。
+    // 供两处调用：章尾钩子模板（scanEndingHookCliche）与章尾无钩子（scanChapterEndHook）。
+    // 返回新全文或 null（切片不满足/模型产物不可用/复检未过）。调用方负责扣 llmRewriteBudget 与状态消息。
+    // recheck：复检函数，通过（返回 falsy）才采纳产物——模板收尾场景传 scanEndingHookCliche，
+    // 无钩子场景传 scanChapterEndHook。
+    const tailSurgery = async (text, reason, recheck) => {
+      const paras = text.split('\n');
+      let acc = 0, cutFrom = paras.length;
+      for (let pi = paras.length - 1; pi >= 0; pi--) {
+        acc += paras[pi].length;
+        if (acc >= 350 || paras.length - pi >= 3) { cutFrom = pi; break; }
+      }
+      const headText = paras.slice(0, cutFrom).join('\n');
+      const oldTail = paras.slice(cutFrom).join('\n');
+      if (oldTail.trim().length < 120 || headText.trim().length < 800) return null;
+      const trRes = await chat({
+        config,
+        task: 'writing',
+        messages: [
+          { role: 'system', content: TAIL_REWRITE_SYSTEM },
+          { role: 'user', content: `【本章正文（节选，用于文风对齐；结尾已省略）】\n…${headText.slice(-600)}\n\n【原章尾（剧情功能须保留，收束方式重写）】\n${oldTail}\n\n【检测意见】${reason}` }
+        ],
+        maxTokens: 1500
+      });
+      const newTail = (trRes.content || '').trim().replace(/^第[一二三四五六七八九十百千\d]+章[^\n]*\n?/, '');
+      if (!newTail || newTail.length < 100 || newTail.length > oldTail.length * 2 + 400) return null;
+      const cand = headText + '\n' + newTail;
+      if (recheck && recheck(cand)) return null;
+      return cand;
+    };
+
     // 章节链路总 deadline：整章重生成(1+3版)×续写(6轮)×网络重试(3次)的乘法在病态
     // 网关下可让任务停留 running 数小时。45 分钟后停止新一轮尝试，用已生成内容收尾
     const chapterStartTs = Date.now();
@@ -6786,7 +6817,27 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         if (rhythmIssue) structureFixes.push(rhythmIssue);
         const hookIssue2 = scanChapterEndHook(full);
         chapterHookOk = hookIssue2 == null;
-        if (hookIssue2) structureFixes.push(hookIssue2);
+        if (hookIssue2) {
+          // v1.4.117 章尾无钩子也走定向手术：整章润色代价高且会洗掉已达标正文，
+          // 只重写章尾 2-3 段补一个具体钩子；手术失败才降级为润色指令（structureFixes）
+          if (problems.length === 0 && full.length > 1500 && llmRewriteBudget > 0) {
+            try {
+              send({ type: 'status', message: '章尾以平静收束结束、缺少钩子，正在定向重写章尾…' });
+              const cand = await tailSurgery(full, hookIssue2, scanChapterEndHook);
+              if (cand) {
+                full = cand;
+                chapterHookOk = true;
+                send({ type: 'status', message: '章尾已补上具体钩子（未完成动作/新信息收束）' });
+              } else {
+                send({ type: 'status', message: '章尾钩子重写未通过复检，将随润色轮再修' });
+                structureFixes.push(hookIssue2);
+              }
+              llmRewriteBudget -= 1;
+            } catch { /* 章尾手术失败不阻塞 */ }
+          } else {
+            structureFixes.push(hookIssue2);
+          }
+        }
 
         // 5a2) 硬逻辑矛盾（免费正则，模型无关）：
         //      时间倒置（先"凌晨三点"后"凌晨两点四十七分"且无回溯标记）→ 触发重生成；
@@ -6895,37 +6946,16 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         if (problems.length === 0 && full.length > 1500 && llmRewriteBudget > 0 && (tailIssues.length || openIssues.length)) {
           if (tailIssues.length) {
             try {
-              // 章尾切片：从末尾向前取段，累计 ≥ 350 字或满 3 段为止
-              const paras = full.split('\n');
-              let acc = 0, cutFrom = paras.length;
-              for (let pi = paras.length - 1; pi >= 0; pi--) {
-                acc += paras[pi].length;
-                if (acc >= 350 || paras.length - pi >= 3) { cutFrom = pi; break; }
+              send({ type: 'status', message: `章尾撞 AI 模板收尾（${tailIssues[0].slice(0, 36)}…），正在定向重写章尾…` });
+              const cand = await tailSurgery(full, tailIssues[0], scanEndingHookCliche);
+              if (cand) {
+                full = cand;
+                tailFixed = true;
+                send({ type: 'status', message: '章尾已重写为具体动作/新信息收束，模板收尾清除' });
+              } else {
+                send({ type: 'status', message: '章尾重写未通过复检，保留原版走整章重生成' });
               }
-              const headText = paras.slice(0, cutFrom).join('\n');
-              const oldTail = paras.slice(cutFrom).join('\n');
-              if (oldTail.trim().length >= 120 && headText.trim().length >= 800) {
-                send({ type: 'status', message: `章尾撞 AI 模板收尾（${tailIssues[0].slice(0, 36)}…），正在定向重写章尾…` });
-                const trRes = await chat({
-                  config,
-                  task: 'writing',
-                  messages: [
-                    { role: 'system', content: TAIL_REWRITE_SYSTEM },
-                    { role: 'user', content: `【本章正文（节选，用于文风对齐；结尾已省略）】\n…${headText.slice(-600)}\n\n【原章尾（剧情功能须保留，收束方式重写）】\n${oldTail}\n\n【检测意见】${tailIssues[0]}` }
-                  ],
-                  maxTokens: 1500
-                });
-                const newTail = (trRes.content || '').trim().replace(/^第[一二三四五六七八九十百千\d]+章[^\n]*\n?/, '');
-                const cand = headText + '\n' + newTail;
-                if (newTail && newTail.length >= 100 && newTail.length <= oldTail.length * 2 + 400 && !scanEndingHookCliche(cand).length) {
-                  full = cand;
-                  tailFixed = true;
-                  send({ type: 'status', message: '章尾已重写为具体动作/新信息收束，模板收尾清除' });
-                } else {
-                  send({ type: 'status', message: '章尾重写未通过复检，保留原版走整章重生成' });
-                }
-                llmRewriteBudget -= 1;
-              }
+              llmRewriteBudget -= 1;
             } catch { /* 章尾手术失败不阻塞，走整章重生成 */ }
           }
           if (openIssues.length && llmRewriteBudget > 0) {

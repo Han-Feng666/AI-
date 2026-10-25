@@ -32,9 +32,11 @@ test('v116: ANTI_AI_STYLE 含改写对照示范（AI 腔 vs 人味）', () => {
   const m = promptsSrc.match(/export const ANTI_AI_STYLE = `[\s\S]*?`;/);
   assert.ok(m, 'prompts.js 应包含 ANTI_AI_STYLE');
   const body = m[0];
-  assert.ok(body.includes('【改写对照示范'), '应含改写对照示范块');
-  assert.ok(body.includes('AI 腔：') && body.includes('人味：'), '应含前后对照标记');
-  assert.ok((body.match(/AI 腔：/g) || []).length >= 3, '至少 3 组对照示例');
+  // v1.4.117 对照示范提取为 STYLE_EXEMPLARS 后由 ANTI_AI_STYLE 插值引用
+  assert.ok(body.includes('${STYLE_EXEMPLARS}') || body.includes('【改写对照示范'), '应引用或内含改写对照示范');
+  assert.ok(promptsSrc.includes('【改写对照示范'), '应存在改写对照示范块');
+  assert.ok(promptsSrc.includes('AI 腔：') && promptsSrc.includes('人味：'), '应含前后对照标记');
+  assert.ok((promptsSrc.match(/AI 腔：/g) || []).length >= 3, '至少 3 组对照示例');
 });
 
 test('v116: ANTI_AI_STYLE 含落笔前自查清单', () => {
@@ -75,7 +77,8 @@ test('v116: 质量门先做定向重写再做整章重生成判定', () => {
 });
 
 test('v116: 手术后复检干净才放行，失败升级硬伤', () => {
-  assert.ok(routesSrc.includes('!scanEndingHookCliche(cand).length'), '章尾重写产物应复检');
+  // v1.4.117 复检逻辑提取进 tailSurgery（recheck 参数）
+  assert.ok(routesSrc.includes('recheck && recheck(cand)'), '章尾重写产物应经 recheck 复检');
   assert.ok(routesSrc.includes('!scanOpeningCliche(cand).length'), '开头重写产物应复检');
   assert.ok(routesSrc.includes('if (!tailFixed)'), '手术失败应回退硬伤判定');
   assert.ok(routesSrc.includes('if (!openFixed)'), '开局手术失败应回退硬伤判定');
@@ -115,7 +118,8 @@ test('v116: scanChapterEndHook 无钩子识别仍在', () => {
 
 // ===== 5. 版本号 =====
 
-test('v116: 版本号已升至 1.4.116', () => {
+test('v116: 版本号已升至 1.4.116 或更高', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '../package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.4.116');
+  const [a, b, c] = String(pkg.version || '').split('.').map(Number);
+  assert.ok(a > 1 || b > 4 || c >= 116, `版本 ${pkg.version} 应不低于 1.4.116`);
 });
