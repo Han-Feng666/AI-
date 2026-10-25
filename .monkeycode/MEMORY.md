@@ -1472,3 +1472,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - enforceSysBudget 截断方向：从尾部硬切（参考范文/角色语音/小说宪法三块优先剥离），要保活的指令块放 ANTI_AI_STYLE/CHAPTER_SYSTEM 基座内或 system 前段，严禁放 system 最尾。
   - 检测器测试样本长度坑：scanOpeningCliche 前 450 字且 ≥150 字才生效、scanChapterEndHook 要求 ≥1200 字——测试样本必须先满足长度阈值再验证判定（repeat 次数按 35 字/句估算）。
   - 版本号回归断言写向后兼容（≥ 期望版本），否则每次升版都会打破上一个版本的测试文件。
+
+[Project Knowledge Summary]
+- Date: 2026-10-24
+- Context: Discovered by Agent while做 AI 味全链路同源教学 (v1.4.117)
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 风格教学材料必须三链路同源：STYLE_EXEMPLARS（AI 腔 vs 人味 few-shot 对照）被 CHAPTER_SYSTEM（首稿，经 ANTI_AI_STYLE 插值）、buildPolishSystem（润色）、buildReviseSystem（按要求修改）共同引用。新增改写类链路时必须检查是否注入了 STYLE_EXEMPLARS，否则该链路会按自己的"自然文风"理解漂移。
+  - 章尾问题两类都走 tailSurgery 助手：scanEndingHookCliche（模板收尾）与 scanChapterEndHook（无钩子）共用 tailSurgery(text, reason, recheck)，recheck 传各自检测函数复检；手术扣 llmRewriteBudget 与衔接/开局手术同池；无预算时无钩子降级 structureFixes、模板收尾升级整章重生成硬伤。
+  - 运行时断言陷阱：模板字符串插值（${X}）在 import 后的常量里已被求值，断言"插值存在"必须读源码文本（promptsSrc）而非运行时值。
+  - 版本号回归断言一律写向后兼容（≥ 期望版本），避免每次升版打破上一版测试。
