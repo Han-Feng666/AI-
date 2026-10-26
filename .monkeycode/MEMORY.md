@@ -1482,3 +1482,14 @@ Entries discovered by the Agent during task execution should follow this format:
   - 章尾问题两类都走 tailSurgery 助手：scanEndingHookCliche（模板收尾）与 scanChapterEndHook（无钩子）共用 tailSurgery(text, reason, recheck)，recheck 传各自检测函数复检；手术扣 llmRewriteBudget 与衔接/开局手术同池；无预算时无钩子降级 structureFixes、模板收尾升级整章重生成硬伤。
   - 运行时断言陷阱：模板字符串插值（${X}）在 import 后的常量里已被求值，断言"插值存在"必须读源码文本（promptsSrc）而非运行时值。
   - 版本号回归断言一律写向后兼容（≥ 期望版本），避免每次升版打破上一版测试。
+
+[Project Knowledge Summary]
+- Date: 2026-10-26
+- Context: Discovered by Agent while修复用户实测的正文缺逻辑与唤醒模板漏网 (v1.4.118)
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 质量门结构扫描全貌（routes.js 生成循环）：AI 味正则+LLM 深检 → 可读性 → checkPlotConsistency（章内 31 维）→ checkMemoryConsistency（idx≥2）→ 行为逻辑/概念忠实度正则 → 5a/5b 结构扫描（含首尾手术，仅 problems 为空时手术否则进 problems）→ 章间衔接 → break/重生成/耗尽分流。改门控时先 grep "if (problems.length === 0) break" 定位循环出口再动手。
+  - 逻辑类问题分流原则：整章重生成对逻辑洞是掷硬币（新版本换一批逻辑洞），定向修复 iteratePlotFix 才有效。LOGIC_PROBLEM_RE 公共常量（剧情逻辑/记忆库/行为逻辑/因果/时间线/空间/动机/称呼与身份/设定漂移）两处分流共用；纯逻辑问题 attempt>=1 提前转定向，避免烧掉 3 轮盲重生成与共享预算。
+  - 逻辑预防的杠杆在动笔前：SCENE_LOGIC_PRECHECK 四清单（在场人物/时刻推进/对话目的/因果链表）随首稿 system 注入，因果三问（前因有铺垫/行为有动机/后果有可见变化）比事后检测省 token 且命中率高。
+  - 检测正则扩网三查：句式变体（换唤醒动词规避）、句尾虚词依赖（"的"可有可无）、窗口截断（首句带场景铺垫超 90 字就漏）；scanOpeningCliche head 已扩到 150。
+  - make-patch 的 fromVersion 字段记录的是产物构建 commit（HEAD），--from 只控制文件 diff 基线，两者语义不同均正常。
