@@ -239,6 +239,11 @@ const AI_SCORE_PASS_DEFAULT = 10; // 达标阈值：该分以下视为合格的�
 const AI_MAX_ROUNDS = 6;  // 质量门最多迭代轮数（增加）
 const MAX_AUTO_REGENERATE = 3; // 整章重生成最多额外重试次数（共生成 1+3=4 版）
 
+// 逻辑类问题特征（v1.4.118）：剧情一致性/记忆矛盾/行为逻辑/因果时间线等——
+// 这类问题整章重生成是掷硬币（新版本可能换一批逻辑洞），定向修复（iteratePlotFix）
+// 才是正解；两处分流（重试循环提前转定向、重试耗尽后分流）必须共用同一判定。
+const LOGIC_PROBLEM_RE = /剧情逻辑|记忆库|行为逻辑|因果|时间线|空间|动机|称呼与身份|设定漂移/;
+
 // 内存监控：在内存接近上限时触发 GC（如果可用）
 function checkMemoryPressure() {
   if (global.gc) {
@@ -7094,13 +7099,17 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
       lastProblems = problems;
       if (problems.length === 0) break; // 全部通过
 
-      if (attempt < MAX_AUTO_REGENERATE) continue; // 整章重新生成
+      // v1.4.118：纯逻辑类问题不做连续盲重生成——重生成是掷硬币，第一版定向修复
+      // 能保住已通过的文风/衔接只补因果洞。attempt>=1（已盲重生成过一版）且问题全部
+      // 属于逻辑类时，提前落到底部的 iteratePlotFix 定向修复路径。
+      const logicOnlyProblems = problems.every((p) => LOGIC_PROBLEM_RE.test(String(p.desc)));
+      if (attempt < MAX_AUTO_REGENERATE && !(logicOnlyProblems && attempt >= 1)) continue; // 整章重新生成
 
-      // 已达重试上限：先按问题类型分流——剧情逻辑问题走定向逻辑修复（iteratePlotFix），
-      // 其余走定向润色，而不是直接保存未修复版本。
-      send({ type: 'status', message: `自动重试 ${MAX_AUTO_REGENERATE} 次仍有 ${problems.length} 处问题，正在定向修复…` });
-      // 剧情逻辑/记忆矛盾类问题：通用润色修不了因果链，必须走专用修复循环（带复检，最多 2 轮）
-      const logicProblems = problems.filter((p) => /剧情逻辑|记忆库|因果|时间线|空间|动机|称呼与身份|设定漂移/.test(String(p.desc)));
+      // 已达重试上限（或逻辑类问题提前转入）：先按问题类型分流——剧情逻辑问题走定向
+      // 逻辑修复（iteratePlotFix），其余走定向润色，而不是直接保存未修复版本。
+      send({ type: 'status', message: attempt < MAX_AUTO_REGENERATE ? '逻辑类问题转入定向修复（避免盲重生成引入新问题）…' : `自动重试 ${MAX_AUTO_REGENERATE} 次仍有 ${problems.length} 处问题，正在定向修复…` });
+      // 剧情逻辑/记忆矛盾/行为逻辑类问题：通用润色修不了因果链，必须走专用修复循环（带复检，最多 2 轮）
+      const logicProblems = problems.filter((p) => LOGIC_PROBLEM_RE.test(String(p.desc)));
       if (logicProblems.length && llmRewriteBudget > 0) {
         try {
           const plotFixed = await iteratePlotFix(
