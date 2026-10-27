@@ -67,5 +67,6 @@ test('v117: 无钩子手术失败降级为润色指令', () => {
 
 test('v117: 版本号已升至 1.4.117', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '../package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.4.117');
+  const cmp = (a, b) => a.split('.').map(Number).reduce((acc, n, i) => acc || (n - b.split('.').map(Number)[i]) || 0, 0);
+  assert.ok(cmp(pkg.version, '1.4.117') >= 0, `版本应 ≥ 1.4.117（当前 ${pkg.version}）`);
 });

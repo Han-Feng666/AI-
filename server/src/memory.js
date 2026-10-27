@@ -534,7 +534,7 @@ export async function buildConstitution(novelId, config) {
 // ---------- 剧情一致性校验 ----------
 
 export async function checkPlotConsistency(novelId, chapterIdx, chapterText, config) {
-  const novel = db.prepare('SELECT title, genre, world_view, outline FROM novels WHERE id = ?').get(novelId);
+  const novel = db.prepare('SELECT title, genre, world_view, outline, concept FROM novels WHERE id = ?').get(novelId);
   if (!novel) return { issues: [], overall_consistency: 'consistent' };
   const facts = getActiveFacts(novelId, null, 1500);
   const keyMoments = db.prepare('SELECT content FROM novel_key_moments WHERE novel_id = ? ORDER BY id DESC LIMIT 20').all(novelId);
@@ -551,7 +551,7 @@ export async function checkPlotConsistency(novelId, chapterIdx, chapterText, con
     task: 'analysis',
     messages: [
       { role: 'system', content: PLOT_CONSISTENCY_CHECK_SYSTEM },
-      { role: 'user', content: `【作品】《${novel.title}》${novel.genre}\n【世界观】${novel.world_view || ''}\n\n【角色设定】\n${charBlock || '（暂无）'}\n\n【角色语音档案】\n${voiceBlock || '（暂无）'}\n\n【硬事实库】\n${factBlock || '（暂无）'}\n\n【关键剧情事实】\n${kmBlock || '（暂无）'}\n\n【本章正文（第${chapterIdx}章）】\n${sampleChapterForCheck(String(chapterText))}` }
+      { role: 'user', content: `【作品】《${novel.title}》${novel.genre}\n【世界观】${novel.world_view || ''}\n\n【灵感设定（穿越/重生/金手指判定依据）】\n${String(novel.concept || '').slice(0, 400) || '（暂无）'}\n\n【角色设定】\n${charBlock || '（暂无）'}\n\n【角色语音档案】\n${voiceBlock || '（暂无）'}\n\n【硬事实库】\n${factBlock || '（暂无）'}\n\n【关键剧情事实】\n${kmBlock || '（暂无）'}\n\n【本章正文（第${chapterIdx}章）】\n${sampleChapterForCheck(String(chapterText))}` }
     ],
     maxTokens: 1500
   }).catch(() => null);
