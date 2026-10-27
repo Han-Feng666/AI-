@@ -1493,3 +1493,12 @@ Entries discovered by the Agent during task execution should follow this format:
   - 逻辑预防的杠杆在动笔前：SCENE_LOGIC_PRECHECK 四清单（在场人物/时刻推进/对话目的/因果链表）随首稿 system 注入，因果三问（前因有铺垫/行为有动机/后果有可见变化）比事后检测省 token 且命中率高。
   - 检测正则扩网三查：句式变体（换唤醒动词规避）、句尾虚词依赖（"的"可有可无）、窗口截断（首句带场景铺垫超 90 字就漏）；scanOpeningCliche head 已扩到 150。
   - make-patch 的 fromVersion 字段记录的是产物构建 commit（HEAD），--from 只控制文件 diff 基线，两者语义不同均正常。
+
+[Project Knowledge Summary]
+- Date: 2026-10-26
+- Context: Discovered by Agent while治理穿越者全知事故 (v1.4.119)
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 穿越/重生题材最高频逻辑事故是"主角全知"：第一次到异世界就熟悉地名/方位/物价/人物关系，像土生土长。治理双头：生成侧 SCENE_LOGIC_PRECHECK 清单五【知识边界表】（四类信息获取须有过程：问路/打听/问价/看告示，白名单条件化：前世记忆/原身记忆/系统金手指仅灵感明确写了才有）+ 判官侧 PLOT_CONSISTENCY_CHECK_SYSTEM 维度 32（报 high）。
+  - 判官需要灵感原文做穿越/重生判定：checkPlotConsistency 已注入 novel.concept（400 字截选）——新增"题材条件化"审查维度时，确认判官输入里有判定依据，否则维度形同虚设。
+  - 逐条升级版本号断言陷阱：上一版遗留精确等值断言（assert.equal(version,'1.4.117')）会在下一次升版时破——每轮交付后全量回归要在版本号 bump 之后再跑一次。
