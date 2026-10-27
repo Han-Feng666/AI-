@@ -1502,3 +1502,12 @@ Entries discovered by the Agent during task execution should follow this format:
   - 穿越/重生题材最高频逻辑事故是"主角全知"：第一次到异世界就熟悉地名/方位/物价/人物关系，像土生土长。治理双头：生成侧 SCENE_LOGIC_PRECHECK 清单五【知识边界表】（四类信息获取须有过程：问路/打听/问价/看告示，白名单条件化：前世记忆/原身记忆/系统金手指仅灵感明确写了才有）+ 判官侧 PLOT_CONSISTENCY_CHECK_SYSTEM 维度 32（报 high）。
   - 判官需要灵感原文做穿越/重生判定：checkPlotConsistency 已注入 novel.concept（400 字截选）——新增"题材条件化"审查维度时，确认判官输入里有判定依据，否则维度形同虚设。
   - 逐条升级版本号断言陷阱：上一版遗留精确等值断言（assert.equal(version,'1.4.117')）会在下一次升版时破——每轮交付后全量回归要在版本号 bump 之后再跑一次。
+
+[Project Knowledge Summary]
+- Date: 2026-10-26
+- Context: Discovered by Agent while治理灵感生成器金手指强制代价 (v1.4.120)
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 金手指"强制代价"根因是提示词多链路同时施压：IDEAS_SYSTEM 自检①（代价写反噬/入魔）+ ⑧（要有代价）+ JSON schema 字段描述（金手指及代价）+ buildXuanhuanCanonBlock（代价必须是修炼资源含寿元）四处叠加，模型必然每次编代价。治理时必须 grep "代价"全量排查灵感→方案→正文三层，只改一处会被其余处拉回去。
+  - 金手指设计导向：限制走成长线（等级/次数/冷却/解锁条件/升级资源），代价型（燃烧寿命/失去记忆/献祭情感）是过时模板——用户灵感明确要求才写。评审弱创意重写流可借力：IDEAS_QUALITY_REVIEW_SYSTEM 某维度加降分条款即自动触发定向重写，零新管线。
+  - 提示词"体系要有上限和代价"这类世界构建层措辞与金手指使用代价是两回事，前者保留，后者清除，避免一刀切误伤。
