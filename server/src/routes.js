@@ -2281,7 +2281,10 @@ ${blocks.join('\n\n')}`;
   // 言情向用关系型冲突池（避免主冲突漂到外部事件）；其余用通用冲突池
   const CONFLICT_GENERAL = ['守约与背约（一个必须兑现的承诺或契约）', '身份冒充与被揭穿', '被公开的秘密', '期限逼迫（限期内完成或阻止一件事）', '旧案重启（多年前的恩怨翻起）', '同伴或师长的背叛', '规则漏洞（用体系允许的方式钻空子翻盘）', '守护与牺牲（为保某人某物必须付出代价）', '错认与错过', '稀缺资源的定价权争夺'];
   const CONFLICT_RELATIONAL = ['暗恋被当众拆穿', '重逢却认不出彼此', '身份或处境的悬殊隐瞒', '错过的时机制造遗憾', '双向心动但时机总错开', '旧情与现任的拉扯', '一场关于关系的公开对决', '替对方背下黑锅', '误会到和解的关口', '距离或异地的抉择'];
-  const conflictPool = isRomance ? CONFLICT_RELATIONAL : CONFLICT_GENERAL;
+  // v1.4.121 玄幻/修仙专用冲突池：冲突来自修炼世界的资源/排位/势力博弈，
+  // 严禁"灭门惨案→查案追凶"骨架套进超凡题材（用户实报：玄幻查案没看点）
+  const CONFLICT_FANTASY = ['宗门资源争夺（灵脉/丹药/名额的归属之争）', '大比与排位之争（名次背后是资源与话语权）', '同代天骄压顶（强敌挡在前进路上，绕不开）', '师门/道统之争（新旧路线水火不容）', '势力扩张与卫戍（宗门/家族的地盘攻防）', '功法丹方失传与争夺（残页/配方引各方抢夺）', '宗门倾轧与站队（内斗漩涡把主角卷进去）', '异族/妖兽压境（外患倒逼内合，主角在防线上崛起）', '身世与传承之秘（有人不想让它公开，博弈而非查案）', '规则漏洞（用修炼体系允许的方式钻空子翻盘）'];
+  const conflictPool = isRomance ? CONFLICT_RELATIONAL : (hasTrueFantasyTag(genreList.join(' ')) ? CONFLICT_FANTASY : CONFLICT_GENERAL);
   const conflictSlots = shuffle(conflictPool).slice(0, ideaCount);
   // 第四差异化轴：开场驱动形态（v1.4.82）。实锤——只勾玄幻时，整批都是
   // "亡故长辈留遗物/遗言 → 低阶少年凭能力收集/交付"同一种开局骨架。
@@ -3028,42 +3031,65 @@ ${axisBlock}
     // 质量评审轮（v1.4.104）：灵感硬指标（⑧常理/⑨目标量级/⑩世界观格局）prompt 层
     // 失守时，用挑剔评审员按四维打分兜底。设计原则：评审是增强不是门禁——评审调用
     // 或重写任一步失败都静默回退原列表交付；弱创意只定向重写（不整批重造）。
+    // v1.4.121：确定性反模板预扫（正则零 LLM 成本必跑）——牺牲型代价金手指与
+    // "惨案→查案"骨架靠提示词拉不住（v1.4.120 实证），检测侧硬拦并入弱创意重写。
+    const seedAllowsCost = /代价|寿命|记忆|献祭|折损|牺牲/.test(String((req.body || {}).seed || '') + String(locked.goldenFinger || ''));
+    const COST_ABUSE_RE = new RegExp(['寿元', '阳寿', '燃烧(生命|寿|血|修为)', '折损寿', '以(命|寿)换', '失去(记忆|神智|一段记忆)', '抹去(一段)?记忆', '献祭(情感|灵魂|爱人|寿)', '折损(心智|根基|情感|寿)', '透支(生命|寿)', '减寿|折寿', '(每次|每用|每施展一次)[^。]{0,12}(失忆|忘掉|忘记|折寿|减寿)'].join('|'));
+    const gfBlobOf = (it) => [it?.protagonist?.golden_finger, it?.protagonist2?.golden_finger, it?.core_contrast, ...(Array.isArray(it?.selling_point) ? it.selling_point : [])].join(' ');
+    const CASE_MAIN_RE = /查案|破案|查明(真相|内幕|真凶)|查清(真相|内幕)|追查(真相|凶手|幕后)|寻找(真凶|凶手)|灭门|灭族|满门(被灭|被杀|被屠)|血案/;
+    const mainBlobOf = (it) => [it?.logline, it?.hook, it?.story_engine?.central_question, it?.story_engine?.antagonist, ...(Array.isArray(it?.outline_H5) ? it.outline_H5 : [])].join(' ');
+    const isMysteryGenre = genreList.some((g) => /悬疑|推理|刑侦|侦探|探案/.test(g));
     const reviewAndRewrite = async (list) => {
       if (!Array.isArray(list) || !list.length) return list;
-      if (elapsedMs() > IDEAS_TIME_BUDGET_MS * 0.6) return list; // 生成已耗 6 分钟以上：评审/重写会显著拖长交付，跳过
-      let review = null;
-      try {
-        const r = await chat({
-          config,
-          task: 'planning',
-          messages: [
-            { role: 'system', content: IDEAS_QUALITY_REVIEW_SYSTEM },
-            { role: 'user', content: `评审以下 ${list.length} 个创意：\n${JSON.stringify(list.map((it, i) => ({ index: i, title: it.title, genre: it.genre, core_contrast: it.core_contrast, world_stage: it.world_stage, hook: it.hook, logline: it.logline, story_engine: it.story_engine, selling_point: (Array.isArray(it.selling_point) ? it.selling_point : []).slice(0, 3) })))}` }
-          ],
-          maxTokens: 2000,
-          temperature: 0.2,
-          timeout: 180000,
-          wantsJson: true
-        });
-        review = extractArray(String(r?.content || ''));
-      } catch { return list; }
-      if (!Array.isArray(review) || !review.length) return list;
+      if (elapsedMs() > IDEAS_TIME_BUDGET_MS) return list; // 整体预算耗尽才全跳过（预扫是正则，成本为零）
       const weakIdx = [];
       const reasons = [];
-      for (const rv of review) {
-        const i = Number(rv?.index);
-        if (!Number.isInteger(i) || i < 0 || i >= list.length) continue;
-        const total = Number(rv?.total) || 0;
-        const weak = String(rv?.verdict || '').toLowerCase() === 'weak' || (total > 0 && total <= 24);
-        if (weak) {
+      // 预扫一：牺牲型代价金手指（用户灵感自己要求代价的放行）
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        if (!seedAllowsCost && COST_ABUSE_RE.test(gfBlobOf(it))) {
           weakIdx.push(i);
-          reasons.push(`创意${i + 1}《${String(list[i].title || '').slice(0, 20)}》：${String(rv?.reason || '质量不达标').slice(0, 120)}`);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指写成了"每次使用要付出寿命/记忆/根基"式牺牲型代价——主流网文无此设计，限制必须走成长线（等级/次数/冷却/解锁条件/可再生资源消耗），金手指的每一次使用都不让主角变弱`);
+        } else if (!isMysteryGenre && CASE_MAIN_RE.test(mainBlobOf(it))) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：主线撞"惨案→查案/追凶"懒人骨架——非悬疑题材严禁用调查/追凶推进。改用对抗/争夺/博弈推进：冲突来自具体的对手持续阻挠（资源争夺/大比竞争/势力攻防/立场对撞），悬念来自利害未兑现`);
+        }
+      }
+      // 预扫二：LLM 评审兜底（时间预算允许时），与预扫一并集
+      if (elapsedMs() <= IDEAS_TIME_BUDGET_MS * 0.6) {
+        let review = null;
+        try {
+          const r = await chat({
+            config,
+            task: 'planning',
+            messages: [
+              { role: 'system', content: IDEAS_QUALITY_REVIEW_SYSTEM },
+              { role: 'user', content: `评审以下 ${list.length} 个创意：\n${JSON.stringify(list.map((it, i) => ({ index: i, title: it.title, genre: it.genre, core_contrast: it.core_contrast, world_stage: it.world_stage, hook: it.hook, logline: it.logline, story_engine: it.story_engine, golden_finger: it.protagonist?.golden_finger, selling_point: (Array.isArray(it.selling_point) ? it.selling_point : []).slice(0, 3) })))}` }
+            ],
+            maxTokens: 2000,
+            temperature: 0.2,
+            timeout: 180000,
+            wantsJson: true
+          });
+          review = extractArray(String(r?.content || ''));
+        } catch { review = null; }
+        if (Array.isArray(review) && review.length) {
+          for (const rv of review) {
+            const i = Number(rv?.index);
+            if (!Number.isInteger(i) || i < 0 || i >= list.length || weakIdx.includes(i)) continue;
+            const total = Number(rv?.total) || 0;
+            const weak = String(rv?.verdict || '').toLowerCase() === 'weak' || (total > 0 && total <= 24);
+            if (weak) {
+              weakIdx.push(i);
+              reasons.push(`创意${i + 1}《${String(list[i].title || '').slice(0, 20)}》：${String(rv?.reason || '质量不达标').slice(0, 120)}`);
+            }
+          }
         }
       }
       if (!weakIdx.length) return list;
       send({ type: 'status', message: `质量评审发现 ${weakIdx.length} 个创意不达标，正在定向重写…` });
       const weakList = weakIdx.map((i) => list[i]);
-      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
+      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶骨架），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
       try {
         const out = await runIdeaGen(rewritePrompt);
         const rewritten = extractArray(out);

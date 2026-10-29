@@ -29,7 +29,8 @@ test('v120: IDEAS_SYSTEM 不再强制写金手指代价', () => {
   assert.ok(!body.includes('无代价的优势撑不起长篇冲突'), '⑧条不应再有"无代价的优势撑不起长篇冲突"');
   assert.ok(!body.includes('金手指及代价）'), 'schema 字段不应再要求"金手指及代价"');
   assert.ok(body.includes('限制走成长线'), '应改为"限制走成长线"导向');
-  assert.ok(body.includes('严禁默认写牺牲型代价'), '应明确禁默认牺牲型代价');
+  // v1.4.121：负面词汇枚举已移除（防大象效应），断言演进为正向表述
+  assert.ok(body.includes('每一次使用都让主角保持完整') || body.includes('严禁默认写牺牲型代价'), '应禁默认牺牲型代价');
 });
 
 test('v120: IDEAS_SYSTEM 新增金手指设计风向段（2015-2025 市场实证）', () => {
@@ -38,13 +39,13 @@ test('v120: IDEAS_SYSTEM 新增金手指设计风向段（2015-2025 市场实证
   for (const kw of ['签到打卡', '模拟器', '词条', '属性面板', '随身空间']) {
     assert.ok(body.includes(kw), `风向段应列主流形态 ${kw}`);
   }
-  assert.ok(body.includes('除非用户灵感明确要求'), '应保留用户灵感明确要求时的例外');
+  assert.ok(body.includes('用户灵感明确要求'), '应保留用户灵感明确要求时的例外');
 });
 
 test('v120: schema golden_finger 字段描述改为成长线限制', () => {
   const body = promptsSrc.match(/export const IDEAS_SYSTEM = `([\s\S]*?)`;/)[1];
   assert.ok(body.includes('超凡=金手指及其成长线限制：等级/次数/冷却/解锁条件'), 'golden_finger 字段应写成长线限制');
-  assert.ok(body.includes('严禁默认生命/记忆/寿元类牺牲代价'), '字段描述应点名禁牺牲型代价');
+  assert.ok(!body.includes('金手指及代价）'), '字段不应要求"金手指及代价"');
 });
 
 // ===== 2. buildXuanhuanCanonBlock 去修炼资源代价强制 =====
