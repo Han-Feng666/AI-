@@ -6161,6 +6161,7 @@ ${existing?.hook ? `- 本章结尾钩子：${existing.hook}（全章情节要水
     let finalRounds = [];
     let lastProblems = [];
     let structureFixes = []; // 表达层结构问题（失衡/口癖/复述），注入润色定向修复，不触发整章重生成
+    let rdInfo = null; // 可读性检测结果提升（v1.4.122）：达标提优（质感提升）用它判断"及格但平庸"的章节
     // 质量指标收集（v1.4.106 C2）：对白比例/章尾钩子/衔接校验/重生成次数/耗时，落库到 quality_metrics
     let chapterDialogRatio = 0;
     let chapterHookOk = true;
@@ -6629,6 +6630,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
             rdText = full;
           }
           rd = await runReadability(config, rdText);
+          rdInfo = { average: rd.average, verdict: rd.verdict, issues: rd.issues || [] };
           if (rd.verdict === 'rewrite') {
             const rdIssues = (rd.issues || []).slice(0, 4)
               .map((i) => `[${i.dimension || '可读性'}] ${i.suggestion || i.problem || ''}`)
@@ -7389,8 +7391,24 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
           if (vague.length) elevateIssues.push({ type: '描写空洞', desc: vague[0].word });
           const tagOver = scanDialogueTagOverload(full);
           if (tagOver.length) elevateIssues.push({ type: '对话标签过密', desc: tagOver[0].word });
+          // v1.4.122 可读性驱动提优：正则扫描零命中、但可读性"及格但平庸"（6-7 分，verdict=pass
+          // 所以没触发整章重写）的章节，之前会零提优直接落库。把评审短板注入增强清单。
+          let mediocreDriven = false;
+          if (!elevateIssues.length && rdInfo && rdInfo.verdict === 'pass'
+            && rdInfo.average > 0 && rdInfo.average <= 7) {
+            mediocreDriven = true;
+            for (const i of rdInfo.issues.slice(0, 4)) {
+              const desc = String(i.suggestion || i.problem || '').trim();
+              if (desc) elevateIssues.push({ type: i.dimension || '可读性短板', desc: desc.slice(0, 120) });
+            }
+            if (!elevateIssues.length) {
+              elevateIssues.push({ type: '整体平庸', desc: `可读性评分仅 ${rdInfo.average}/10：通读全章找 1-2 处最平铺直叙的段落，做节奏与感官增强（短句收力/具体物象/对话潜台词）` });
+            }
+          }
           if (elevateIssues.length > 0) {
-            send({ type: 'status', message: `检测到质感提升空间（${elevateIssues.map((i) => i.type).join('、')}），正在做加法增强…` });
+            send({ type: 'status', message: mediocreDriven
+              ? `章节质检通过但可读性平庸（${rdInfo.average}/10），正在做加法增强…`
+              : `检测到质感提升空间（${elevateIssues.map((i) => i.type).join('、')}），正在做加法增强…` });
             const eRes = await chat({
               config,
               task: 'polishing',
@@ -7411,9 +7429,15 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
               maxTokens: Math.max(4000, Math.min(32000, (full.length + 2000) * 2))
             });
             const elevated = (eRes.content || '').trim();
-            if (elevated && elevated.length >= Math.floor(full.length * 0.7)) {
+            // 产物守卫：长度骤降（漏改/截断）或暴涨（注水）均回滚；加法增强不允许正则 AI 味命中变多
+            const lenOk = elevated.length >= Math.floor(full.length * 0.7)
+              && elevated.length <= Math.ceil(full.length * 1.3);
+            const regexOk = lenOk && scanAiPatterns(elevated).length <= scanAiPatterns(full).length;
+            if (lenOk && regexOk) {
               full = elevated;
               send({ type: 'status', message: '质感提升完成' });
+            } else {
+              send({ type: 'status', message: '质感提升产物异常，已保留质检通过版' });
             }
           }
         } catch { /* 质感提升失败不阻塞，保留质检通过版 */ }
