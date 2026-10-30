@@ -1521,3 +1521,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - 提示词拦不住的模板必须检测侧确定性硬拦：弱创意重写管线（reviewAndRewrite）开头加正则预扫——零 LLM 成本、不受时间预算跳过限制、命中直接进定向重写并给可操作原因。正则预扫 > LLM 评审（评审 payload 曾漏 golden_finger 字段导致评审根本看不到金手指问题——给评审加审查维度时必须同步检查 payload 字段）。
   - "惨案→查案"骨架的源头之一是通用冲突池的"旧案重启"槽位：差异化轴候选池必须按题材分轨（玄幻用资源争夺/大比/宗门博弈池），否则槽位本身在喂模板。
   - 灵感层改提示词后，定向重写提示词（rewritePrompt）要同步——重写走的是 userPrompt+重写要求，两边不一致会让重写产物回到老模板。
+
+[Project Knowledge Summary]
+- Date: 2026-10-26
+- Context: Discovered by Agent while做正文质量达标提优 (v1.4.122，用户广泛授权"正文质量更高")
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 正文质量管线在"门全过"后有一道静默缺口：可读性 6-7 分（verdict=pass 不触发重写）+ 正则扫描零命中的章节会零提优直接落库——"及格但平庸"是最常见的交付形态，却没有任何提升环节。达标提优（elevate）的触发条件不能只看正则扫描命中，要加可读性平庸档（pass 且 average≤7）。
+  - elevate（WRITING_ELEVATE_SYSTEM 加法增强）是独立预算不占 llmRewriteBudget，触发前提是"减法层全部完成"（aiClean）——对未达标原稿做加法是先补营养后治病，顺序不能反。
+  - LLM 增强/重写产物落库前必须过确定性守卫：长度上下限（0.7~1.3，防漏改/截断/注水）+ scanAiPatterns 正则命中不反弹（增强引病即回滚）。守卫零成本，比事后 LLM 复检可靠。
+  - 正文检测分工已明确：AI_DETECT_SYSTEM 深检是"AI 味"专属评分器（逻辑条目折进 AI 味分），真正的章内逻辑闸是 checkPlotConsistency 判官——找逻辑治理点时去判官维度，别在深检里加逻辑条目。
