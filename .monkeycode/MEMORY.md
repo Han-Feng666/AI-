@@ -1531,3 +1531,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - elevate（WRITING_ELEVATE_SYSTEM 加法增强）是独立预算不占 llmRewriteBudget，触发前提是"减法层全部完成"（aiClean）——对未达标原稿做加法是先补营养后治病，顺序不能反。
   - LLM 增强/重写产物落库前必须过确定性守卫：长度上下限（0.7~1.3，防漏改/截断/注水）+ scanAiPatterns 正则命中不反弹（增强引病即回滚）。守卫零成本，比事后 LLM 复检可靠。
   - 正文检测分工已明确：AI_DETECT_SYSTEM 深检是"AI 味"专属评分器（逻辑条目折进 AI 味分），真正的章内逻辑闸是 checkPlotConsistency 判官——找逻辑治理点时去判官维度，别在深检里加逻辑条目。
+
+[Project Knowledge Summary]
+- Date: 2026-10-26
+- Context: Discovered by Agent while修复工作台侧边栏面板数据填充 (v1.4.123，用户报告生成方案/正文后面板仍空)
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - "面板空"问题先分清两条建书路径：灵感方案采纳（POST /novels 带 idea）此前只写 novels 表 concept 文本，角色/章节/设定/关系网面板全空；创作方案（applyPlan）链路本身完整（角色/关系/势力/分章/世界观/大纲都落库，seedWorldSettingsFromPlan 同步设定面板）。灵感建书是盲区，修复靠结构化分发：protagonist/protagonist2→characters、outline_H5→planned 章节、world_stage/卖点→world_settings（source=auto）、双主角 relation→relationships。
+  - 方案伏笔台账（foreshadow_ledger）此前只落 plan_extras JSON，伏笔面板要等正文生成后 LLM 恰好提取才有数据——台账是全书欠账清单，方案定了就该入 foreshadowings 表（含 sharedSubstring>=4 去重，防重复采纳/正文提取重复）。
+  - 验证面板数据链路用真实外键链路端到端 SQL（SQLite 启用了 foreign_keys，不能拿不存在的 novel_id 裸测 relationships）+ smoke curl 建书带 idea 后逐面板 GET 验证。
+  - 排查面板数据问题时按"POST 建书 → plan 路由 applyPlan → GET /novels/:id → store loadNovel/switchTo → 面板组件"全链路审，前端 store 刷新逻辑（job 结束 refetch、_commit originId 机制）排查后确认健全。
