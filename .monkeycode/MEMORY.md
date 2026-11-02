@@ -1541,3 +1541,12 @@ Entries discovered by the Agent during task execution should follow this format:
   - 方案伏笔台账（foreshadow_ledger）此前只落 plan_extras JSON，伏笔面板要等正文生成后 LLM 恰好提取才有数据——台账是全书欠账清单，方案定了就该入 foreshadowings 表（含 sharedSubstring>=4 去重，防重复采纳/正文提取重复）。
   - 验证面板数据链路用真实外键链路端到端 SQL（SQLite 启用了 foreign_keys，不能拿不存在的 novel_id 裸测 relationships）+ smoke curl 建书带 idea 后逐面板 GET 验证。
   - 排查面板数据问题时按"POST 建书 → plan 路由 applyPlan → GET /novels/:id → store loadNovel/switchTo → 面板组件"全链路审，前端 store 刷新逻辑（job 结束 refetch、_commit originId 机制）排查后确认健全。
+
+[Project Knowledge Summary]
+- Date: 2026-10-26
+- Context: Discovered by Agent while优化灵感生成器定制建议质量 (v1.4.124，用户报告 AI 建议质量太低)
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 候选建议类提示词里写枚举词表（"从守约背约/身份冒充/……中选取"）会诱发模型直接抄词交付——建议是"背叛""意外卷入"这类 4 字空壳。修复模式：枚举降级为"方向轴"，交付必须是展开句（谁+顶着什么+撞上什么对撞），并给正反对照示例（"写'他顶替的身份是全城通缉的要犯……'，不要写'身份冒充'"）。与 v1.4.121 大象效应同源：词表本身在教模型用词。
+  - 质量兜底放检测侧：分字段最小长度（MIN_LEN）过滤过短候选——提示词拦不住的退化形态用确定性过滤兜住，宁缺毋滥（前端对空候选字段容忍，用户自行输入不受影响）。
+  - 改灵感建议提示词时同步检查金手指风向（v1.4.120 成长线限制，禁牺牲型代价）——多处提示词描述同一概念（金手指/代价）时必须 grep 全量对齐，只改一处会被其余处拉回旧模板。
