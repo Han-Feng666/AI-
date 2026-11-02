@@ -1986,6 +1986,43 @@ router.post('/novels', async (req, res) => {
     'INSERT INTO novels (title, genre, concept, chapter_word_count, target_chapters, style_presets, style_ids, knowledge_corpus_ids, skill_ids, meme_elements, protagonist_name, checked_genres) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
   ).run(title, genreStr, conceptText, chapterWordCount, targetChapters, stylePresetsStr, styleIdsStr, knowledgeIdsStr, skillIdsStr, memeElements, protagonistName, checkedGenres);
   const novel = getNovel(info.lastInsertRowid);
+  // v1.4.123 灵感方案结构化分发：建书即填充侧边栏面板，不再全空
+  // （此前只有 concept 文本进 novels 表，角色/章节/设定/关系网面板要等创作方案生成才有内容）
+  if (ideaObj && typeof ideaObj === 'object') {
+    try {
+      const it = ideaObj;
+      const p = it.protagonist && typeof it.protagonist === 'object' ? it.protagonist : {};
+      const p2 = it.protagonist2 && typeof it.protagonist2 === 'object' ? it.protagonist2 : {};
+      const insChar = db.prepare('INSERT INTO characters (novel_id, name, role_type, personality, background, description, goal, ability) VALUES (?,?,?,?,?,?,?,?)');
+      let mainId = null, secondId = null, relationType = '';
+      if (p.name) {
+        const pDesc = [p.identity && `身份：${p.identity}`, p.golden_finger && `优势：${p.golden_finger}`].filter(Boolean).join('；');
+        const r = insChar.run(novel.id, String(p.name), '主角', String(p.personality || ''), String(p.identity || ''), pDesc, String(it.story_engine?.inner_need || ''), String(p.golden_finger || ''));
+        mainId = r.lastInsertRowid;
+      }
+      if (p2.name) {
+        const p2Desc = [p2.identity && `身份：${p2.identity}`, p2.golden_finger && `能力：${p2.golden_finger}`, p2.relation && `与主角：${p2.relation}`].filter(Boolean).join('；');
+        const r = insChar.run(novel.id, String(p2.name), '主角团', String(p2.personality || ''), String(p2.identity || ''), p2Desc, '', String(p2.golden_finger || ''));
+        secondId = r.lastInsertRowid;
+        const rel = String(p2.relation || '');
+        const relMap = [['爱情', '恋人'], ['姐妹', '姐妹'], ['知己', '知己'], ['搭档', '搭档'], ['亦敌亦友', '亦敌亦友']];
+        relationType = (relMap.find(([k]) => rel.includes(k)) || [])[1] || '搭档';
+      }
+      if (mainId && secondId) {
+        db.prepare('INSERT INTO relationships (novel_id, source_id, target_id, relation_type, description) VALUES (?,?,?,?,?)')
+          .run(novel.id, mainId, secondId, relationType, String(p2.relation || '').trim());
+      }
+      const h5 = Array.isArray(it.outline_H5) ? it.outline_H5.map((s) => String(s || '').trim()).filter(Boolean) : [];
+      const insCh = db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, content, status, source) VALUES (?,?,?,?,?,?,?,?,?,'','planned','')");
+      h5.slice(0, 5).forEach((s, i) => {
+        insCh.run(novel.id, i + 1, `第${i + 1}章`, s, '', '', '', '', 0);
+      });
+      const insSetting = db.prepare("INSERT INTO world_settings (novel_id, category, name, content, source) VALUES (?,?,?,?, 'auto')");
+      if (String(it.world_stage || '').trim()) insSetting.run(novel.id, '世界观', '舞台与势力', String(it.world_stage).trim());
+      const sps = Array.isArray(it.selling_point) ? it.selling_point.map((s) => String(s || '').trim()).filter(Boolean) : [];
+      if (sps.length) insSetting.run(novel.id, '其他', '核心卖点', sps.map((s, i) => `${i + 1}.${s}`).join(' '));
+    } catch { /* 灵感分发失败不阻塞建书 */ }
+  }
   // 创建独立作品文件夹（以小说名命名）
   try {
     await ensureNovelFolder(novel);
@@ -3696,6 +3733,30 @@ async function applyPlan(novel, plan, opts = {}) {
   touchNovel(novel.id);
   // 把方案中的世界观/人物/势力同步到「设定」页，保证设定面板非空
   try { seedWorldSettingsFromPlan(novel.id, plan, { world_view: String(plan?.world_view || '').trim() }); } catch { /* 设定同步失败不影响方案应用 */ }
+  // v1.4.123 伏笔台账入伏笔面板：此前台账只落 plan_extras JSON，伏笔面板要等正文生成
+  // 后 LLM 恰好提取才有数据。台账是全书的欠账清单，方案定了就应可见、可巡检。
+  try {
+    const ledger = Array.isArray(plan?.foreshadow_ledger) ? plan.foreshadow_ledger : [];
+    const openNow = getOpenForeshadowings(novel.id, 200);
+    for (const f of ledger) {
+      if (!f) continue;
+      const item = String(f.item || f.content || '').trim();
+      if (!item) continue;
+      const plant = String(f.plant || '').trim();
+      const payoff = String(f.payoff || '').trim();
+      const way = String(f.payoff_way || '').trim();
+      const content = plant ? `${item}（埋设：${plant}）` : item;
+      const dup = openNow.find((o) => o.content.includes(item) || item.includes(o.content) || sharedSubstring(content, o.content) >= 4);
+      if (dup) continue;
+      const m = plant.match(/第\s*(\d+)\s*章/);
+      const noteBits = [];
+      if (payoff) noteBits.push(`计划回收：${payoff}`);
+      if (way) noteBits.push(`回收方式：${way}`);
+      db.prepare('INSERT INTO foreshadowings (novel_id, content, status, chapter_index, note) VALUES (?,?,?,?,?)')
+        .run(novel.id, content, 'open', m ? Number(m[1]) : 0, noteBits.join('；'));
+      openNow.push({ content });
+    }
+  } catch { /* 伏笔台账落库失败不阻塞 */ }
   const updated = getNovel(novel.id);
   updated.characters = getCharacters(novel.id);
   updated.factions = getFactions(novel.id);
