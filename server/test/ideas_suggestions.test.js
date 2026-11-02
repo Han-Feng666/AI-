@@ -97,14 +97,16 @@ async function collectSSE(url, body) {
   return { status: res.status, events };
 }
 
+// v1.4.124 起：suggestions 提示词要求"具体处境句"并带分字段最小长度兜底，
+// mock 样本同步升级为合格的具体候选（空壳词会被 MIN_LEN 过滤，属预期行为）
 const SUGGEST_JSON = {
   protagonistName: ['林晚', '沈星河', '顾念安', '云慕白'],
-  protagonistIdentity: ['外门杂役弟子', '废弃丹房的药童', '藏书阁抄书人', '掌刑堂见习执事'],
-  protagonistPersonality: ['谨慎盘算', '沉默隐忍', '张扬锋锐', '温和周全'],
-  goldenFinger: ['残缺功法补全', '丹方记忆传承', '器物通晓之能', '气运吞纳'],
-  plotDirection: ['宗门大比登顶之路', '夺回被占祖地的抗争', '经营一方势力扩张', '破解师门旧案沉冤'],
-  coreConflict: ['守约与背约', '身份冒充', '被公开的秘密', '旧案重启'],
-  openingForm: ['当场利害', '意外卷入', '野心求取', '契约交易']
+  protagonistIdentity: ['外门杂役弟子，干最脏的活领最少的灵米', '废弃丹房的药童，偷学炼丹三年', '藏书阁抄书人，暗记功法残篇', '掌刑堂见习执事，专管同门犯戒'],
+  protagonistPersonality: ['谨慎盘算，遇事先算退路再算利益', '沉默隐忍，受气记账三年一报', '张扬锋锐，出手必留三分底牌', '温和周全，笑里藏刀不失分寸'],
+  goldenFinger: ['残缺功法自动补全，每层需找到对应残页才能解锁', '能听见丹炉火候的偏差提示，一天只能听三次', '器物通晓之能，摸过一次就能看出破损来历', '气运吞纳，击败强者吸收其气运但需打坐炼化'],
+  plotDirection: ['从外门杂役一路考进内门核心，每进一层就掀开宗门高层的一桩旧事', '夺回被占祖地的抗争，从村落到县城再到郡城层层反推', '经营一方势力扩张，从三间铺面做到跨州商盟的博弈', '破解师门旧案沉冤，每破一环就挖出师门更深的黑幕'],
+  coreConflict: ['他顶替的身份是全城通缉的要犯，身份揭穿之日就是灭门之时', '承诺替人守秘三十年，秘辛却关系他自己的身世', '他修的功法是偷学的禁术，被正主找上门只有死路一条', '旧案重启把恩师卷进死局，翻案就要扳倒半个宗门'],
+  openingForm: ['灵堂守夜时，死者的手机在棺材里响了', '当铺当掉祖传玉佩，掌柜看到玉佩脸色骤变', '接手兄长留下的店铺，账本最后一页写着自己的死期', '被人从河里捞起来，怀里揣着不属于自己的调令']
 };
 
 describe('POST /ideas/suggestions', () => {
@@ -136,6 +138,27 @@ describe('POST /ideas/suggestions', () => {
   test('缺题材 → 400', async () => {
     const res = await api('POST', '/ideas/suggestions', { genres: [] });
     assert.equal(res.status, 400);
+  });
+
+  test('v1.4.124 质量兜底：空壳词候选被分字段最小长度过滤', async () => {
+    globalThis.__ideaChatImpl = async () => ({ content: JSON.stringify({
+      protagonistName: ['林风', '叶凡'], // 2 字，合法（姓名下限 2）
+      protagonistPersonality: ['谨慎', '沉默隐忍，受气记账三年一报'], // 前者 2 字 <6 应过滤
+      goldenFinger: ['气运吞纳', '残缺功法自动补全，每层需找到对应残页才能解锁'], // 前者 4 字 <10 应过滤
+      plotDirection: ['宗门争锋', '宗门大比登顶之路，每进一层就掀开宗门高层的一桩旧事'], // 前者 4 字 <12 应过滤
+      coreConflict: ['背叛', '承诺替人守秘三十年，秘辛却关系他自己的身世'], // 前者 2 字 <12 应过滤
+      openingForm: ['意外卷入', '灵堂守夜时，死者的手机在棺材里响了'] // 前者 4 字 <10 应过滤
+    }) });
+    const res = await api('POST', '/ideas/suggestions', { genres: ['玄幻'], channel: '男频' });
+    assert.equal(res.status, 200);
+    const s = res.data?.suggestions || {};
+    assert.ok(!s.protagonistPersonality?.includes('谨慎'), '过短性格候选应被过滤');
+    assert.equal(s.protagonistPersonality?.length, 1, '性格候选应剩 1 条');
+    assert.ok(!s.goldenFinger?.includes('气运吞纳'), '过短金手指候选应被过滤');
+    assert.ok(!s.plotDirection?.includes('宗门争锋'), '空壳剧情候选应被过滤');
+    assert.ok(!s.coreConflict?.includes('背叛'), '空壳冲突候选应被过滤');
+    assert.ok(!s.openingForm?.includes('意外卷入'), '空壳开局候选应被过滤');
+    assert.equal(s.protagonistName?.length, 2, '姓名候选不受影响');
   });
 });
 

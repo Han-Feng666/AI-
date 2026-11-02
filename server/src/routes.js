@@ -3347,12 +3347,20 @@ router.post('/ideas/suggestions', async (req, res) => {
     }
     if (!parsed || typeof parsed !== 'object') return res.json({ suggestions: {} });
     const KEYS = ['protagonistName', 'protagonistIdentity', 'protagonistPersonality', 'goldenFinger', 'plotDirection', 'coreConflict', 'openingForm'];
+    // v1.4.124 质量兜底：分字段最小长度过滤。提示词要求"具体处境句"，但模型
+    // 仍可能退回"背叛""宗门争锋"这类空壳词——低于下限的候选直接丢弃（宁缺毋滥，
+    // 前端对空候选字段容忍，用户自行输入不受影响）
+    const MIN_LEN = {
+      protagonistName: 2, protagonistIdentity: 6, protagonistPersonality: 6,
+      goldenFinger: 10, plotDirection: 12, coreConflict: 12, openingForm: 10
+    };
     const suggestions = {};
     for (const k of KEYS) {
       const v = parsed[k];
+      const minLen = MIN_LEN[k] || 2;
       if (Array.isArray(v)) {
-        suggestions[k] = v.map((x) => String(x).trim()).filter((x) => x && x.length <= 80).slice(0, 4);
-      } else if (typeof v === 'string' && String(v).trim()) {
+        suggestions[k] = v.map((x) => String(x).trim()).filter((x) => x && x.length >= minLen && x.length <= 80).slice(0, 4);
+      } else if (typeof v === 'string' && String(v).trim() && String(v).trim().length >= minLen) {
         suggestions[k] = [String(v).trim().slice(0, 80)];
       }
     }
