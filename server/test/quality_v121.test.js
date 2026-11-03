@@ -77,7 +77,10 @@ test('v121: 预扫在 LLM 评审之前且不受 0.6 预算跳过限制', () => {
 });
 
 test('v121: 评审 payload 包含 golden_finger 字段', () => {
-  const m = routesSrc.match(/golden_finger: it\.protagonist\?\.golden_finger/);
+  // v1.4.125 起 payload 升级为 protagonist 对象（identity + golden_finger），
+  // 服务于评审 logic 维的越权光环判定——字段仍在即通过
+  const m = routesSrc.match(/protagonist: it\.protagonist \? \{ identity: it\.protagonist\.identity, golden_finger: it\.protagonist\.golden_finger \}/)
+    || routesSrc.match(/golden_finger: it\.protagonist\?\.golden_finger/);
   assert.ok(m, '评审输入应含 golden_finger（否则评审看不到金手指代价问题）');
 });
 
@@ -85,7 +88,8 @@ test('v121: 定向重写提示词含成长线与查案禁令', () => {
   const m = routesSrc.match(/const rewritePrompt = `[\s\S]*?`;/);
   assert.ok(m, '重写提示词应存在');
   assert.ok(m[0].includes('金手指限制用成长线表达'), '重写要求应含成长线');
-  assert.ok(m[0].includes('严禁查案/追凶骨架'), '重写要求应含查案禁令');
+  // v1.4.125 措辞演进：严禁查案/追凶/追查旧事/遗愿执行骨架
+  assert.ok(m[0].includes('严禁查案/追凶'), '重写要求应含查案禁令');
   assert.ok(m[0].includes('严禁灭门/灭族/满门被杀惨案开局'), '重写要求应含灭门开局禁令');
 });
 

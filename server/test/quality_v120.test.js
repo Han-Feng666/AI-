@@ -66,7 +66,7 @@ test('v120: 评审 logic 维含牺牲型代价降分条款', () => {
   assert.ok(m, 'IDEAS_QUALITY_REVIEW_SYSTEM 应存在');
   const body = m[1];
   assert.ok(body.includes('金手指是否默认写了燃烧寿命/失去记忆/献祭情感类牺牲型代价'), 'logic 维应含牺牲型代价检查');
-  assert.ok(body.includes('是则本维 ≤3'), '命中应降分触发弱创意重写');
+  assert.ok(body.includes('命中本维 ≤3'), '命中应降分触发弱创意重写');
 });
 
 // ===== 4. 非代价相关能力不回退 =====

@@ -2315,8 +2315,31 @@ ${blocks.join('\n\n')}`;
   const needsFreeIdentity = isTransmigration || (isSystem && hasTrans);
   // 第三差异化轴：核心冲突机制（v1.4.81）。前两轴（金手指×身份）池子有限，
   // 跨批次仍会撞车；冲突轴让同一 GF×ID 组合也能长出不同故事，是雷同的结构性补丁。
+  // v1.4.125 重构：原池 10 条里 4 条是"旧事/真相/秘密"向（旧案重启/被公开的秘密/身份冒充/错认错过），
+  // 模型拿到这些轴 + 自由发挥的收敛惯性，产出大面积"追查旧事/把话说出口"同质骨架（用户实报）。
+  // 现实池砍掉直接引导追查旧事的轴，扩容到 18 条生活/事业/成长类机制，措辞带具体场景暗示，
+  // 把模型的自由发挥引向"正在进行的利害"，而非"过去的事的回响"。
   // 言情向用关系型冲突池（避免主冲突漂到外部事件）；其余用通用冲突池
-  const CONFLICT_GENERAL = ['守约与背约（一个必须兑现的承诺或契约）', '身份冒充与被揭穿', '被公开的秘密', '期限逼迫（限期内完成或阻止一件事）', '旧案重启（多年前的恩怨翻起）', '同伴或师长的背叛', '规则漏洞（用体系允许的方式钻空子翻盘）', '守护与牺牲（为保某人某物必须付出代价）', '错认与错过', '稀缺资源的定价权争夺'];
+  const CONFLICT_GENERAL = [
+    '守约与背约（一个必须兑现的承诺或契约，违约的代价随进度越来越大）',
+    '身份错位（顶着别人的身份生活，揭穿的风险步步逼近，脱身路一条条断掉）',
+    '期限逼迫（限期内完成或阻止一件事，时间越拖越糟）',
+    '同伴或师长的背叛（信任的人站在了对面，主角要边应对边搞清对方图什么）',
+    '规则漏洞（用体系允许的方式钻空子翻盘，规矩的主人开始反击）',
+    '守护与牺牲（为保某人某物必须付出代价，代价随进度越要越大）',
+    '稀缺资源的定价权争夺（小人物攥着大人物想要的东西）',
+    '手艺与传承之争（一门手艺的正统之争，老师傅的规矩与新做法对撞）',
+    '一次失误的连锁追责（小错滚成大雷，主角要在爆雷前一层层拆掉）',
+    '一场错付的信任（把关键筹码交给错的人，往回收的过程步步惊心）',
+    '名额与资格之争（挤独木桥的明规则与潜规则，主角两头受挤）',
+    '口碑与流言战（舆论逆转带来的生存危机，反转再反转）',
+    '代际观念对撞（新旧两代的做法水火不容，主角夹在中间两头挨打）',
+    '地盘与客源之争（同行的明抢暗夺，抢到主角头上）',
+    '被当作棋子（有人布局借主角的手办事，主角察觉后将计就计反用布局者）',
+    '替人背锅后的翻身（顶下不该顶的责任，用一连串行动撕掉标签）',
+    '一场赌局或比赛绑定的命运（输了失去立身之地，赢对面子与里子）',
+    '资源断供危机（赖以生存的渠道突然被掐断，主角找新路或夺回旧路）'
+  ];
   const CONFLICT_RELATIONAL = ['暗恋被当众拆穿', '重逢却认不出彼此', '身份或处境的悬殊隐瞒', '错过的时机制造遗憾', '双向心动但时机总错开', '旧情与现任的拉扯', '一场关于关系的公开对决', '替对方背下黑锅', '误会到和解的关口', '距离或异地的抉择'];
   // v1.4.121 玄幻/修仙专用冲突池：冲突来自修炼世界的资源/排位/势力博弈，
   // 严禁"灭门惨案→查案追凶"骨架套进超凡题材（用户实报：玄幻查案没看点）
@@ -2369,7 +2392,8 @@ ${blocks.join('\n\n')}`;
 候选主角身份方向（供分散参考，可改可换）：${idSlots.join(' ／ ')}
 候选核心冲突机制（供分散参考）：${conflictSlots.join(' ／ ')}
 候选开场驱动形态（供分散参考）：${driveSlots.join(' ／ ')}${gfSlotNote}
-- 严禁把"亡故长辈留下遗物/遗言/托付"当作默认开场（未分配到此类驱动的创意不得用它开局）。${needsFreeIdentity ? '\n- 穿越题材专属底线：每条创意的主角都是身穿异世的穿越者，开局举目无亲、身份不预设、随契机逐步获得——严禁开局打工受使唤、严禁现代职业直译成古代营生。' : ''}`;
+- 严禁把"亡故长辈留下遗物/遗言/托付"当作默认开场（未分配到此类驱动的创意不得用它开局）。
+- 冲突必须发生在"正在进行的利害"上：对手就在眼前、利益当场可争、退一步就当场受损。严禁把"追查多年前旧事/翻旧案/完成遗愿/替人带话/把没说出口的话说出口"当作主线骨架（悬疑推理/刑侦题材除外）——过去的事只能作背景引子，故事主体是当下持续推进的对抗与争夺。${needsFreeIdentity ? '\n- 穿越题材专属底线：每条创意的主角都是身穿异世的穿越者，开局举目无亲、身份不预设、随契机逐步获得——严禁开局打工受使唤、严禁现代职业直译成古代营生。' : ''}`;
 
   // 男频/女频：目标读者频道，影响主角性别、爽点结构与情感线比重
   const channel = String((req.body || {}).channel || '').trim();
@@ -3073,7 +3097,9 @@ ${axisBlock}
     const seedAllowsCost = /代价|寿命|记忆|献祭|折损|牺牲/.test(String((req.body || {}).seed || '') + String(locked.goldenFinger || ''));
     const COST_ABUSE_RE = new RegExp(['寿元', '阳寿', '燃烧(生命|寿|血|修为)', '折损寿', '以(命|寿)换', '失去(记忆|神智|一段记忆)', '抹去(一段)?记忆', '献祭(情感|灵魂|爱人|寿)', '折损(心智|根基|情感|寿)', '透支(生命|寿)', '减寿|折寿', '(每次|每用|每施展一次)[^。]{0,12}(失忆|忘掉|忘记|折寿|减寿)'].join('|'));
     const gfBlobOf = (it) => [it?.protagonist?.golden_finger, it?.protagonist2?.golden_finger, it?.core_contrast, ...(Array.isArray(it?.selling_point) ? it.selling_point : [])].join(' ');
-    const CASE_MAIN_RE = /查案|破案|查明(真相|内幕|真凶)|查清(真相|内幕)|追查(真相|凶手|幕后)|寻找(真凶|凶手)|灭门|灭族|满门(被灭|被杀|被屠)|血案/;
+    // v1.4.125 扩容：除"查案/追凶"外，补"追查旧事"的非查案措辞变体——遗愿执行/
+    // 未说出口的话/多年前旧事/尘封往事/翻旧账，用户实报这类骨架在非悬疑题材泛滥
+    const CASE_MAIN_RE = /查案|破案|查明(真相|内幕|真凶)|查清(真相|内幕)|追查(真相|凶手|幕后|旧事|当年)|调查(旧案|陈年|当年|往事)|翻(旧案|旧账)|寻找(真凶|凶手)|灭门|灭族|满门(被灭|被杀|被屠)|血案|未(说出口|说完)的话|没说出口的话|(完成|执行|兑现)[^，。；]{0,4}遗愿|遗(愿|言)托付|替[^，。；]{0,6}(带话|传话|完成遗愿)|多年前(的)?(恩怨|旧事|悬案|秘密|真相|约定)|尘封(多年|已久)?的(秘密|往事|真相)|旧案重启/;
     const mainBlobOf = (it) => [it?.logline, it?.hook, it?.story_engine?.central_question, it?.story_engine?.antagonist, ...(Array.isArray(it?.outline_H5) ? it.outline_H5 : [])].join(' ');
     const isMysteryGenre = genreList.some((g) => /悬疑|推理|刑侦|侦探|探案/.test(g));
     const reviewAndRewrite = async (list) => {
@@ -3101,7 +3127,7 @@ ${axisBlock}
             task: 'planning',
             messages: [
               { role: 'system', content: IDEAS_QUALITY_REVIEW_SYSTEM },
-              { role: 'user', content: `评审以下 ${list.length} 个创意：\n${JSON.stringify(list.map((it, i) => ({ index: i, title: it.title, genre: it.genre, core_contrast: it.core_contrast, world_stage: it.world_stage, hook: it.hook, logline: it.logline, story_engine: it.story_engine, golden_finger: it.protagonist?.golden_finger, selling_point: (Array.isArray(it.selling_point) ? it.selling_point : []).slice(0, 3) })))}` }
+              { role: 'user', content: `评审以下 ${list.length} 个创意：\n${JSON.stringify(list.map((it, i) => ({ index: i, title: it.title, genre: it.genre, core_contrast: it.core_contrast, world_stage: it.world_stage, hook: it.hook, logline: it.logline, story_engine: it.story_engine, protagonist: it.protagonist ? { identity: it.protagonist.identity, golden_finger: it.protagonist.golden_finger } : undefined, selling_point: (Array.isArray(it.selling_point) ? it.selling_point : []).slice(0, 3) })))}` }
             ],
             maxTokens: 2000,
             temperature: 0.2,
@@ -3126,7 +3152,7 @@ ${axisBlock}
       if (!weakIdx.length) return list;
       send({ type: 'status', message: `质量评审发现 ${weakIdx.length} 个创意不达标，正在定向重写…` });
       const weakList = weakIdx.map((i) => list[i]);
-      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶骨架），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
+      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
       try {
         const out = await runIdeaGen(rewritePrompt);
         const rewritten = extractArray(out);
