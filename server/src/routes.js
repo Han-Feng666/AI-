@@ -36,6 +36,7 @@ import {
 import {
   getNovelsRoot, ensureRoot, setNovelsRoot, ensureNovelFolder, novelFolderPath,
   writeChapterTxt, deleteChapterTxt, renameNovelFolder, deleteNovelFolder,
+  recoverChaptersFromFiles,
   readMemoryFile, writeMemoryFile, writeStoryLogFile
 } from './storage.js';
 import { chat, contextBudget } from './llm.js';
@@ -3658,13 +3659,26 @@ async function applyPlan(novel, plan, opts = {}) {
       "SELECT chapter_index, title, summary, content, word_count, ai_score, source FROM chapters WHERE novel_id = ? AND content != ''"
     ).all(novel.id);
   } catch { /* 快照失败不阻塞 */ }
+  // v1.4.126：重建前把有正文的章节全量备份进 chapter_backups——恢复逻辑万一漏网，
+  // 用户可在章节备份里找回正文，杜绝"重新生成方案毁掉全书正文"不可逆事故
+  if (writtenSnapshot.length) {
+    try {
+      const insApplyBackup = db.prepare('INSERT INTO chapter_backups (novel_id, chapter_index, title, content, reason) VALUES (?,?,?,?,?)');
+      for (const w of writtenSnapshot) {
+        insApplyBackup.run(novel.id, w.chapter_index, String(w.title || ''), String(w.content || ''), 'apply_plan_snapshot');
+      }
+    } catch { /* 备份失败不阻塞重建 */ }
+  }
   const writtenByKey = new Map();
   const writtenByUserIndex = new Map();
   for (const w of writtenSnapshot) {
     writtenByKey.set(`${String(w.title || '').trim()}||${String(w.summary || '').trim()}`, w);
-    if (String(w.source || '') === 'user' || (opts.existingIndices || []).includes(w.chapter_index)) {
-      writtenByUserIndex.set(w.chapter_index, w);
-    }
+    // v1.4.126：AI 章节也按序号强制恢复正文。原设计仅 user 来源按序号恢复，AI 章节靠
+    // "标题+概要逐字相同"匹配——重新生成方案必然重写概要，匹配永远失败，已写正文直接
+    // 丢失（用户实报"前十几章丢失、第一章变成第十六章"即此链：LLM 从旧剧情续写规划时
+    // 新方案第 1 章概要正是原第 16 章剧情）。AI 章节恢复正文但标题/概要跟新方案走，
+    // 方向不符由"重新生成该章"兜底；正文丢失不可逆，方向偏差可修复。
+    writtenByUserIndex.set(w.chapter_index, w);
   }
 
   // v1.4.114：尊号补名是异步 LLM 调用，必须放在删除之前——原实现先删光四张表
@@ -3678,6 +3692,10 @@ async function applyPlan(novel, plan, opts = {}) {
 
   // v1.4.114：删除+重建整体包进显式事务（node:sqlite 无 db.transaction API），
   // 任一步失败整体回滚，杜绝"章节清空但角色只插一半"的半完成状态
+  // v1.4.126：preservedChapters 声明提到事务块外——原声明在 try 块内、使用在块外，
+  // 词法作用域越界导致 applyPlan 在最后一步必然 ReferenceError：方案数据已 COMMIT
+  // 落库但 job 报 failed，前端显示"生成方案途中停止失败"（用户实报的现行 bug）
+  let preservedChapters = 0;
   db.exec('BEGIN');
   try {
     db.prepare('DELETE FROM relationships WHERE novel_id = ?').run(novel.id);
@@ -3720,15 +3738,18 @@ async function applyPlan(novel, plan, opts = {}) {
     const n = Number(ch?.intensity);
     return Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : 0;
   };
-  let preservedChapters = 0;
   for (let i = 0; i < chapters.length; i++) {
     const ch = chapters[i];
     const beatsJson = ch?.beats ? (Array.isArray(ch.beats) ? JSON.stringify(ch.beats) : String(ch.beats)) : '';
     // user 来源章节：按章节序号强制恢复正文与补建摘要（方案概要让位实际内容）
+    // ai 来源章节：正文强制保留（既成事实），标题/概要跟新方案走（方向偏差用重生成兜底）
     const keptByIndex = writtenByUserIndex.get(i + 1);
     if (keptByIndex) {
-      db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,?,?,?,?,?,'done',?,?,'user')")
-        .run(novel.id, i + 1, keptByIndex.title || String(ch?.title || `第${i + 1}章`), String(keptByIndex.summary || ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, intensityOf(ch), String(keptByIndex.content), Number(keptByIndex.word_count) || 0, keptByIndex.ai_score ?? null);
+      const isUserKept = String(keptByIndex.source || '') === 'user';
+      const keptTitle = isUserKept ? (keptByIndex.title || String(ch?.title || `第${i + 1}章`)) : String(ch?.title || `第${i + 1}章`);
+      const keptSummary = isUserKept ? String(keptByIndex.summary || ch?.summary || '') : String(ch?.summary || '');
+      db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,?,?,?,?,?,'done',?,?,?)")
+        .run(novel.id, i + 1, keptTitle, keptSummary, String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, intensityOf(ch), String(keptByIndex.content), Number(keptByIndex.word_count) || 0, keptByIndex.ai_score ?? null, String(keptByIndex.source || 'user'));
       writtenByUserIndex.delete(i + 1);
       preservedChapters++;
       continue;
@@ -3746,13 +3767,14 @@ async function applyPlan(novel, plan, opts = {}) {
     db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, emotion, arc_hint, hook, beats, intensity, content, status, source) VALUES (?,?,?,?,?,?,?,?,?,?,'planned','')")
       .run(novel.id, i + 1, String(ch?.title || `第${i + 1}章`), String(ch?.summary || ''), String(ch?.emotion || ''), String(ch?.arc_hint || ''), String(ch?.hook || ''), beatsJson, intensityOf(ch), '');
   }
-  // 方案分章数少于用户已写正文覆盖章节数时：超额 user 章节在计划章节之后按序号追加恢复
+  // 方案分章数少于已写正文覆盖章节数时：超额章节（user/ai 一视同仁）在计划章节之后按序号追加恢复
   const extraUser = [...writtenByUserIndex.values()].sort((a, b) => a.chapter_index - b.chapter_index);
   let extraIdx = chapters.length;
   for (const w of extraUser) {
     extraIdx++;
-    db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,'done',?,?,'user')")
-      .run(novel.id, extraIdx, String(w.title || `第${extraIdx}章`), String(w.summary || ''), String(w.content), Number(w.word_count) || 0, w.ai_score ?? null);
+    const isUserExtra = String(w.source || '') === 'user';
+    db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, summary, content, status, word_count, ai_score, source) VALUES (?,?,?,?,?,'done',?,?,?)")
+      .run(novel.id, extraIdx, isUserExtra ? String(w.title || `第${extraIdx}章`) : `第${extraIdx}章`, String(w.summary || ''), String(w.content), Number(w.word_count) || 0, w.ai_score ?? null, String(w.source || 'user'));
     preservedChapters++;
   }
 
@@ -3763,6 +3785,10 @@ async function applyPlan(novel, plan, opts = {}) {
     throw e;
   }
   try { writeStoryLogFile(novel, ''); } catch { /* 日志清理失败不阻塞 */ }
+
+  // v1.4.126：txt 副本回填兜底——快照恢复漏网的空章节从作品文件夹的 txt 找回正文
+  let recoveredFromFiles = 0;
+  try { recoveredFromFiles = await recoverChaptersFromFiles(novel); } catch { /* 回填失败不阻塞 */ }
 
   touchNovel(novel.id);
   // 把方案中的世界观/人物/势力同步到「设定」页，保证设定面板非空
@@ -3798,6 +3824,7 @@ async function applyPlan(novel, plan, opts = {}) {
   updated.chapters = getChapters(novel.id);
   updated.total_words = updated.chapters.reduce((s, c) => s + c.word_count, 0);
   updated.preserved_chapters = preservedChapters;
+  updated.recovered_from_files = recoveredFromFiles;
   // 方案已定，初始化小说文件夹下的「记忆.txt」
   refreshMemoryFile(novel.id);
   return updated;
@@ -3935,7 +3962,16 @@ router.post('/novels/:id/plan', async (req, res) => {
 
   // 已有正文先落库（方案生成期间章节表会被 applyPlan 重建，靠 existingIndices 快照恢复）。
   // 覆盖旧正文时清空旧摘要，让补建链路按最新正文重建记忆。
+  // v1.4.126：DELETE 前把被覆盖的原章节快照进备份表——用户粘贴的正文是唯一权威版本，
+  // 但被覆盖的 AI 正文同样不可再生，丢了无法追溯。
   for (const ec of existingChapters) {
+    const prev = db.prepare('SELECT title, content FROM chapters WHERE novel_id = ? AND chapter_index = ?').get(novel.id, ec.index);
+    if (prev && prev.content) {
+      try {
+        db.prepare('INSERT INTO chapter_backups (novel_id, chapter_index, title, content, reason) VALUES (?,?,?,?,?)')
+          .run(novel.id, ec.index, String(prev.title || ''), String(prev.content), 'existing_submit_overwrite');
+      } catch { /* 备份失败不阻塞 */ }
+    }
     db.prepare(
       "DELETE FROM chapters WHERE novel_id = ? AND chapter_index = ?"
     ).run(novel.id, ec.index);
@@ -4663,7 +4699,7 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
         }
       }
     } catch { /* 曲线校验失败不阻塞 */ }
-    send({ type: 'progress', progress: 100, message: '方案生成完成（细纲转后台生成，稍后自动出现）' });
+    send({ type: 'progress', progress: 100, message: `方案生成完成（细纲后台生成中，稍后自动出现）${result.preserved_chapters ? `；已保留 ${result.preserved_chapters} 章已有正文${result.recovered_from_files ? `，另从文件找回 ${result.recovered_from_files} 章` : ''}` : ''}` });
     updateJob(job.id, { status: 'done', progress: 100, result_ref: String(novel.id) });
     end({ type: 'done', data: { novel: result, jobId: job.id, totalChapters: allChapters.length } });
     // fire-and-forget：end 后 SSE 静默，后台细纲直接落库
@@ -11442,4 +11478,5 @@ router.post('/update/restart', (req, res) => {
 export default router;
 
 // v1.4.110：命名导出内部工具函数供测试使用
-export { chunkWholeText, compactPartialResults };
+// v1.4.126：applyPlan 一并导出——方案重建的正文保留行为是丢章事故的核心防线，测试直接调用验证
+export { chunkWholeText, compactPartialResults, applyPlan };

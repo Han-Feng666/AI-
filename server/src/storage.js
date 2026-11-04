@@ -2,7 +2,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { getSetting, setSetting } from './db.js';
+import { getSetting, setSetting, db } from './db.js';
+import { countWords } from './lib.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.join(__dirname, 'data', 'novels');
@@ -94,6 +95,38 @@ export async function deleteChapterTxt(novel, idx) {
       await fsp.rm(path.join(folder, f), { force: true });
     }
   }
+}
+
+// v1.4.126：从作品文件夹的 txt 副本回填空章节正文。每章正文落库时都会同步写
+// 「小说名/第N章-标题.txt」，而 applyPlan 重建章节表只动 DB、不动 txt 文件——
+// 快照恢复万一漏网（DB 章节正文为空），txt 是最后一道找回网。
+// 只回填 content 为空的章节；DB 已有内容以 DB 为准。返回回填章数。
+export async function recoverChaptersFromFiles(novel) {
+  if (!novel || !novel.id) return 0;
+  const folder = novelFolderPath(novel);
+  let files;
+  try { files = await fsp.readdir(folder); } catch { return 0; }
+  let recovered = 0;
+  for (const f of files) {
+    const m = String(f).match(/^第(\d+)章-(.+)\.txt$/);
+    if (!m) continue;
+    const idx = Number(m[1]);
+    if (!Number.isInteger(idx) || idx < 1) continue;
+    const ch = db.prepare('SELECT id, title, content FROM chapters WHERE novel_id = ? AND chapter_index = ?').get(novel.id, idx);
+    if (!ch || ch.content) continue;
+    let text;
+    try { text = await fsp.readFile(path.join(folder, f), 'utf8'); } catch { continue; }
+    const norm = String(text).replace(/\r\n/g, '\n');
+    const sep = norm.indexOf('\n');
+    if (sep < 0) continue;
+    const fileTitle = norm.slice(0, sep).trim();
+    const content = norm.slice(sep + 1).trim();
+    if (!content) continue;
+    db.prepare("UPDATE chapters SET title = ?, content = ?, word_count = ?, status = 'done', updated_at = datetime('now','localtime') WHERE id = ?")
+      .run(fileTitle || ch.title || `第${idx}章`, content, countWords(content), ch.id);
+    recovered++;
+  }
+  return recovered;
 }
 
 export async function renameNovelFolder(novel, newTitle) {
