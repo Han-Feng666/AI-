@@ -1571,3 +1571,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - 不可逆数据操作（DELETE 重建/覆盖）三重防线：事前备份（chapter_backups）+恢复条件放宽（按序号）+事后兜底（txt 文件副本回填）。本项目每章落库时同步写「小说名/第N章-标题.txt」，applyPlan 不删文件——txt 是最后找回网，新加 recoverChaptersFromFiles 从空章节回填。
   - 内部函数导出供测试：routes.js 尾部命名导出区（export { ... }）可按需追加（本次加 applyPlan），端到端测试直接调用内部函数比纯源码正则断言强一个数量级（本例正是端到端跑 applyPlan 才暴露 ReferenceError）。
   - 测试 INSERT 语句的列数与占位符参数个数要逐条核对（'7 values for 8 columns'/'column index out of range' 都是参数个数错位），写完先单跑测试文件再全量回归。
+
+[Project Knowledge Summary]
+- Date: 2026-11-04
+- Context: Discovered by Agent while修复"生成正文时停止、内容区域一个字都没有"（v1.4.127，用户实报）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 长流程产物（LLM 整章正文）的失败兜底优先级高于流程本身：生成中断（网络/额度/超时/管线异常）时，已累积的部分必须落库为草稿（savePartialDraftOnFailure，>=300 字阈值），"数据已生成但没保存"是事故，"保存了半章"是正常降级。
+  - 变量声明作用域服务于失败兜底：凡是 catch 里可能需要的数据（full/title），声明提到 try 外，catch 才能访问——node --check 查不出这类"try 内声明块外使用"的词法作用域错（v1.4.126 的 applyPlan ReferenceError 同源，本次主动前置规避）。
+  - 覆盖类写操作永远先判断"目标是否已有内容"：regenerate 模式中断绝不覆盖原正文；next 模式目标章节异常有正文也跳过——兜底代码本身不能成为新的数据破坏源。
+  - 测试里用注释标记定位路由范围时，标记必须唯一（'// ===== P0-P3' 在正文生成路由内外各出现一次，截断了 body 导致断言漏调用），用更长的精确字符串定位。
