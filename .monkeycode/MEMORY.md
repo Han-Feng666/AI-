@@ -1560,3 +1560,14 @@ Entries discovered by the Agent during task execution should follow this format:
   - 骨架拦截正则必须覆盖语义级变体："追查旧事"骨架不止查案措辞，还有遗愿执行/替人带话/多年前的约定/尘封往事/把没说完的话说出口——正则写好后用插词变体（"完成师父遗愿""追查多年前旧事"）验证，连续词正则会漏。同时保留合法表述不误伤（"长辈留下一件遗物"放行）。
   - 评审判"主角权限与身份匹配"必须能看到身份：评审 payload 从 golden_finger 平铺升级为 protagonist 对象（identity + golden_finger）——新增审查维度时先查 payload 有没有判定依据字段，这是 v1.4.121 golden_finger 漏字段的第二次重演。
   - "低地位主角大能量"（越权光环）双保险：生成侧 IDEAS_SYSTEM 三问常理加权限匹配白名单（人情/交换/职权三种具体来路），评审侧 logic 维 ≤3 触发定向重写。
+
+[Project Knowledge Summary]
+- Date: 2026-10-27
+- Context: Discovered by Agent while修复"生成方案途中停止失败+前十几章丢失+第一章变成第十六章"（v1.4.126，用户实报）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 用户报"生成成功一半失败"类症状时，先查任务收尾路径的运行时错误（作用域越界/未定义变量），再查 LLM 层：本例 applyPlan 的 COMMIT 已落库但最后一步 ReferenceError，数据实际成功、job 却报 failed——表现即"途中停止消失"。逐行花括号深度扫描器（字符串/模板/注释感知）可以机器定位"try 块内声明、块外使用"的词法作用域越界，node --check 查不出这类 bug。
+  - "数据重建+快照恢复"类代码的恢复条件必须用端到端测试驱动验证，不能只读代码判断"有恢复逻辑"：本例 AI 章节恢复条件是"标题+概要逐字相同"，重新生成方案必然重写概要——恢复条件形同虚设，读代码时觉得"有兜底"，实际永 false。凡"精确匹配才能恢复"都要问：匹配的自然概率是多少？方案重生成/修订场景下标题概要必然变，按序号恢复（正文是既成事实）才是正解。
+  - 不可逆数据操作（DELETE 重建/覆盖）三重防线：事前备份（chapter_backups）+恢复条件放宽（按序号）+事后兜底（txt 文件副本回填）。本项目每章落库时同步写「小说名/第N章-标题.txt」，applyPlan 不删文件——txt 是最后找回网，新加 recoverChaptersFromFiles 从空章节回填。
+  - 内部函数导出供测试：routes.js 尾部命名导出区（export { ... }）可按需追加（本次加 applyPlan），端到端测试直接调用内部函数比纯源码正则断言强一个数量级（本例正是端到端跑 applyPlan 才暴露 ReferenceError）。
+  - 测试 INSERT 语句的列数与占位符参数个数要逐条核对（'7 values for 8 columns'/'column index out of range' 都是参数个数错位），写完先单跑测试文件再全量回归。
