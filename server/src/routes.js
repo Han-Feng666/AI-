@@ -5593,6 +5593,32 @@ router.get('/novels/:id/chapters/batch/state', (req, res) => {
   res.json({ running: true, jobId: job.id, total: Number(meta.total || 0), done: Number(meta.done || 0) });
 });
 
+// v1.4.127：正文生成中断兜底——已生成的正文不可丢（用户实报"生成停止后内容区域一个字都没有"）。
+// 网络中断/额度耗尽/管线异常时把已生成部分落库为草稿（status='draft'），用户可在此基础上重试补全。
+// regenerate 模式原正文仍在，绝不覆盖；next 模式目标章节已有正文（异常态）同样不覆盖。
+// 返回落库字数（0 表示未落库）。
+async function savePartialDraftOnFailure(novel, idx, full, mode, title) {
+  const text = String(full || '');
+  const words = countWords(text);
+  if (!text.trim() || words < 300) return 0;
+  if (mode === 'regenerate') return 0;
+  try {
+    const cur = getChapter(novel.id, idx);
+    if (cur && cur.content) return 0;
+    const chTitle = String(title || '').trim() || (cur && cur.title) || `第${idx}章`;
+    if (cur) {
+      db.prepare("UPDATE chapters SET title = ?, content = ?, word_count = ?, status = 'draft', source = 'ai' WHERE id = ?")
+        .run(chTitle, text, words, cur.id);
+    } else {
+      db.prepare("INSERT INTO chapters (novel_id, chapter_index, title, content, word_count, status, source) VALUES (?,?,?,?,?,'draft','ai')")
+        .run(novel.id, idx, chTitle, text, words);
+    }
+    touchNovel(novel.id);
+    try { await writeChapterTxt(novel, { chapter_index: idx, title: chTitle, content: text }); } catch { /* 文件写失败不阻塞 */ }
+    return words;
+  } catch { return 0; }
+}
+
 router.post('/novels/:id/chapters/generate', async (req, res) => {
   const novel = getNovel(req.params.id);
   if (!novel) return res.status(404).json({ error: '小说不存在' });
@@ -5662,6 +5688,10 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
   // 章节标题：优先级 覆盖标题 > 已有标题 > 大纲占位 > AI 生成
   let title = overrideTitle && String(overrideTitle).trim() ? String(overrideTitle).trim()
     : (existing && existing.title && !existing.content && !isPlaceholderTitle(existing.title) ? existing.title : null);
+
+  // v1.4.127：full 声明提到 try 外——生成中断（网络/额度/管线异常）时 catch 里
+  // 把已生成部分落库为草稿，正文是长流式产物，丢一个字都是用户损失
+  let full = '';
 
   try {
     // 开篇概要自动修正（源头治理）：用户书的方案可能本身就把中后期剧情规划进了第 1-3 章
@@ -6285,7 +6315,7 @@ ${existing?.hook ? `- 本章结尾钩子：${existing.hook}（全章情节要水
     checkMemoryPressure(); // 生成前检查内存
 
     // 整章生成 + 自动质检循环：每版生成后自动检查（跑题/AI 味/剧情一致性），凡检出问题一律整章重新生成，最多重试 MAX_AUTO_REGENERATE 次
-    let full = '';
+    // v1.4.127：full 已提升到 try 外（失败兜底需要 catch 里访问已生成部分）
     let finishReason = 'stop';
     let finalDetect = { score: 0, issues: [] };
     let finalBlacklist = [];
@@ -6467,8 +6497,10 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
           }
         }
         if (!streamOk) {
+          // v1.4.127：流式中断兜底——多轮续写累积后中断，full 可能已有大段正文，保留为草稿
+          const savedStreamWords = await savePartialDraftOnFailure(novel, idx, full, mode, title);
           updateJob(job.id, { status: 'failed', error: lastStreamErr });
-          return end({ type: 'error', message: lastStreamErr || '生成失败，请重试。' });
+          return end({ type: 'error', message: savedStreamWords ? `生成中断（${lastStreamErr}）；已保留已生成的 ${savedStreamWords} 字草稿（第 ${idx} 章），可重试补全` : (lastStreamErr || '生成失败，请重试。') });
         }
         genTrack.rounds = round + 1;
         genTrack.reasons[finishReason === 'length' ? 'length' : 'early_stop'] += 1;
@@ -8145,12 +8177,17 @@ ${full.slice(0, 4000)}` }],
 
     // 完成信号已在正文落库+去AI味后提前发送（见上方★），此处仅做记忆后处理收尾
   } catch (e) {
+    // v1.4.127：失败兜底——已生成部分落库为草稿（网络/额度/管线异常），内容零字是事故
+    const savedWords = await savePartialDraftOnFailure(novel, idx, full, mode, title);
+    if (savedWords) {
+      try { send({ type: 'status', message: `生成中断，已保留已生成的 ${savedWords} 字草稿（第 ${idx} 章），可重试补全` }); } catch { /* SSE 已断 */ }
+    }
     if (e.name === 'AbortError') {
       updateJob(job.id, { status: 'aborted', error: e.message });
-      return end({ type: 'aborted', message: '已停止生成' });
+      return end({ type: 'aborted', message: savedWords ? `已停止生成；已保留 ${savedWords} 字草稿` : '已停止生成' });
     }
     updateJob(job.id, { status: 'failed', error: e.message });
-    return end({ type: 'error', message: e.message });
+    return end({ type: 'error', message: savedWords ? `${e.message}（已保留已生成的 ${savedWords} 字草稿，可重试补全）` : e.message });
   }
 });
 
@@ -11479,4 +11516,4 @@ export default router;
 
 // v1.4.110：命名导出内部工具函数供测试使用
 // v1.4.126：applyPlan 一并导出——方案重建的正文保留行为是丢章事故的核心防线，测试直接调用验证
-export { chunkWholeText, compactPartialResults, applyPlan };
+export { chunkWholeText, compactPartialResults, applyPlan, savePartialDraftOnFailure };
