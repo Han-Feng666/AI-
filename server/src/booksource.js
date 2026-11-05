@@ -72,18 +72,25 @@ export function validateSource(raw) {
       if (h && typeof h === 'object' && !Array.isArray(h)) headers = h;
     } catch { /* 非法 header 忽略 */ }
   }
+  // v1.4.138 书城（分类浏览）：exploreUrl/ruleExplore 均为可选（Legado 发现规则），
+  // 没有它们书源仍可搜索导入，只是不出现在书城里
+  const exploreUrl = typeof raw.exploreUrl === 'string' ? raw.exploreUrl.trim() : '';
+  const ruleExplore = (raw.ruleExplore && typeof raw.ruleExplore === 'object' && !Array.isArray(raw.ruleExplore))
+    ? raw.ruleExplore : {};
   return {
     name: String(raw.bookSourceName || hostOf(raw.bookSourceUrl) || '未命名书源'),
     sourceUrl: raw.bookSourceUrl.trim(),
     searchUrl: raw.searchUrl.trim(),
+    exploreUrl,
     headers,
     rules: {
       ruleSearch: raw.ruleSearch || {},
       ruleBookInfo: raw.ruleBookInfo || {},
       ruleToc: raw.ruleToc || {},
-      ruleContent: raw.ruleContent || {}
+      ruleContent: raw.ruleContent || {},
+      ...(exploreUrl ? { ruleExplore } : {})
     },
-    partial: detectUnsupported([raw.searchUrl, raw.ruleSearch, raw.ruleBookInfo, raw.ruleToc, raw.ruleContent])
+    partial: detectUnsupported([raw.searchUrl, raw.ruleSearch, raw.ruleBookInfo, raw.ruleToc, raw.ruleContent, exploreUrl, ruleExplore])
   };
 }
 
@@ -348,6 +355,81 @@ export function buildSearchRequest(tpl, keyword) {
     }
   }
   return { url, init, charset };
+}
+
+// ---------------------------------------------------------------------------
+// v1.4.138 书城（分类浏览，Legado 发现规则）
+// ---------------------------------------------------------------------------
+
+/** 解析 exploreUrl 分类清单：每行「分类名::url」，url 可带 ,{...} JSON 请求选项 */
+export function parseExploreCategories(exploreUrl) {
+  const out = [];
+  const lines = String(exploreUrl || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const i = line.indexOf('::');
+    if (i <= 0) continue;
+    const title = line.slice(0, i).trim();
+    const url = line.slice(i + 2).trim();
+    if (title && url) out.push({ title, url });
+  }
+  return out;
+}
+
+/** 探索页请求构造：与 buildSearchRequest 同款语法（JSON 选项 + {{page}} 占位），无搜索词 */
+export function buildExploreRequest(tpl, page) {
+  let raw = String(tpl || '').trim();
+  let opts = {};
+  const m = raw.match(/^(\S+?)\s*,\s*(\{[\s\S]+\})$/);
+  if (m) {
+    raw = m[1];
+    try { opts = JSON.parse(m[2]); } catch { opts = {}; }
+  }
+  const charset = String(opts.charset || 'utf-8').toLowerCase();
+  const url = raw.replaceAll(/\{\{page\}\}/g, String(page || 1));
+  const init = { method: String(opts.method || 'GET').toUpperCase(), headers: { ...(opts.headers || {}) } };
+  if (init.method === 'POST') {
+    let body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body ?? {});
+    body = body.replaceAll(/\{\{page\}\}/g, String(page || 1));
+    init.body = body;
+    if (!init.headers['Content-Type'] && !body.trim().startsWith('{')) {
+      init.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
+  }
+  return { url, init, charset };
+}
+
+/** 按分类抓一页书单：ruleExplore 字段结构与 ruleSearch 同构，解析核心复用 */
+export async function exploreList(source, exploreUrl, page = 1, fetchImpl) {
+  const { url, init, charset } = buildExploreRequest(exploreUrl, page);
+  init.headers = { ...(source.headers || {}), ...init.headers };
+  await throttleHost(url);
+  const text = await requestPage(url, init, charset, fetchImpl);
+  const parsed = parseResponse(text);
+  const re = source.rules.ruleExplore || {};
+  const list = evalList(re.bookList, parsed);
+  if (!list.length) {
+    throw new BookSourceError('分类书单解析为空（书源发现规则可能不兼容）', { code: 'PARSE_FAILED' });
+  }
+  const books = [];
+  for (const item of list) {
+    const ctx = itemCtx(parsed, item);
+    const name = evalField(re.name, ctx);
+    const bookUrl = evalField(re.bookUrl, ctx);
+    if (!name || !bookUrl) continue;
+    books.push({
+      name: name.trim(),
+      author: evalField(re.author, ctx).trim(),
+      kind: evalField(re.kind || '', ctx).trim(),
+      latest: evalField(re.latestChapter || '', ctx).trim(),
+      wordCount: evalField(re.wordCount || '', ctx).trim(),
+      intro: evalField(re.intro, ctx).trim(),
+      bookUrl: resolveUrl(bookUrl, url)
+    });
+  }
+  if (!books.length) {
+    throw new BookSourceError('分类书单解析为空（书源发现规则可能不兼容）', { code: 'PARSE_FAILED' });
+  }
+  return { books, page: Number(page) || 1 };
 }
 
 function decodeBody(buf, charset) {

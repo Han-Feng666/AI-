@@ -705,6 +705,8 @@ ensureColumn('adaptation_jobs', 'plans', "plans TEXT DEFAULT ''");
 ensureColumn('import_jobs', 'source_type', "source_type TEXT DEFAULT 'fanqie'");
 ensureColumn('import_jobs', 'book_url', "book_url TEXT DEFAULT ''");
 ensureColumn('import_jobs', 'source_site', "source_site TEXT DEFAULT ''");
+// v1.4.138 书城：书源分类浏览（Legado exploreUrl 发现规则），ruleExplore 存 rules_json
+ensureColumn('book_sources', 'explore_url', "explore_url TEXT DEFAULT ''");
 
 // ===== 章节质量指标（v1.4.106）：正文管线每章落一行可量化指标，供统计卡与质量巡检 =====
 db.exec(`

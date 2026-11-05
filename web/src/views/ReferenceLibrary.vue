@@ -6,17 +6,18 @@ import { ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import KnowledgeBase from './KnowledgeBase.vue';
 import StyleLibrary from './StyleLibrary.vue';
+import BookStore from '../components/BookStore.vue';
 
 const route = useRoute();
 const router = useRouter();
-const activeTab = ref(route.query.tab === 'style' ? 'style' : 'knowledge');
+const activeTab = ref(['knowledge', 'style', 'store'].includes(route.query.tab) ? route.query.tab : 'knowledge');
 
 // tab 状态与 URL query 双向同步：外部跳转（/library?tab=style）能直接落到对应 tab
 watch(() => route.query.tab, (t) => {
-  activeTab.value = t === 'style' ? 'style' : 'knowledge';
+  activeTab.value = ['knowledge', 'style', 'store'].includes(t) ? t : 'knowledge';
 });
 const onTabChange = (name) => {
-  router.replace({ path: '/library', query: { tab: name === 'style' ? 'style' : 'knowledge' } });
+  router.replace({ path: '/library', query: { tab: name } });
 };
 </script>
 
@@ -34,6 +35,9 @@ const onTabChange = (name) => {
       </el-tab-pane>
       <el-tab-pane label="文风库" name="style">
         <StyleLibrary embedded />
+      </el-tab-pane>
+      <el-tab-pane label="书城" name="store">
+        <BookStore />
       </el-tab-pane>
     </el-tabs>
   </div>

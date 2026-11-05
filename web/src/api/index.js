@@ -343,6 +343,9 @@ export const api = {
   deleteSource: (id) => http.delete(`/sources/${id}`),
   searchSources: (keyword) => http.post('/sources/search', { keyword }, { timeout: 300000 }),
   importFromSource: (payload) => http.post('/import/source', payload),
+  // v1.4.138 书城：书源分类浏览（Legado exploreUrl 发现规则）
+  exploreCategories: (sourceId) => http.post(`/sources/${sourceId}/explore`, {}),
+  exploreBooks: (sourceId, url, page) => http.post(`/sources/${sourceId}/explore/list`, { url, page }, { timeout: 60000 }),
 
   // 本地大模型
   getLocalModelStatus: () => http.get('/local-model/status'),

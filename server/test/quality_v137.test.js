@@ -67,8 +67,9 @@ test('v137: 参考库单页双 tab 合并，旧地址自动跳转', () => {
   assert.ok(refSrc.includes("import StyleLibrary from './StyleLibrary.vue'"), '参考库页须嵌入风格库组件');
   assert.ok(refSrc.includes('<KnowledgeBase embedded />'), '知识库须以 embedded 模式嵌入');
   assert.ok(refSrc.includes('<StyleLibrary embedded />'), '风格库须以 embedded 模式嵌入');
-  // tab 状态与 URL query 同步（外部直达 /library?tab=style 可落到文风 tab）
-  assert.ok(refSrc.includes("route.query.tab === 'style'"), 'tab 须响应 URL query');
+  // tab 状态与 URL query 同步（外部直达 /library?tab=style 可落到文风 tab；v1.4.138 增 store 白名单）
+  assert.ok(refSrc.includes('route.query.tab'), 'tab 须响应 URL query');
+  assert.ok(refSrc.includes("'store'"), 'tab 白名单须含书城（v1.4.138）');
   // 路由：/library 新入口 + 旧地址 redirect（书签/旧链接不 404）
   assert.ok(routerSrc.includes("path: '/library'"), '须注册 /library 路由');
   assert.ok(routerSrc.includes("path: '/styles', redirect:"), '/styles 须重定向');

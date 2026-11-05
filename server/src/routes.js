@@ -136,7 +136,7 @@ import {
   cancelAll as cancelFanqieAll, retryJob as retryFanqieJob, deleteJob as deleteFanqieJob,
   resumeOnBoot as resumeFanqieQueue, setImportRunner
 } from './import_queue.js';
-import { parseSourceBatch, searchBook, BookSourceError } from './booksource.js';
+import { parseSourceBatch, searchBook, parseExploreCategories, exploreList, BookSourceError } from './booksource.js';
 import { seedBuiltinSources } from './booksource_seed.js';
 import {
   detectOllama, ollamaListModels, getLocalModelStatus,
@@ -10676,6 +10676,8 @@ function getSourceById(id) {
     name: row.name,
     sourceUrl: row.source_url,
     searchUrl: row.search_url,
+    // v1.4.138 书城：分类浏览入口（无 exploreUrl 的书源不出现在书城）
+    exploreUrl: row.explore_url || '',
     rules: (() => { try { return JSON.parse(row.rules_json); } catch { return {}; } })(),
     partial: safeParseJsonArray(row.partial_json),
     status: row.status
@@ -10695,12 +10697,12 @@ router.post('/sources', (req, res) => {
     // v1.4.114：更新已有书源时保留用户改过的 status（禁用不被导入重置），
     // 与内置书源 seed 的行为对齐
     db.prepare(
-      `INSERT INTO book_sources (name, source_url, search_url, rules_json, partial_json, status)
-       VALUES (?, ?, ?, ?, ?, 'enabled')
+      `INSERT INTO book_sources (name, source_url, search_url, explore_url, rules_json, partial_json, status)
+       VALUES (?, ?, ?, ?, ?, ?, 'enabled')
        ON CONFLICT(source_url) DO UPDATE SET
          name = excluded.name, search_url = excluded.search_url,
-         rules_json = excluded.rules_json, partial_json = excluded.partial_json`
-    ).run(it.name, it.sourceUrl, it.searchUrl, JSON.stringify(it.rules), JSON.stringify(it.partial));
+         explore_url = excluded.explore_url, rules_json = excluded.rules_json, partial_json = excluded.partial_json`
+    ).run(it.name, it.sourceUrl, it.searchUrl, it.exploreUrl || '', JSON.stringify(it.rules), JSON.stringify(it.partial));
     saved++;
   }
   res.json({ saved, errors });
@@ -10787,6 +10789,36 @@ router.post('/sources/search', async (req, res) => {
     else failures.push({ sourceId: v.sourceId, sourceName: v.sourceName, error: v.error });
   }
   res.json({ results, failures });
+});
+
+// v1.4.138 书城：书源分类清单（Legado exploreUrl 发现规则，"分类名::url" 换行分隔）。
+// 有 exploreUrl 的书源才出现在书城；书城导入复用 /import/source 整本管线（双学）
+router.post('/sources/:id/explore', (req, res) => {
+  const src = getSourceById(Number(req.params.id));
+  if (!src) return res.status(404).json({ error: '书源不存在或已删除' });
+  if (!src.exploreUrl) return res.status(400).json({ error: '该书源没有分类浏览能力，请在书源搜索里按书名导入' });
+  const categories = parseExploreCategories(src.exploreUrl);
+  if (!categories.length) return res.status(400).json({ error: '该书源的分类清单解析为空（exploreUrl 格式不兼容）' });
+  res.json({ categories });
+});
+
+// v1.4.138 书城：分类书单页（ruleExplore 解析，翻页由前端页码驱动）
+router.post('/sources/:id/explore/list', async (req, res) => {
+  const src = getSourceById(Number(req.params.id));
+  if (!src) return res.status(404).json({ error: '书源不存在或已删除' });
+  if (!src.rules || !src.rules.ruleExplore) {
+    return res.status(400).json({ error: '该书源没有分类浏览规则（ruleExplore），无法浏览书城' });
+  }
+  const { url, page } = req.body || {};
+  if (!String(url || '').trim()) return res.status(400).json({ error: '缺少分类地址' });
+  const pageNo = Math.max(1, Math.min(500, Number(page) || 1));
+  try {
+    const data = await exploreList(src, String(url), pageNo);
+    res.json({ books: data.books, page: data.page });
+  } catch (e) {
+    const msg = e instanceof BookSourceError ? e.message : `分类书单获取失败: ${e.message}`;
+    res.status(400).json({ error: msg });
+  }
 });
 
 // 从书源搜索结果创建整本导入任务（book_id 存详情页 URL 保持幂等）
