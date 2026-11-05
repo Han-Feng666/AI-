@@ -37,6 +37,7 @@ export function deleteCorpus(id) {
   // 级联清理样本切片：只删 corpora 行会留下孤儿 samples，
   // 之后 getCorpusTagStats/retrieveFromSlices 按 corpus_id 检索会扫到死数据
   db.prepare('DELETE FROM knowledge_samples WHERE corpus_id = ?').run(id);
+  db.prepare('DELETE FROM knowledge_chunk_craft WHERE corpus_id = ?').run(id);
   db.prepare('DELETE FROM knowledge_corpora WHERE id = ?').run(id);
 }
 
@@ -250,6 +251,96 @@ export function getUnlearnedCorporaTitles(ids) {
     .all(...list)
     .map((r) => String(r.title || ''))
     .filter(Boolean);
+}
+
+// ===== v1.4.132 逐块章法入库（一手章法示范通道） =====
+// v1.4.131 块分析的 11 维结构数据（过渡/伏笔/节奏，含原句引用）此前用完即弃——
+// 综合报告是全书的"平均概括"，生成端拿不到"参考书在同类场景实际怎么写"的一手
+// 示范。此组函数把每块的结构维度落库，生成时按场景检索注入一手章法。
+const CRAFT_FIELDS = ['scene_patterns', 'transition_craft', 'foreshadowing', 'pacing_rhythm', 'replicable_techniques'];
+
+export function saveChunkCraftRows(corpusId, rows) {
+  db.prepare('DELETE FROM knowledge_chunk_craft WHERE corpus_id = ?').run(corpusId);
+  const ins = db.prepare(
+    'INSERT INTO knowledge_chunk_craft (corpus_id, chunk_index, scene_patterns, transition_craft, foreshadowing, pacing_rhythm, replicable_techniques, concrete_examples, characters) VALUES (?,?,?,?,?,?,?,?,?)'
+  );
+  for (const r of (rows || [])) {
+    if (!r || typeof r !== 'object') continue;
+    // 空壳行不入库：6 个结构字段全无实质内容（"本段无"式回答也算无）
+    const hasAny = CRAFT_FIELDS.some((k) => {
+      const s = String(r[k] || '').trim();
+      return s.length >= 10 && !/^(本段无|无|暂无|没有)/.test(s);
+    });
+    if (!hasAny) continue;
+    try {
+      ins.run(corpusId,
+        Number.isFinite(Number(r.chunk_index)) ? Number(r.chunk_index) : 0,
+        String(r.scene_patterns || ''), String(r.transition_craft || ''), String(r.foreshadowing || ''),
+        String(r.pacing_rhythm || ''), String(r.replicable_techniques || ''), String(r.concrete_examples || ''),
+        JSON.stringify(Array.isArray(r.characters) ? r.characters : []));
+    } catch { /* 单行失败不阻塞整库 */ }
+  }
+}
+
+export function getChunkCraftBlock(corporaIds, opts = {}) {
+  const maxChars = Number(opts.maxChars) > 0 ? Number(opts.maxChars) : 2400;
+  const ids = (Array.isArray(corporaIds) ? corporaIds : String(corporaIds).split(',').filter(Boolean))
+    .map(Number).filter(Number.isInteger);
+  if (!ids.length) return '';
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db.prepare(
+    `SELECT c.*, k.title FROM knowledge_chunk_craft c JOIN knowledge_corpora k ON k.id = c.corpus_id WHERE c.corpus_id IN (${placeholders})`
+  ).all(...ids);
+  if (!rows.length) return '';
+  const kw = String(opts.query || '').replace(/\s+/g, ' ').split(' ').filter((w) => w.length >= 2);
+  let picked;
+  if (kw.length) {
+    // 场景感知检索：按关键词命中计数排序，取前 6 块（正文生成时带章节标题/概要）
+    const scored = rows.map((r) => {
+      const blob = `${r.scene_patterns} ${r.transition_craft} ${r.foreshadowing} ${r.pacing_rhythm} ${r.replicable_techniques}`;
+      let hits = 0;
+      for (const w of kw) { let from = 0; while ((from = blob.indexOf(w, from)) !== -1) { hits++; from += w.length; } }
+      return { r, hits };
+    }).sort((a, b) => b.hits - a.hits);
+    picked = scored.slice(0, 6).map((x) => x.r);
+  } else {
+    // 无 query（方案阶段）：每库均匀取 3 块，呈现全书章法分布
+    const byCorpus = new Map();
+    for (const r of rows) {
+      if (!byCorpus.has(r.corpus_id)) byCorpus.set(r.corpus_id, []);
+      byCorpus.get(r.corpus_id).push(r);
+    }
+    picked = [];
+    for (const list of byCorpus.values()) {
+      const take = Math.min(3, list.length);
+      for (let i = 0; i < take; i++) picked.push(list[Math.floor((i * (list.length - 1)) / Math.max(1, take - 1))]);
+    }
+  }
+  const lines = [];
+  let total = 0;
+  for (const r of picked) {
+    let borrowed = [];
+    try { borrowed = JSON.parse(r.characters || '[]'); } catch { /* 解析失败不清洗 */ }
+    const scrub = (s) => (borrowed.length ? scrubNames(s, borrowed) : s);
+    const fields = [];
+    const pushField = (label, v) => {
+      const s = String(v || '').trim();
+      if (!s || s.length < 10 || /^(本段无|无|暂无|没有)/.test(s)) return;
+      fields.push(`${label}：${scrub(s).slice(0, 90)}`);
+    };
+    pushField('场景', r.scene_patterns);
+    pushField('过渡', r.transition_craft);
+    pushField('伏笔', r.foreshadowing);
+    pushField('节奏', r.pacing_rhythm);
+    pushField('技法', r.replicable_techniques);
+    if (!fields.length) continue;
+    const line = `◆ 《${r.title || '参考作品'}》第${Number(r.chunk_index) + 1}段：${fields.join('｜')}`;
+    if (total + line.length > maxChars) break;
+    lines.push(line);
+    total += line.length;
+  }
+  if (!lines.length) return '';
+  return `【参考作品章法示范（一手拆解：该书在同类场景的实际写法，含手法引用。仅学习其手法，其中人物/情节/地名一律不得用于本书）】\n${lines.join('\n')}`;
 }
 
 /**

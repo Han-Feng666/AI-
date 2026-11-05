@@ -488,6 +488,21 @@ CREATE TABLE IF NOT EXISTS knowledge_samples (
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_samples ON knowledge_samples(corpus_id, chunk_index);
+
+CREATE TABLE IF NOT EXISTS knowledge_chunk_craft (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  corpus_id INTEGER NOT NULL REFERENCES knowledge_corpora(id) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL DEFAULT 0,
+  scene_patterns TEXT DEFAULT '',
+  transition_craft TEXT DEFAULT '',
+  foreshadowing TEXT DEFAULT '',
+  pacing_rhythm TEXT DEFAULT '',
+  replicable_techniques TEXT DEFAULT '',
+  concrete_examples TEXT DEFAULT '',
+  characters TEXT DEFAULT '[]',
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_craft ON knowledge_chunk_craft(corpus_id, chunk_index);
 `);
 ensureColumn('novels', 'knowledge_corpus_ids', "knowledge_corpus_ids TEXT DEFAULT ''");
 ensureColumn('novels', 'skill_ids', "skill_ids TEXT DEFAULT '[]'");

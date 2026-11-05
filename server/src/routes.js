@@ -118,6 +118,7 @@ import {
   updateCorpusStatus, saveSamples, clearSamples, getSamples, getCorpusAnalysis,
   updateSampleTags, setCorpusTagStatus, getCorpusTagStats,
   getKnowledgeByGenres, formatKnowledgeBlock, getSampleSnippets, getUnlearnedCorporaTitles,
+  saveChunkCraftRows, getChunkCraftBlock,
   getNovelKnowledgeIds, getCorpusBorrowedNames
 } from './knowledge_store.js';
 import { getNovelSkillIds, getSkills, formatSkillsBlock, parseSkillFile, recommendSkillsForGenre } from './skill_store.js';
@@ -1294,17 +1295,26 @@ async function runKnowledgePipeline({ config, useOffline, ctrl, title, genre, au
 
     send({ type: 'progress', progress: 5, message: `正在用 AI 逐块分析（全文 ${text.length} 字，${chunks.length} 块，已开启限速保护避免触发 API 限流）…` });
 
+    // v1.4.132 逐块章法入库：块分析的 11 维结构数据（含过渡/伏笔/节奏原句引用）
+    // 此前用完即弃——综合报告只是全书平均概括，一手章法示范全部丢失。
+    // 零新增 LLM 调用：复用本块分析的解析结果，经 onChunkDone 钩子收集入库
+    const craftRows = [];
     const partialResults = await analyzeChunksRateLimited({
       config,
       ctrl,
       chunks,
       sse,
-      buildUserMessage: (chunk, chunkIndex) => `以下是${genre}题材小说《${title || '未命名'}》的第 ${chunkIndex + 1} 段文本：\n\n${chunk}`
+      buildUserMessage: (chunk, chunkIndex) => `以下是${genre}题材小说《${title || '未命名'}》的第 ${chunkIndex + 1} 段文本：\n\n${chunk}`,
+      onChunkDone: (chunkIndex, parsed) => { craftRows.push({ chunk_index: chunkIndex, ...parsed }); }
     });
 
     if (!partialResults.length) {
       updateCorpusStatus(corpusId, 'failed');
       throw new Error('所有段落分析均失败，请稍后重试或检查模型状态。');
+    }
+    if (craftRows.length) {
+      saveChunkCraftRows(corpusId, craftRows);
+      send({ type: 'status', message: `已保存 ${craftRows.length} 段一手章法示范（生成时按场景检索注入）` });
     }
 
     send({ type: 'progress', progress: 75, message: '正在综合各段分析结果…' });
@@ -4381,7 +4391,10 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
         return s ? `【片段】${scrubNames(s.slice(0, 500), getCorpusBorrowedNames([id]))}` : null;
       }).filter(Boolean).join('\n');
     }
-    const planKnowledgeBlock = knowledgeBlock + (planSamples ? `\n\n【已导入小说剧情参考（仅借鉴其节奏与冲突设置，禁止照抄剧情、禁止使用其中任何人物名/地名/情节）】\n${planSamples}` : '');
+    // v1.4.132 一手章法示范：方案阶段无具体场景，用均匀采样呈现全书章法
+    // （过渡怎么接/伏笔怎么埋/节奏怎么张弛的块级拆解，非全书平均概括）
+    const planCraftBlock = knowledgeIds.length ? getChunkCraftBlock(knowledgeIds, { maxChars: 2000 }) : '';
+    const planKnowledgeBlock = knowledgeBlock + (planSamples ? `\n\n【已导入小说剧情参考（仅借鉴其节奏与冲突设置，禁止照抄剧情、禁止使用其中任何人物名/地名/情节）】\n${planSamples}` : '') + planCraftBlock;
     if (planKnowledgeBlock) {
       send({ type: 'status', message: '已加载知识学习库参考，正在生成方案…' });
     }
@@ -6060,7 +6073,13 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
     const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
     let knowledgeSamples = '';
     let plotReferenceBlock = '';
+    // v1.4.132 一手章法示范：按本章标题/概要/钩子检索参考书同类场景的块级章法
+    // （综合报告是全书平均的二手概括，块级数据才是"这个场景人家实际怎么写"）
+    let chapterCraftBlock = '';
     if (knowledgeIds.length) {
+      const craftQuery = [existing?.title, existing?.summary, existing?.hook, existing?.arc_hint]
+        .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+      chapterCraftBlock = getChunkCraftBlock(knowledgeIds, { query: craftQuery, maxChars: 2400 });
       knowledgeSamples = knowledgeIds.map((id) => { const s = getSampleSnippets(id, 1800); return s ? scrubNames(s, getCorpusBorrowedNames([id])) : null; }).filter(Boolean).join('\n\n---\n\n').slice(0, 5000);
       // 汇总剧情参考：从各知识库提取可借鉴的剧情结构信息（只取结构描述，不注入含角色的原文片段）
       const plotRefs = knowledgeIds.map((id) => {
@@ -6100,7 +6119,7 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       constitution: constitution || '',
       characterVoices: charVoices || '',
       chapterTypeBlock,
-      knowledgeBlock: (knowledgeBlock + (knowledgeSamples ? KNOWLEDGE_SAMPLE_INTRO + knowledgeSamples : '') + plotReferenceBlock).trim(),
+      knowledgeBlock: (knowledgeBlock + (knowledgeSamples ? KNOWLEDGE_SAMPLE_INTRO + knowledgeSamples : '') + plotReferenceBlock + chapterCraftBlock).trim(),
       skillsBlock,
       genre: novel.genre,
       // v1.4.111 参考作品人物隔离铁律块（空名单时为空串，buildChapterSystem 自会跳过）
@@ -6201,7 +6220,7 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       }
     } catch { /* 动态召回失败走固定注入回退 */ }
     if (dynKnowledgeSamples) {
-      chapterSysOpts.knowledgeBlock = (knowledgeBlock + KNOWLEDGE_SAMPLE_INTRO + dynKnowledgeSamples + plotReferenceBlock).trim();
+      chapterSysOpts.knowledgeBlock = (knowledgeBlock + KNOWLEDGE_SAMPLE_INTRO + dynKnowledgeSamples + plotReferenceBlock + chapterCraftBlock).trim();
     }
     if (dynStyleSnippets) chapterSysOpts.styleSnippets = dynStyleSnippets;
     if (styleDNABlock) chapterSysOpts.styleDNA = styleDNABlock;
@@ -10773,17 +10792,24 @@ router.post('/knowledge/corpora/:id/relearn', async (req, res) => {
     const chunks = chunkWholeText(fullText);
     updateCorpusStatus(corpus.id, 'learning');
     send({ type: 'status', message: `重新深入学习：全文 ${fullText.length} 字，分成 ${chunks.length} 块分析…` });
+    const craftRows = [];
 
     const partialResults = await analyzeChunksRateLimited({
       config,
       ctrl,
       chunks,
       sse: { send },
-      buildUserMessage: (chunk, chunkIndex) => `以下是${corpus.genre || ''}题材小说《${corpus.title || '未命名'}》的第 ${chunkIndex + 1} 段文本：\n\n${chunk}`
+      buildUserMessage: (chunk, chunkIndex) => `以下是${corpus.genre || ''}题材小说《${corpus.title || '未命名'}》的第 ${chunkIndex + 1} 段文本：\n\n${chunk}`,
+      // v1.4.132 与学习管线同款：重新学习也重建一手章法库
+      onChunkDone: (chunkIndex, parsed) => { craftRows.push({ chunk_index: chunkIndex, ...parsed }); }
     });
     if (!partialResults.length) {
       updateCorpusStatus(corpus.id, 'failed');
       return end({ type: 'error', message: '所有段落分析均失败，请稍后重试或检查模型状态。' });
+    }
+    if (craftRows.length) {
+      saveChunkCraftRows(corpus.id, craftRows);
+      send({ type: 'status', message: `已更新 ${craftRows.length} 段一手章法示范` });
     }
 
     send({ type: 'progress', progress: 75, message: '正在综合各段分析结果…' });
