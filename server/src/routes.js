@@ -927,8 +927,9 @@ async function analyzeChunksRateLimited({ config, ctrl, chunks, buildUserMessage
 
   async function processChunk(chunkIndex) {
     const chunk = chunks[chunkIndex];
-    // v1.4.110：重试 4→3 + maxTokens 1500→1200——分析输出是结构化 JSON，
-    // 1200 token 足够；失败块少一次重试让整体失败更快收敛，不拖慢大局
+    // v1.4.110：重试 4→3；v1.4.131：maxTokens 1200→3000——块分析从 8 维 1-2 句
+    // 扩到 11 维 2-4 句（新增过渡/伏笔/节奏三维度），1200 token 装不下会被截断成
+    // 非法 JSON 反而触发重试；失败块重试仍 3 次不变
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (aborted) return;
       try {
@@ -938,7 +939,7 @@ async function analyzeChunksRateLimited({ config, ctrl, chunks, buildUserMessage
           { role: 'user', content: buildUserMessage(chunk, chunkIndex) }
         ], {
           ctrl,
-          maxTokens: 1200,
+          maxTokens: 3000,
           streamIdleTimeout: 600000
         });
         if (r?.content) {
@@ -1066,8 +1067,10 @@ function chunkWholeText(text) {
 // v1.4.110：综合阶段输入压缩——逐块结果 JSON 紧凑化 + 超长字段截断。
 // 原来直接 JSON.stringify(results, null, 2) 把每块全部字段带缩进塞给综合请求，
 // 60 块时 user prompt 可达数万 token，综合阶段既慢又贵还容易截断。
-// 这里每个字段截 500 字、整体再封顶，综合质量基本无损（综合要的是特征不是全文）
-function compactPartialResults(results, maxFieldLen = 500, maxTotal = 60000) {
+// 这里整体封顶，综合质量基本无损（综合要的是特征不是全文）。
+// v1.4.131：单字段截断 500→800——块分析已扩到 11 维 2-4 句，800 字保留住
+// 结构维度（过渡引用/伏笔原句）的关键信息，60K 总封顶不变仍兜底
+function compactPartialResults(results, maxFieldLen = 800, maxTotal = 60000) {
   const compact = (results || []).map((r) => {
     if (!r || typeof r !== 'object') return r;
     const out = {};
@@ -1331,13 +1334,15 @@ async function runKnowledgePipeline({ config, useOffline, ctrl, title, genre, au
     }
 
     send({ type: 'progress', progress: 100, message: '学习完成！' });
-    // v1.4.130 学习产物体检（用户实报"并没有真正学习"）：每块分析输出被压缩在 1200
-    // token 内，弱模型容易产出"文笔流畅/节奏明快"式空话——8 个核心维度大多缺失或
+    // v1.4.130 学习产物体检（用户实报"并没有真正学习"）：块分析输出曾被压在 1200
+    // token 内，弱模型容易产出"文笔流畅/节奏明快"式空话——核心维度大多缺失或
     // 不足 40 字时，注入生成链路等于没注入。静默标 learned 是假成功，必须警告用户。
-    const SE_QUALITY_FIELDS = ['writing_style', 'plot_patterns', 'logic_rules', 'worldview', 'character_craft', 'scene_patterns', 'replicable_techniques', 'concrete_examples'];
+    // v1.4.131：维度 8→11（新增过渡/伏笔/节奏），阈值改为按维度数自适应过半
+    const SE_QUALITY_FIELDS = ['writing_style', 'plot_patterns', 'logic_rules', 'worldview', 'character_craft', 'scene_patterns', 'transition_craft', 'foreshadowing', 'pacing_rhythm', 'replicable_techniques', 'concrete_examples'];
     const filledCount = SE_QUALITY_FIELDS.filter((k) => parsed[k] && String(parsed[k]).trim().length >= 40).length;
-    if (filledCount < 4) {
-      send({ type: 'status', message: `警告：学习完成但产物质量低——8 个核心维度仅 ${filledCount} 个有实质内容（需要具体的技法/结构描述而非"文笔流畅"式空话），生成时能参考的信息很少。建议检查模型配置后删除本库重新学习。` });
+    const halfMark = Math.ceil(SE_QUALITY_FIELDS.length / 2);
+    if (filledCount < halfMark) {
+      send({ type: 'status', message: `警告：学习完成但产物质量低——${SE_QUALITY_FIELDS.length} 个核心维度仅 ${filledCount} 个有实质内容（需要具体的技法/结构描述而非"文笔流畅"式空话），生成时能参考的信息很少。建议检查模型配置后删除本库重新学习。` });
     }
     updateCorpusStatus(corpusId, 'learned', { analysis: JSON.stringify(parsed, null, 2), learnedAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
     send({ type: 'status', message: '学习完成！该知识库已可在新建小说时勾选使用。' });

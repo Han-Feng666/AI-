@@ -108,10 +108,10 @@ test('v130: 方案与正文路由对未学完库显式提示', () => {
 
 // ===== 4. 学习产物体检（空壳警告） =====
 
-test('v130: 学习完成后 8 维空壳检测', () => {
-  const seg = routesSrc.match(/\/\/ v1\.4\.130 学习产物体检[\s\S]*?const SE_QUALITY_FIELDS[\s\S]*?filledCount[\s\S]*?if \(filledCount < 4\) \{[\s\S]*?警告：学习完成但产物质量低/);
+test('v130: 学习完成后空壳检测（v131 已演进为 11 维自适应过半阈值）', () => {
+  const seg = routesSrc.match(/\/\/ v1\.4\.130 学习产物体检[\s\S]*?const SE_QUALITY_FIELDS[\s\S]*?filledCount[\s\S]*?halfMark[\s\S]*?if \(filledCount < halfMark\) \{[\s\S]*?警告：学习完成但产物质量低/);
   assert.ok(seg, '应存在学习产物体检段');
-  assert.ok(routesSrc.includes("['writing_style', 'plot_patterns', 'logic_rules', 'worldview', 'character_craft', 'scene_patterns', 'replicable_techniques', 'concrete_examples']"), '体检字段应为知识分析 8 维');
+  assert.ok(routesSrc.includes("['writing_style', 'plot_patterns', 'logic_rules', 'worldview', 'character_craft', 'scene_patterns', 'transition_craft', 'foreshadowing', 'pacing_rhythm', 'replicable_techniques', 'concrete_examples']"), '体检字段应为知识分析 11 维（含过渡/伏笔/节奏）');
   assert.ok(routesSrc.includes('length >= 40'), '实质内容门槛应为 40 字（低于此为空话）');
   assert.ok(routesSrc.includes('建议检查模型配置后删除本库重新学习'), '空壳应警告用户重学而非静默标 learned');
 });

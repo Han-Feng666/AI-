@@ -290,9 +290,9 @@ test('chunkWholeText 超长文本抽样至 48 块且保首尾', () => {
 
 // ========== 13. compactPartialResults 压缩 ==========
 
-test('compactPartialResults 超长字段截断到 500 字', () => {
+test('compactPartialResults 超长字段截断（v131 已演进为 800 字）', () => {
   const out = JSON.parse(compactPartialResults([{ writing_style: 'x'.repeat(1000), tags: ['a', 'b'] }]));
-  assert.equal(out[0].writing_style.length, 501, '500 字 + 省略号');
+  assert.equal(out[0].writing_style.length, 801, '800 字 + 省略号');
   assert.ok(out[0].writing_style.endsWith('…'));
   assert.deepEqual(out[0].tags, ['a', 'b'], '短数组原样保留');
 });
@@ -301,8 +301,9 @@ test('compactPartialResults 超总量递归减半字段长度', () => {
   const results = Array.from({ length: 200 }, (_, i) => ({ k: String(i).padStart(3, '0'), v: 'y'.repeat(600) }));
   const out = JSON.parse(compactPartialResults(results));
   assert.equal(out.length, 200, '块数不丢');
+  // v131 起默认 800：600 字字段首轮不截，总量超 60K 后递归 400 → 仍超 → 200，最终 201
   for (const r of out) {
-    assert.ok(r.v.length <= 251, `递归减半后字段应 ≤250+省略号，实际 ${r.v.length}`);
+    assert.ok(r.v.length <= 201, `递归减半后字段应 ≤200+省略号，实际 ${r.v.length}`);
   }
 });
 

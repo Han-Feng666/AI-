@@ -171,6 +171,11 @@ export function formatKnowledgeBlock(corporaIds, maxChars = 4000) {
         if (parsed.worldview) parts.push(`世界观：${scrub(parsed.worldview)}`);
         if (parsed.character_craft) parts.push(`人物：${scrub(parsed.character_craft)}`);
         if (parsed.scene_patterns) parts.push(`场景：${scrub(parsed.scene_patterns)}`);
+        // v1.4.131 新增 3 个结构技法维度——学习库"吃透"参考书的核心：
+        // 过渡怎么接、伏笔怎么埋怎么收、节奏怎么张弛，方案/正文生成时直接可操作
+        if (parsed.transition_craft) parts.push(`过渡：${scrub(parsed.transition_craft)}`);
+        if (parsed.foreshadowing) parts.push(`伏笔：${scrub(parsed.foreshadowing)}`);
+        if (parsed.pacing_rhythm) parts.push(`节奏：${scrub(parsed.pacing_rhythm)}`);
         if (parsed.replicable_techniques) parts.push(`技法：${scrub(parsed.replicable_techniques)}`);
         if (parsed.concrete_examples) parts.push(`范文：${scrub(parsed.concrete_examples)}`);
         analysis = parts.join('\n');
