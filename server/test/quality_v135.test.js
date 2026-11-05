@@ -64,9 +64,11 @@ test('v135: saveChunkCraftRows 行为验证——全维度入库（真实 DB）'
 
 test('v135: derive-style 路由复用块分析与切片，不重跑切块/打标', () => {
   assert.ok(routesSrc.includes("router.post('/knowledge/corpora/:id/derive-style'"), '应注册衍生路由');
-  const seg = routesSrc.match(/derive-style[\s\S]{0,4000}?end\(\{ type: 'done', data: \{ styleId/);
-  assert.ok(seg, '衍生路由应有 done 响应');
+  // v1.4.137 实现抽到公共函数 deriveStyleFromCorpus（导入即双学共用），路由只做 SSE 包装
+  const seg = routesSrc.match(/async function deriveStyleFromCorpus\([\s\S]{0,5000}?\n\}/);
+  assert.ok(seg, '应有公共衍生函数（学习管线自动同步与手动路由共用）');
   const s = seg[0];
+  assert.ok(routesSrc.includes("end({ type: 'done', data: result })"), '衍生路由应有 done 响应');
   assert.ok(s.includes('FROM knowledge_chunk_craft'), '应直接读块分析表（复用）');
   assert.ok(s.includes('compactPartialResults(partials)'), '应用已存块分析做综合原料');
   assert.ok(s.includes('system: STYLE_ANALYZE_SYSTEM'), '综合应用 15 维风格提示词');
@@ -78,8 +80,9 @@ test('v135: derive-style 路由复用块分析与切片，不重跑切块/打标
 });
 
 test('v135: 衍生幂等（同名覆盖重建）+ 前置校验', () => {
-  const seg = routesSrc.match(/derive-style[\s\S]{0,4000}?startSSE/);
-  assert.ok(seg, '应有衍生路由前置校验段');
+  // v1.4.137 前置校验移入公共函数
+  const seg = routesSrc.match(/async function deriveStyleFromCorpus\([\s\S]{0,3000}?onStatus\?\.\('/);
+  assert.ok(seg, '应有公共衍生函数前置校验段');
   assert.ok(seg[0].includes("corpus.status !== 'learned'"), '未学完的库应拒绝衍生');
   assert.ok(seg[0].includes('没有块级分析数据'), '旧库（无块分析）应提示先重新学习');
   assert.ok(routesSrc.includes('SELECT id FROM styles WHERE name = ?'), '同名风格应查出并删除（幂等覆盖）');

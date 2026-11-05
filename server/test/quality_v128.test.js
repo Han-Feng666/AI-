@@ -133,7 +133,7 @@ test('v128: 评审升级五维，含 distinctiveness 换皮判定，阈值 24→
 test('v128: 定向重写要求含换皮禁令', () => {
   const m = routesSrc.match(/const rewritePrompt = `([\s\S]*?)`;/);
   assert.ok(m, '应定义 rewritePrompt');
-  assert.ok(m[1].includes('主线骨架/优势机制/冲突形态至少两项换新'), '重写应要求骨架级换新');
+  assert.ok(m[1].includes('主角身份档位/金手指成长模式/主线骨架/优势机制/冲突形态/开局行动路径至少两项换新'), '重写应要求骨架级换新（v1.4.136 扩为六项口径）');
   assert.ok(m[1].includes('严禁只换名字换皮'), '重写应禁换名式假重写');
   // v1.4.125 既有要求保持
   assert.ok(m[1].includes('主角能调动的资源与权限必须和身份地位匹配'));

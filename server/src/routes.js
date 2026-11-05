@@ -1357,6 +1357,18 @@ async function runKnowledgePipeline({ config, useOffline, ctrl, title, genre, au
     updateCorpusStatus(corpusId, 'learned', { analysis: JSON.stringify(parsed, null, 2), learnedAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
     send({ type: 'status', message: '学习完成！该知识库已可在新建小说时勾选使用。' });
 
+    // v1.4.137 导入即双学：知识库学习完成后自动衍生风格库（复用全部块分析，
+    // 仅新增 1 次综合调用约 30 秒），用户无需再手动"转为文风库"。
+    // 失败不回滚 learned——知识库照常可用，可稍后在列表里手动点"转为文风库"补齐。
+    if (!ctrl.signal.aborted) {
+      try {
+        const styleResult = await deriveStyleFromCorpus(corpusId, config, (msg) => send({ type: 'status', message: `文风库同步中：${msg}` }));
+        send({ type: 'status', message: `文风库已同步生成《${styleResult.styleName}》（复用 ${styleResult.reusedChunks} 段块分析），新建小说时风格库与知识库可同时勾选。` });
+      } catch (e) {
+        send({ type: 'status', message: `文风库自动生成失败（知识库学习成果不受影响，可稍后在知识库列表点"转为文风库"补齐）：${e.message}` });
+      }
+    }
+
     return { corpusId, analysis: parsed };
   } catch (e) {
     try { updateCorpusStatus(corpusId, 'failed'); } catch { /* 状态更新失败忽略 */ }
@@ -2408,6 +2420,32 @@ ${blocks.join('\n\n')}`;
   const CONFLICT_FANTASY = ['宗门资源争夺（灵脉/丹药/名额的归属之争）', '大比与排位之争（名次背后是资源与话语权）', '同代天骄压顶（强敌挡在前进路上，绕不开）', '师门/道统之争（新旧路线水火不容）', '势力扩张与卫戍（宗门/家族的地盘攻防）', '功法丹方失传与争夺（残页/配方引各方抢夺）', '宗门倾轧与站队（内斗漩涡把主角卷进去）', '异族/妖兽压境（外患倒逼内合，主角在防线上崛起）', '身世与传承之秘（有人不想让它公开，博弈而非查案）', '规则漏洞（用修炼体系允许的方式钻空子翻盘）'];
   const conflictPool = isRomance ? CONFLICT_RELATIONAL : (hasTrueFantasyTag(genreList.join(' ')) ? CONFLICT_FANTASY : CONFLICT_GENERAL);
   const conflictSlots = shuffle(conflictPool).slice(0, ideaCount);
+  // v1.4.136 金手指成长模式轴（按序硬分配）。用户实报三条创意金手指全是
+  // "积累蓄势型"（吞兵上限随境界翻倍/剑意日日自蓄/晨昏余音可再生）——具体能力
+  // 不同但成长模式同构，批内换皮的又一形态。模式层按序钉死，能力具体化自由。
+  const GF_PATTERNS = [
+    '转化汲取型（能力从外部对象上夺取/炼化/继承而来，每得一份消化一份，来源会枯竭，逼主角不断找更强的对象下手）',
+    '规则洞察型（主角看穿或操纵某个体系的规则漏洞/隐藏条文，规则本身就是力量，赢在玩法而非蛮力）',
+    '赋予承诺型（能力来自一次性的奇遇/绑定/契约，能力本身固定，成长在于开发出别人想不到的用法）',
+    '交易对价型（每次动用能力都要当场付出可再生对价——人情/资源/时间/把柄，算计成本成为玩法核心；严禁寿命/记忆/情感等牺牲型代价）',
+    '推演复盘型（能力核心是信息优势——预演/回溯/窥探因果片段，用信息差在局里占先，赢在算不在打）',
+    '共生反噬型（能力与一个有自主意志的存在绑定共存，彼此借力也互相牵制，成长在于驯服与磨合关系）',
+    '场域主宰型（能力展开一片自己的场域，场内规则由主角临时定、场外无效，博弈在于把对手引进场）'
+  ];
+  // v1.4.136 主角身份档位轴（按序硬分配）。用户实报三条创意主角全是"底层边缘
+  // 蛰伏者"（器库看守/符铺学徒/守夜杂役）——具体职业不同但社会位置档位全同。
+  // 档位按序钉死，具体职业处境由题材自由落地。
+  const ID_TIERS = [
+    '底层蛰伏者（边缘岗位/杂役/学徒，被轻视但自有乾坤）',
+    '陨落重起者（曾经的天才/掌权者跌落谷底，带着旧日资本与旧怨从低谷重新爬起）',
+    '伪装潜伏者（真实身份或实力必须藏住，表面是另一副面孔，身份暴露是悬在头上的最大危机）',
+    '体制内新人（刚进入组织/门派/机构的新成员，在正式框架内晋升，规则内博弈）',
+    '在野散人（无门无派的独立者，靠手艺/名声/人脉立足，不受体制约束也不受其保护）',
+    '执棋代理人（代表或依附某个强者/势力在台前行动，替人出手时夹带私心）',
+    '上位者困境（开局就有身份/权位/资源，但位置本身是火坑——被人盯、被规则困、被期待绑架）'
+  ];
+  const patternSlots = shuffle(GF_PATTERNS).slice(0, ideaCount);
+  const tierSlots = shuffle(ID_TIERS).slice(0, ideaCount);
   // 第四差异化轴：开场驱动形态（v1.4.82）。实锤——只勾玄幻时，整批都是
   // "亡故长辈留遗物/遗言 → 低阶少年凭能力收集/交付"同一种开局骨架。
   // 前几轴管的是"用什么能力、什么身份、什么冲突"，管不到"为什么故事从这一刻开始"。
@@ -2452,10 +2490,15 @@ ${blocks.join('\n\n')}`;
   // 生成后另有确定性换皮查重门兜底（reviewAndRewrite 预扫 1.5）。
   const axisBlock = `本批 ${ideaCount} 个创意防雷同的硬规则（v1.4.128：用户实报"生成的创意是同一剧情只改名字，重生成多少次都一样"——差异轴从可选参考升级为骨架分配）：
 - 核心冲突机制按序分配：第 1 条创意用候选清单第 1 个机制作主线冲突骨架，第 2 条用第 2 个，依此类推——机制措辞可以改写得更有画面感，但骨架机制本身不得替换成清单之外的套路。以"比赛/竞赛/名次"为主线的创意全批至多一条。
-- 核心优势、主角身份、开场形态三项保持自由：候选方向是首选基线，可以在贴合题材的前提下自创更强的方向，但自创后同批各条彼此必须不同（例如严禁整批都收敛成"底层身份+隐藏实力被高层忽视"或"偷养神兽/宝物瞒过所有人"这一类同构形态）。
+- 金手指成长模式按序分配：第 1 条创意的金手指用候选成长模式清单第 1 个模式，第 2 条用第 2 个，依此类推——具体能力表现贴合题材自由发挥，但成长模式骨架不得替换（v1.4.136 用户实报：三条创意金手指全是"资源随时间积累、用掉清零重蓄"式积累蓄势型，具体能力不同照样算同构换皮）。
+- 主角身份档位按序分配：第 1 条创意的主角用候选身份档清单第 1 档，第 2 条用第 2 档，依此类推——具体职业/处境贴合题材自由落地，但社会位置档位不得替换（v1.4.136 用户实报：三条创意主角全是"底层边缘蛰伏者"，器库看守/符铺学徒/守夜杂役只是换皮）。
+- 核心优势、主角身份的具体职业、开场形态保持自由：候选方向是首选基线，可以在贴合题材的前提下自创更强的方向，但自创后同批各条彼此必须不同（例如严禁整批都收敛成"底层身份+隐藏实力被高层忽视"或"偷养神兽/宝物瞒过所有人"这一类同构形态）。
 - 每个创意的 core_contrast（反常识内核）机制互不相同；每条创意都要有一个"只有这个故事才有"的钩子，不要为贴合候选而写平庸。
-- 本批任何两条创意遮住主角名与题材词后不得是同一个故事——主线骨架、优势/金手指机制、冲突形态三项中有两项相同即视为换皮雷同，必须推倒重想其中一条。
+- 本批任何两条创意遮住主角名与题材词后不得是同一个故事——主角身份档位、金手指成长模式、主线骨架、优势/金手指具体机制、冲突形态、开局行动路径六项中有两项相同即视为换皮雷同，必须推倒重想其中一条（金手指具体能力不同但成长模式相同也计一项相同）。
+- 本批各创意的世界观专有设定彼此独立：王朝/宗门/机构/门派/地理/体系等专有名词严禁跨创意沿用（后面的创意不得借用前面创意已出现的专有设定名）。
 候选核心优势方向（首选基线，可升级）：${gfSlots.join(' ／ ')}
+候选金手指成长模式（按序分配，模式不得替换）：${patternSlots.join(' ／ ')}
+候选主角身份档位（按序分配，档位不得替换）：${tierSlots.join(' ／ ')}
 候选主角身份方向（首选基线，可升级）：${idSlots.join(' ／ ')}
 候选核心冲突机制（按序分配，机制不得替换）：${conflictSlots.join(' ／ ')}
 候选开场驱动形态（首选基线，可升级）：${driveSlots.join(' ／ ')}${gfSlotNote}
@@ -2636,7 +2679,25 @@ ${axisBlock}
       if (list.length < beforeSalvage) {
         send({ type: 'status', message: `剔除 ${beforeSalvage - list.length} 个内容残缺的半成品创意` });
       }
-      list = list.map((it, i) => ({
+      // v1.4.136 标点归一化：模型中文输出混入半角逗号/冒号/分号（用户实报三条
+      // 创意全文半角标点——最显眼的 AI 味信号之一）。中文语境（≥8 个中文字符）
+      // 确定性替换为全角；纯英文/数字/短标签字段（genre、时间、编号）原样保留。
+      // 格式级修复零内容风险，直接改写而非打回重写。深度递归覆盖嵌套对象。
+      const normDeep = (v) => {
+        if (typeof v === 'string') {
+          return (v.match(/[\u4e00-\u9fff]/g) || []).length >= 8
+            ? v.replace(/,/g, '，').replace(/;/g, '；').replace(/:/g, '：')
+            : v;
+        }
+        if (Array.isArray(v)) return v.map(normDeep);
+        if (v && typeof v === 'object') {
+          const out = {};
+          for (const [k, val] of Object.entries(v)) out[k] = normDeep(val);
+          return out;
+        }
+        return v;
+      };
+      list = list.map((it, i) => normDeep({
         id: `idea-${Date.now()}-${i}`,
         title: String(it.title || `创意${i + 1}`),
         genre: String(it.genre || ''),
@@ -3245,6 +3306,31 @@ ${axisBlock}
           }
         }
       }
+      // 预扫 1.6：生成残留物硬伤（v1.4.136，确定性、零成本）。
+      // 用户实报："守夜杂役宋沉？不——宋迟"直接放行——模型自我更正的草稿痕迹
+      // 泄漏进成品，是最显眼的 AI 味硬伤。只拦高置信形态（问号引导的中途改口/
+      // 更正标记），"不是X，是Y"这类合法修辞与"不对劲"等词语不命中；命中即整条
+      // weak 走定向重写（残留需要语义理解才能修复，正则自动改写风险高）。
+      {
+        const DRAFT_ARTIFACT_RE = /[?？]\s*(?:不[—－\-]{1,2}|不对[，,。！]|不是[，,。！])|更正[:：]|（更正[:：]/;
+        const valsOf = (o) => {
+          if (Array.isArray(o)) return o;
+          if (o && typeof o === 'object') return Object.values(o);
+          return [];
+        };
+        for (let i = 0; i < list.length; i++) {
+          if (weakIdx.includes(i)) continue;
+          const it = list[i];
+          const blob = [it.title, it.hook, it.logline, it.core_contrast, it.world_stage, it.potential_risk,
+            ...valsOf(it.selling_point), ...valsOf(it.outline_H5),
+            ...valsOf(it.protagonist), ...valsOf(it.protagonist2), ...valsOf(it.story_engine)
+          ].map((v) => String(v || '')).join('\n');
+          if (DRAFT_ARTIFACT_RE.test(blob)) {
+            weakIdx.push(i);
+            reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：正文残留模型自我更正的草稿痕迹（"某名字？不——另一名字"式的中途改口）——重写时删掉所有自我更正与注释痕迹，直接给出定稿表述`);
+          }
+        }
+      }
       // 预扫二：LLM 评审兜底（时间预算允许时），与预扫一并集
       if (elapsedMs() <= IDEAS_TIME_BUDGET_MS * 0.6) {
         // v1.4.129：评审是非流式静默调用（30-90 秒无任何反馈），必须显式告知用户
@@ -3281,7 +3367,7 @@ ${axisBlock}
       if (!weakIdx.length) return list;
       send({ type: 'status', message: `质量评审发现 ${weakIdx.length} 个创意不达标，正在定向重写…` });
       const weakList = weakIdx.map((i) => list[i]);
-      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）；重写后的每条创意必须与本批其他创意及用户已生成过的创意明显不同——主线骨架/优势机制/冲突形态至少两项换新，严禁只换名字换皮。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
+      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）；重写后的每条创意必须与本批其他创意及用户已生成过的创意明显不同——主角身份档位/金手指成长模式/主线骨架/优势机制/冲突形态/开局行动路径至少两项换新（身份档位指社会位置形态如底层蛰伏/陨落重起/伪装潜伏/体制内新人，金手指成长模式指积累蓄势/转化汲取/规则洞察/赋予承诺/交易对价/推演复盘这类能力成长骨架——具体能力不同但模式相同不算换新），世界观专有设定（王朝/宗门/机构/地名）严禁与本批其他创意重名，严禁只换名字换皮。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
       try {
         const out = await runIdeaGen(rewritePrompt, '正在定向重写不达标创意');
         const rewritten = extractArray(out);
@@ -10849,6 +10935,18 @@ router.post('/knowledge/corpora/:id/relearn', async (req, res) => {
 
     updateCorpusStatus(corpus.id, 'learned', { analysis: JSON.stringify(parsed, null, 2), learnedAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
     send({ type: 'progress', progress: 100, message: '重新学习完成！' });
+
+    // v1.4.137 导入即双学：重新深入学习重建了块分析数据，风格库同步刷新
+    // （幂等覆盖同名衍生风格）。失败不回滚 learned，可手动"转为文风库"补齐。
+    if (!ctrl.signal.aborted) {
+      try {
+        const styleResult = await deriveStyleFromCorpus(corpus.id, config, (msg) => send({ type: 'status', message: `文风库同步中：${msg}` }));
+        send({ type: 'status', message: `文风库已同步刷新《${styleResult.styleName}》。` });
+      } catch (e) {
+        send({ type: 'status', message: `文风库自动刷新失败（知识库学习成果不受影响，可稍后手动"转为文风库"补齐）：${e.message}` });
+      }
+    }
+
     end({ type: 'done', data: { corpus: getCorpus(corpus.id), analysis: parsed } });
   } catch (e) {
     try { updateCorpusStatus(corpus.id, 'failed'); } catch { /* 忽略 */ }
@@ -10862,76 +10960,81 @@ router.post('/knowledge/corpora/:id/relearn', async (req, res) => {
 // 导入两次等于重复学习。衍生只做差异部分：15 维风格综合（1 次调用）+
 // 切片复制 + DNA 统计，全程约 30 秒。块分析 11 维已全量落库
 // （knowledge_chunk_craft），切片/标签直接从 knowledge_samples 复制。
+// v1.4.137 知识库→风格库衍生核心（导入即双学）：
+// 块分析（最贵的一步，10-20 分钟）两条库共用——同一本书导入两次等于重复学习。
+// 衍生只做差异部分：15 维风格综合（1 次调用）+ 切片复制 + DNA 统计，约 30 秒。
+// 三个调用方：知识学习管线 learned 后自动同步、重新深入学习完成后自动同步、
+// 本路由手动触发（补齐/重跑）。onStatus 可选进度回调。
+// 抛错由调用方兜底：自动链路只警告不回滚 learned，手动路由转 SSE error。
+async function deriveStyleFromCorpus(corpusId, config, onStatus) {
+  const corpus = db.prepare('SELECT * FROM knowledge_corpora WHERE id = ?').get(Number(corpusId));
+  if (!corpus) throw new Error('知识库不存在');
+  if (corpus.status !== 'learned') throw new Error('该知识库尚未学习完成，无法衍生风格库');
+  const craftRows = db.prepare('SELECT * FROM knowledge_chunk_craft WHERE corpus_id = ? ORDER BY chunk_index').all(Number(corpusId));
+  if (!craftRows.length) throw new Error('该知识库没有块级分析数据（v1.4.132 前导入的旧库请先"重新深入学习"补齐）');
+  const samples = db.prepare('SELECT * FROM knowledge_samples WHERE corpus_id = ? ORDER BY chunk_index').all(Number(corpusId));
+  const styleName = `${corpus.title || '参考作品'}（文风）`.slice(0, 60);
+  onStatus?.(`复用 ${craftRows.length} 段块分析结果，综合 15 维文风报告…`);
+  const partials = craftRows.map((r) => {
+    let characters = [];
+    try { characters = JSON.parse(r.characters || '[]'); } catch { /* 忽略 */ }
+    return {
+      writing_style: r.writing_style, plot_patterns: r.plot_patterns, logic_rules: r.logic_rules,
+      worldview: r.worldview, character_craft: r.character_craft, scene_patterns: r.scene_patterns,
+      transition_craft: r.transition_craft, foreshadowing: r.foreshadowing, pacing_rhythm: r.pacing_rhythm,
+      replicable_techniques: r.replicable_techniques, concrete_examples: r.concrete_examples, characters
+    };
+  });
+  const r = await synthesizeWithRateLimit({
+    config, system: STYLE_ANALYZE_SYSTEM,
+    user: `以下是对同一部小说《${corpus.title || '未命名'}》不同段落的分析结果，请综合为一份统一的风格分析 JSON：\n\n${compactPartialResults(partials)}`,
+    sse: { send: (m) => { if (m && m.message && onStatus) onStatus(m.message); } }
+  });
+  const rawAnalysis = extractJson(r?.content || '');
+  if (!rawAnalysis) throw new Error('文风报告综合失败（结果无法解析），请重试或更换模型。');
+  const examples = Array.isArray(rawAnalysis.example) ? rawAnalysis.example.join('\n') : '';
+  const analysis = { ...rawAnalysis };
+  delete analysis.example;
+  onStatus?.('正在计算风格 DNA（量化文风画像）…');
+  let styleDNA = null;
+  try {
+    const fullText = samples.map((s) => s.text).join('\n');
+    const dnaSample = fullText.length > 120000
+      ? fullText.slice(0, 50000) + '\n' + fullText.slice(Math.floor(fullText.length * 0.35), Math.floor(fullText.length * 0.35) + 40000) + '\n' + fullText.slice(-30000)
+      : fullText;
+    styleDNA = computeStyleDNA(dnaSample);
+  } catch { /* DNA 计算失败不影响风格入库 */ }
+  onStatus?.('正在复制样本切片到风格库…');
+  // 幂等：同名风格已衍生过则覆盖重建（name 唯一标识衍生来源）
+  const existingStyle = db.prepare('SELECT id FROM styles WHERE name = ?').get(styleName);
+  if (existingStyle) db.prepare('DELETE FROM styles WHERE id = ?').run(existingStyle.id);
+  const info = db.prepare('INSERT INTO styles (name, notes, analysis, source_text, style_samples, style_dna) VALUES (?,?,?,?,?,?)')
+    .run(styleName, `由知识库《${corpus.title}》衍生（导入自动同步）`, JSON.stringify(analysis),
+      samples.map((s) => s.text).join('\n').slice(0, 200000), examples, styleDNA ? JSON.stringify(styleDNA) : '');
+  const styleId = info.lastInsertRowid;
+  // 切片复制：沿用知识库已打的场景标签与关键词（打标是 LLM 调用大头，绝不重跑）
+  const slices = samples.map((s, i) => ({
+    slice_index: i, text: s.text,
+    scene_tags: (() => { try { return JSON.parse(s.scene_tags || '[]'); } catch { return []; } })(),
+    keywords: s.keywords || ''
+  }));
+  if (slices.length) {
+    try { saveStyleSlices(styleId, slices); } catch { /* 切片入库失败不影响风格保存 */ }
+  }
+  return { styleId, styleName, sliceCount: slices.length, reusedChunks: craftRows.length };
+}
+
 router.post('/knowledge/corpora/:id/derive-style', async (req, res) => {
   const corpus = db.prepare('SELECT * FROM knowledge_corpora WHERE id = ?').get(Number(req.params.id));
   if (!corpus) return res.status(404).json({ error: '知识库不存在' });
-  if (corpus.status !== 'learned') return res.status(400).json({ error: '该知识库尚未学习完成，无法衍生风格库' });
-  const craftRows = db.prepare('SELECT * FROM knowledge_chunk_craft WHERE corpus_id = ? ORDER BY chunk_index').all(Number(req.params.id));
-  if (!craftRows.length) return res.status(400).json({ error: '该知识库没有块级分析数据（v1.4.132 前导入的旧库请先"重新深入学习"补齐）' });
-  const samples = db.prepare('SELECT * FROM knowledge_samples WHERE corpus_id = ? ORDER BY chunk_index').all(Number(req.params.id));
   const { config, error } = requireLLM();
   if (error) return res.status(400).json({ error: error.message });
-
   const { ctrl, send, end } = startSSE(req, res);
   try {
     resetLimiter();
-    // 幂等：同名风格已衍生过则覆盖重建（name 唯一标识衍生来源）
-    const styleName = `${corpus.title || '参考作品'}（文风）`.slice(0, 60);
-    send({ type: 'status', message: `复用知识库 ${craftRows.length} 段块分析结果，正在综合 15 维文风报告（约 30 秒）…` });
-    const partials = craftRows.map((r) => {
-      let characters = [];
-      try { characters = JSON.parse(r.characters || '[]'); } catch { /* 忽略 */ }
-      return {
-        writing_style: r.writing_style, plot_patterns: r.plot_patterns, logic_rules: r.logic_rules,
-        worldview: r.worldview, character_craft: r.character_craft, scene_patterns: r.scene_patterns,
-        transition_craft: r.transition_craft, foreshadowing: r.foreshadowing, pacing_rhythm: r.pacing_rhythm,
-        replicable_techniques: r.replicable_techniques, concrete_examples: r.concrete_examples, characters
-      };
-    });
-    const r = await synthesizeWithRateLimit({
-      config, ctrl,
-      system: STYLE_ANALYZE_SYSTEM,
-      user: `以下是对同一部小说《${corpus.title || '未命名'}》不同段落的分析结果，请综合为一份统一的风格分析 JSON：\n\n${compactPartialResults(partials)}`,
-      sse: { send }
-    });
-    const rawAnalysis = extractJson(r?.content || '');
-    if (!rawAnalysis) {
-      return end({ type: 'error', message: '文风报告综合失败（结果无法解析），请重试或更换模型。' });
-    }
-    const examples = Array.isArray(rawAnalysis.example) ? rawAnalysis.example.join('\n') : '';
-    const analysis = { ...rawAnalysis };
-    delete analysis.example;
-
-    send({ type: 'status', message: '正在计算风格 DNA（量化文风画像）…' });
-    let styleDNA = null;
-    try {
-      const fullText = samples.map((s) => s.text).join('\n');
-      const dnaSample = fullText.length > 120000
-        ? fullText.slice(0, 50000) + '\n' + fullText.slice(Math.floor(fullText.length * 0.35), Math.floor(fullText.length * 0.35) + 40000) + '\n' + fullText.slice(-30000)
-        : fullText;
-      styleDNA = computeStyleDNA(dnaSample);
-    } catch { /* DNA 计算失败不影响风格入库 */ }
-
-    send({ type: 'status', message: '正在复制样本切片到风格库…' });
-    const existingStyle = db.prepare('SELECT id FROM styles WHERE name = ?').get(styleName);
-    if (existingStyle) {
-      db.prepare('DELETE FROM styles WHERE id = ?').run(existingStyle.id);
-    }
-    const info = db.prepare('INSERT INTO styles (name, notes, analysis, source_text, style_samples, style_dna) VALUES (?,?,?,?,?,?)')
-      .run(styleName, `由知识库《${corpus.title}》衍生（v1.4.135 一键转换）`, JSON.stringify(analysis),
-        samples.map((s) => s.text).join('\n').slice(0, 200000), examples, styleDNA ? JSON.stringify(styleDNA) : '');
-    const styleId = info.lastInsertRowid;
-    // 切片复制：沿用知识库已打的场景标签与关键词（打标是 LLM 调用大头，绝不重跑）
-    const slices = samples.map((s, i) => ({
-      slice_index: i, text: s.text,
-      scene_tags: (() => { try { return JSON.parse(s.scene_tags || '[]'); } catch { return []; } })(),
-      keywords: s.keywords || ''
-    }));
-    if (slices.length) {
-      try { saveStyleSlices(styleId, slices); } catch { /* 切片入库失败不影响风格保存 */ }
-    }
+    const result = await deriveStyleFromCorpus(corpus.id, config, (msg) => send({ type: 'status', message: msg }));
     send({ type: 'progress', progress: 100, message: '文风库衍生完成！' });
-    end({ type: 'done', data: { styleId, styleName, sliceCount: slices.length, reusedChunks: craftRows.length } });
+    end({ type: 'done', data: result });
   } catch (e) {
     if (e.name === 'AbortError') return end({ type: 'aborted', message: '已停止' });
     end({ type: 'error', message: e.message });
