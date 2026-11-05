@@ -6878,10 +6878,31 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
             problems.push({ desc: `挪用参考作品人物名/称谓（${borrowedHits.length} 处）：${borrowedHits.slice(0, 3).map((h) => h.word).join('；')}——学习库只允许借鉴情节/世界观/写法，人物名与称谓严禁出现在本书，涉及角色全部换原创名字` });
           }
         } catch { /* 黑名单检测失败不阻塞 */ }
+        // v1.4.133 章法原句搬用检测（本地零成本）：一手章法块的原句引用被直接搬进
+        // 正文即硬伤——章法示范的使命是学"怎么衔接/怎么埋伏笔"，原句与情节细节
+        // 严禁照搬。desc 含"照抄/参考作品"，regen 降级正则自动剔除章法块重写。
+        // 仅查章法块：few-shot 范文切片是文风模仿通道，句式相似属正常，LCS 门槛
+        // 会误伤；章法块是"描述+原句引用"结构，描述文本与正文 12 字连续重合概率
+        // 近零，命中即真搬用
+        let craftLifted = [];
+        try {
+          if (chapterCraftBlock && problems.length === 0) {
+            const craftLines = chapterCraftBlock.split('\n').filter((l) => l.startsWith('◆')).map((l) => l.slice(0, 200));
+            for (const line of craftLines) {
+              const seg = longestCommonSubstring(line, full);
+              if (seg && seg.length >= 12) craftLifted.push(seg.slice(0, 24));
+              if (craftLifted.length >= 3) break;
+            }
+            if (craftLifted.length) {
+              problems.push({ desc: `照抄参考作品章法原句（${craftLifted.length} 处）："${craftLifted.join('""')}"——章法示范仅用于学习过渡/伏笔/节奏的手法，原句与情节细节严禁搬入本书，请全部换成原创表达` });
+            }
+          }
+        } catch { /* 章法搬用检测失败不阻塞 */ }
         // v1.4.110：本地已命中逻辑硬伤/软档/形容词超标/人名挪用时跳过 LLM 深度检测——
         // 章节已注定走重生成或修复循环，省一次 LLM 调用；其余维持原判定路径
         const skipDeepDetect = logicHits.length > 0
           || borrowedHits.length > 0
+          || craftLifted.length > 0
           || (logicSoftHits.length >= 2 && problems.length === 0)
           || (adjHits.length >= 2 && problems.length === 0);
         if (!skipDeepDetect) {
