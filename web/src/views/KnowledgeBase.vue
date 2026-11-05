@@ -171,6 +171,37 @@ function exportCorpus() {
   window.open(api.exportKnowledgeUrl(current.value.id), '_blank');
 }
 
+// v1.4.135：一键转风格库——复用本库块分析与切片（含场景标签），
+// 只跑 15 维文风综合 + DNA 统计，约 30 秒，免去重复导入重复学习
+const derivingStyle = ref(false);
+const deriveStatus = ref('');
+async function deriveStyle() {
+  if (!current.value) return;
+  const c = current.value;
+  try {
+    await ElMessageBox.confirm(
+      `将「${c.title}」转为文风库？复用本库已有的块分析结果与样本切片，只综合文风报告（约 30 秒）。转换后在写作设置里绑定该文风即可生效。`,
+      '转为文风库',
+      { type: 'info', confirmButtonText: '开始转换' }
+    );
+  } catch { return; }
+  derivingStyle.value = true;
+  deriveStatus.value = '准备中…';
+  try {
+    const r = await api.deriveStyleFromKnowledge(c.id, {
+      onStatus: (m) => { deriveStatus.value = m; },
+      onProgress: (p, m) => { deriveStatus.value = m || `${p}%`; }
+    });
+    ElMessage.success(`文风库「${r?.styleName || '已生成'}」衍生完成，可在写作设置中绑定使用`);
+    detailOpen.value = false;
+  } catch (e) {
+    ElMessage.error(e.message || '文风库衍生失败');
+  } finally {
+    derivingStyle.value = false;
+    deriveStatus.value = '';
+  }
+}
+
 // v1.4.109：离线快速学习（规则引擎+统计，不依赖 LLM；未连模型时的兜底入口）
 const offlineLearningId = ref(0);
 async function offlineLearn(c) {
@@ -424,6 +455,11 @@ onMounted(load);
           </el-button>
           <el-button size="small" type="success" plain :loading="relearning" @click="relearnCorpus">
             <el-icon v-if="!relearning" style="margin-right:4px"><MagicStick /></el-icon>重新深入学习
+          </el-button>
+          <!-- v1.4.135 一键转风格库：复用知识库块分析结果，约 30 秒完成文风综合 + DNA，
+               无需再导入一次原文重新学习 10-20 分钟 -->
+          <el-button size="small" type="warning" plain :loading="derivingStyle" @click="deriveStyle">
+            <el-icon v-if="!derivingStyle" style="margin-right:4px"><MagicStick /></el-icon>转为文风库
           </el-button>
           <el-button size="small" plain @click="exportCorpus">
             <el-icon style="margin-right:4px"><Download /></el-icon>导出报告

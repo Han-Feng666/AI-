@@ -325,6 +325,7 @@ export const api = {
   deleteKnowledge: (id) => http.delete(`/knowledge/corpora/${id}`),
   listKnowledgeByGenres: (genres) => http.get('/knowledge/by-genres', { params: { genres } }),
   relearnKnowledge: (id, handlers) => streamRequest(`/knowledge/corpora/${id}/relearn`, {}, handlers),
+  deriveStyleFromKnowledge: (id, handlers) => streamRequest(`/knowledge/corpora/${id}/derive-style`, {}, handlers),
   exportKnowledgeUrl: (id) => `${http.defaults.baseURL}/knowledge/corpora/${id}/export`,
 
   // 番茄小说批量导入

@@ -504,6 +504,14 @@ CREATE TABLE IF NOT EXISTS knowledge_chunk_craft (
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_craft ON knowledge_chunk_craft(corpus_id, chunk_index);
 `);
+// v1.4.135 块分析 11 维全持久化：v1.4.132 只存了 5 个结构维度（章法用途），
+// 其余 6 维用完即弃——风格库衍生（derive-style）需要全维度做综合原料，
+// 旧库重学一次即自动补全
+ensureColumn('knowledge_chunk_craft', 'writing_style', "writing_style TEXT DEFAULT ''");
+ensureColumn('knowledge_chunk_craft', 'plot_patterns', "plot_patterns TEXT DEFAULT ''");
+ensureColumn('knowledge_chunk_craft', 'logic_rules', "logic_rules TEXT DEFAULT ''");
+ensureColumn('knowledge_chunk_craft', 'worldview', "worldview TEXT DEFAULT ''");
+ensureColumn('knowledge_chunk_craft', 'character_craft', "character_craft TEXT DEFAULT ''");
 ensureColumn('novels', 'knowledge_corpus_ids', "knowledge_corpus_ids TEXT DEFAULT ''");
 ensureColumn('novels', 'skill_ids', "skill_ids TEXT DEFAULT '[]'");
 

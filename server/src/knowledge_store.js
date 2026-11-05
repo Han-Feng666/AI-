@@ -261,8 +261,10 @@ const CRAFT_FIELDS = ['scene_patterns', 'transition_craft', 'foreshadowing', 'pa
 
 export function saveChunkCraftRows(corpusId, rows) {
   db.prepare('DELETE FROM knowledge_chunk_craft WHERE corpus_id = ?').run(corpusId);
+  // v1.4.135：存全 11 维（+characters）——章法检索只用结构 5 维，
+  // 风格库衍生需要全维度做 15 维综合的原料
   const ins = db.prepare(
-    'INSERT INTO knowledge_chunk_craft (corpus_id, chunk_index, scene_patterns, transition_craft, foreshadowing, pacing_rhythm, replicable_techniques, concrete_examples, characters) VALUES (?,?,?,?,?,?,?,?,?)'
+    'INSERT INTO knowledge_chunk_craft (corpus_id, chunk_index, writing_style, plot_patterns, logic_rules, worldview, character_craft, scene_patterns, transition_craft, foreshadowing, pacing_rhythm, replicable_techniques, concrete_examples, characters) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
   );
   for (const r of (rows || [])) {
     if (!r || typeof r !== 'object') continue;
@@ -275,6 +277,8 @@ export function saveChunkCraftRows(corpusId, rows) {
     try {
       ins.run(corpusId,
         Number.isFinite(Number(r.chunk_index)) ? Number(r.chunk_index) : 0,
+        String(r.writing_style || ''), String(r.plot_patterns || ''), String(r.logic_rules || ''),
+        String(r.worldview || ''), String(r.character_craft || ''),
         String(r.scene_patterns || ''), String(r.transition_craft || ''), String(r.foreshadowing || ''),
         String(r.pacing_rhythm || ''), String(r.replicable_techniques || ''), String(r.concrete_examples || ''),
         JSON.stringify(Array.isArray(r.characters) ? r.characters : []));

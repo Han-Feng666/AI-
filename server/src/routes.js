@@ -10857,6 +10857,87 @@ router.post('/knowledge/corpora/:id/relearn', async (req, res) => {
   }
 });
 
+// v1.4.135 知识库一键转风格库（合并两条学习管线的复用成果）：
+// 块分析（最贵的一步，10-20 分钟）两条库共用同一函数同一提示词——同一本书
+// 导入两次等于重复学习。衍生只做差异部分：15 维风格综合（1 次调用）+
+// 切片复制 + DNA 统计，全程约 30 秒。块分析 11 维已全量落库
+// （knowledge_chunk_craft），切片/标签直接从 knowledge_samples 复制。
+router.post('/knowledge/corpora/:id/derive-style', async (req, res) => {
+  const corpus = db.prepare('SELECT * FROM knowledge_corpora WHERE id = ?').get(Number(req.params.id));
+  if (!corpus) return res.status(404).json({ error: '知识库不存在' });
+  if (corpus.status !== 'learned') return res.status(400).json({ error: '该知识库尚未学习完成，无法衍生风格库' });
+  const craftRows = db.prepare('SELECT * FROM knowledge_chunk_craft WHERE corpus_id = ? ORDER BY chunk_index').all(Number(req.params.id));
+  if (!craftRows.length) return res.status(400).json({ error: '该知识库没有块级分析数据（v1.4.132 前导入的旧库请先"重新深入学习"补齐）' });
+  const samples = db.prepare('SELECT * FROM knowledge_samples WHERE corpus_id = ? ORDER BY chunk_index').all(Number(req.params.id));
+  const { config, error } = requireLLM();
+  if (error) return res.status(400).json({ error: error.message });
+
+  const { ctrl, send, end } = startSSE(req, res);
+  try {
+    resetLimiter();
+    // 幂等：同名风格已衍生过则覆盖重建（name 唯一标识衍生来源）
+    const styleName = `${corpus.title || '参考作品'}（文风）`.slice(0, 60);
+    send({ type: 'status', message: `复用知识库 ${craftRows.length} 段块分析结果，正在综合 15 维文风报告（约 30 秒）…` });
+    const partials = craftRows.map((r) => {
+      let characters = [];
+      try { characters = JSON.parse(r.characters || '[]'); } catch { /* 忽略 */ }
+      return {
+        writing_style: r.writing_style, plot_patterns: r.plot_patterns, logic_rules: r.logic_rules,
+        worldview: r.worldview, character_craft: r.character_craft, scene_patterns: r.scene_patterns,
+        transition_craft: r.transition_craft, foreshadowing: r.foreshadowing, pacing_rhythm: r.pacing_rhythm,
+        replicable_techniques: r.replicable_techniques, concrete_examples: r.concrete_examples, characters
+      };
+    });
+    const r = await synthesizeWithRateLimit({
+      config, ctrl,
+      system: STYLE_ANALYZE_SYSTEM,
+      user: `以下是对同一部小说《${corpus.title || '未命名'}》不同段落的分析结果，请综合为一份统一的风格分析 JSON：\n\n${compactPartialResults(partials)}`,
+      sse: { send }
+    });
+    const rawAnalysis = extractJson(r?.content || '');
+    if (!rawAnalysis) {
+      return end({ type: 'error', message: '文风报告综合失败（结果无法解析），请重试或更换模型。' });
+    }
+    const examples = Array.isArray(rawAnalysis.example) ? rawAnalysis.example.join('\n') : '';
+    const analysis = { ...rawAnalysis };
+    delete analysis.example;
+
+    send({ type: 'status', message: '正在计算风格 DNA（量化文风画像）…' });
+    let styleDNA = null;
+    try {
+      const fullText = samples.map((s) => s.text).join('\n');
+      const dnaSample = fullText.length > 120000
+        ? fullText.slice(0, 50000) + '\n' + fullText.slice(Math.floor(fullText.length * 0.35), Math.floor(fullText.length * 0.35) + 40000) + '\n' + fullText.slice(-30000)
+        : fullText;
+      styleDNA = computeStyleDNA(dnaSample);
+    } catch { /* DNA 计算失败不影响风格入库 */ }
+
+    send({ type: 'status', message: '正在复制样本切片到风格库…' });
+    const existingStyle = db.prepare('SELECT id FROM styles WHERE name = ?').get(styleName);
+    if (existingStyle) {
+      db.prepare('DELETE FROM styles WHERE id = ?').run(existingStyle.id);
+    }
+    const info = db.prepare('INSERT INTO styles (name, notes, analysis, source_text, style_samples, style_dna) VALUES (?,?,?,?,?,?)')
+      .run(styleName, `由知识库《${corpus.title}》衍生（v1.4.135 一键转换）`, JSON.stringify(analysis),
+        samples.map((s) => s.text).join('\n').slice(0, 200000), examples, styleDNA ? JSON.stringify(styleDNA) : '');
+    const styleId = info.lastInsertRowid;
+    // 切片复制：沿用知识库已打的场景标签与关键词（打标是 LLM 调用大头，绝不重跑）
+    const slices = samples.map((s, i) => ({
+      slice_index: i, text: s.text,
+      scene_tags: (() => { try { return JSON.parse(s.scene_tags || '[]'); } catch { return []; } })(),
+      keywords: s.keywords || ''
+    }));
+    if (slices.length) {
+      try { saveStyleSlices(styleId, slices); } catch { /* 切片入库失败不影响风格保存 */ }
+    }
+    send({ type: 'progress', progress: 100, message: '文风库衍生完成！' });
+    end({ type: 'done', data: { styleId, styleName, sliceCount: slices.length, reusedChunks: craftRows.length } });
+  } catch (e) {
+    if (e.name === 'AbortError') return end({ type: 'aborted', message: '已停止' });
+    end({ type: 'error', message: e.message });
+  }
+});
+
 // 知识库分析导出（v1.4.109）：下载学习报告 JSON，供备份/迁移/在别的机器导入
 router.get('/knowledge/corpora/:id/export', (req, res) => {
   const corpus = db.prepare('SELECT id, title, genre, author, analysis, total_words, status, learned_at FROM knowledge_corpora WHERE id = ?').get(Number(req.params.id));
