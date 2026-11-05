@@ -1699,3 +1699,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - 数据层合一后 UI 分裂的收尾：v1.4.136 导入即双学后两页面只剩入口分裂——合并形态选"单页双 tab + 旧地址 redirect"（入口合一、数据/勾选逻辑零改动、书签不 404），优于统一条目形态（按《书名》（文风）命名约定配对脆弱，手动风格/旧库/衍生库混杂时条目对不上）。
   - 页面组件复用嵌入：defineProps({ embedded }) 隐藏自身页头、操作按钮保留，el-tabs 直接引用现有 view 组件——页面级组件不做大拆分，加一个 prop 就能当 tab 内容用。
   - 路由合并必须留 redirect：站内 push 改新地址的同时，旧 path 变 redirect 函数（透传 query 到新 tab 参数），外部书签/历史链接/用户肌肉记忆全部兼容。
+
+[Project Knowledge Summary]
+- Date: 2026-11-05
+- Context: Discovered by Agent while实现书城分类浏览（v1.4.138，用户要求加书源即可分类挑书导入）
+- Category: Build Methods | Troubleshooting & Debugging
+- Instructions:
+  - 书城（分类浏览）不要造新协议：直接支持 Legado 书源 exploreUrl（"分类名::url" 换行清单）+ ruleExplore（与 ruleSearch 字段同构）——社区书源包即插即用，ruleExplore 复用搜索解析核心（evalList/evalField/resolveUrl）零新解析器。
+  - 书源可选能力的处理模式：exploreUrl/ruleExplore 缺省不报错（旧源继续可搜索导入），sourceRowToItem 回显 exploreUrl、前端下拉只列有 explore 的源、无源时 alert 给"去管理书源导入带分类的源"的明确指引——能力降级链不断。
+  - 书源结构变更用"加列 + ON CONFLICT 更新"：book_sources 加 explore_url 列（ensureColumn 迁移），导入书源时 ON CONFLICT(source_url) 同步刷新——用户重新导入书源包即可升级旧源，无需删库。
+  - 需要弹窗的内容对象不要直接当 el-dialog 的 v-model（对象非 boolean 语义混乱）：用独立 visible ref + 数据 ref 分离。
