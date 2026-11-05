@@ -200,7 +200,6 @@ export function getSampleSnippets(corpusId, maxChars = 6000, query = '') {
   const rows = getSamples(corpusId);
   if (!rows.length) return '';
   const kw = String(query || '').replace(/\s+/g, ' ').split(' ').filter((w) => w.length >= 2);
-  let ordered = rows;
   if (kw.length) {
     const scored = rows.map((r) => {
       const blob = r.text + ' ' + (r.keywords || '');
@@ -209,15 +208,43 @@ export function getSampleSnippets(corpusId, maxChars = 6000, query = '') {
       return { r, hits };
     });
     scored.sort((a, b) => b.hits - a.hits);
-    if (scored[0].hits > 0) ordered = scored.map((s) => s.r);
+    let result = '';
+    for (const { r } of scored) {
+      if (result.length >= maxChars) break;
+      const t = String(r.text || '');
+      result += t.slice(0, maxChars - result.length) + '\n\n';
+    }
+    return result.trim();
   }
+  // v1.4.130 无 query 时均匀散布采样：原实现按 chunk_index 顺序装满即停，
+  // 正文/方案生成的知识样本永远只取书的开头（一本 200 章的书只"参考"了第 1 章）——
+  // "导入学习了但生成毫无体现"的静默失败源。改为全书均匀取 12 个采样点，
+  // 每点装等分预算（文风/结构参考 150 字级片段足够，剧情参考另有 plotRefs 通道）
+  const take = Math.min(rows.length, 12);
+  const spread = Array.from({ length: take }, (_, i) => rows[Math.floor((i * (rows.length - 1)) / Math.max(1, take - 1))]);
+  const per = Math.max(120, Math.floor(maxChars / take));
   let result = '';
-  for (const r of ordered) {
+  for (const r of spread) {
+    result += String(r.text || '').slice(0, per) + '\n\n';
     if (result.length >= maxChars) break;
-    const t = String(r.text || '');
-    result += t.slice(0, maxChars - result.length) + '\n\n';
   }
   return result.trim();
+}
+
+/**
+ * 用户手动勾选但尚未学习完成的语料标题（使用端可见性，v1.4.130）：
+ * formatKnowledgeBlock 按 status='learned' 过滤是静默的——用户勾了一个
+ * 学习失败/仍在学习中的库，生成时什么都没注入且没有任何提示，
+ * 体感"学习库没用"。此助手供生成路由显式提示哪些库被跳过了。
+ */
+export function getUnlearnedCorporaTitles(ids) {
+  const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Number.isInteger);
+  if (!list.length) return [];
+  const placeholders = list.map(() => '?').join(',');
+  return db.prepare(`SELECT title FROM knowledge_corpora WHERE id IN (${placeholders}) AND status != 'learned'`)
+    .all(...list)
+    .map((r) => String(r.title || ''))
+    .filter(Boolean);
 }
 
 /**

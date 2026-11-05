@@ -117,7 +117,7 @@ import {
   createCorpus, getCorpus, listCorpora, deleteCorpus,
   updateCorpusStatus, saveSamples, clearSamples, getSamples, getCorpusAnalysis,
   updateSampleTags, setCorpusTagStatus, getCorpusTagStats,
-  getKnowledgeByGenres, formatKnowledgeBlock, getSampleSnippets,
+  getKnowledgeByGenres, formatKnowledgeBlock, getSampleSnippets, getUnlearnedCorporaTitles,
   getNovelKnowledgeIds, getCorpusBorrowedNames
 } from './knowledge_store.js';
 import { getNovelSkillIds, getSkills, formatSkillsBlock, parseSkillFile, recommendSkillsForGenre } from './skill_store.js';
@@ -1331,6 +1331,14 @@ async function runKnowledgePipeline({ config, useOffline, ctrl, title, genre, au
     }
 
     send({ type: 'progress', progress: 100, message: '学习完成！' });
+    // v1.4.130 学习产物体检（用户实报"并没有真正学习"）：每块分析输出被压缩在 1200
+    // token 内，弱模型容易产出"文笔流畅/节奏明快"式空话——8 个核心维度大多缺失或
+    // 不足 40 字时，注入生成链路等于没注入。静默标 learned 是假成功，必须警告用户。
+    const SE_QUALITY_FIELDS = ['writing_style', 'plot_patterns', 'logic_rules', 'worldview', 'character_craft', 'scene_patterns', 'replicable_techniques', 'concrete_examples'];
+    const filledCount = SE_QUALITY_FIELDS.filter((k) => parsed[k] && String(parsed[k]).trim().length >= 40).length;
+    if (filledCount < 4) {
+      send({ type: 'status', message: `警告：学习完成但产物质量低——8 个核心维度仅 ${filledCount} 个有实质内容（需要具体的技法/结构描述而非"文笔流畅"式空话），生成时能参考的信息很少。建议检查模型配置后删除本库重新学习。` });
+    }
     updateCorpusStatus(corpusId, 'learned', { analysis: JSON.stringify(parsed, null, 2), learnedAt: new Date().toISOString().slice(0, 19).replace('T', ' ') });
     send({ type: 'status', message: '学习完成！该知识库已可在新建小说时勾选使用。' });
 
@@ -1414,11 +1422,22 @@ function buildNovelVoiceAnchor(novel, excludeIdx, maxChars = 1200) {
  */
 async function tagSlicesRateLimited({ config, ctrl, slices, sse }) {
   resetLimiter();
-  const BATCH = 5;
-  const concurrency = 5;
+  // v1.4.130 提速（用户实报"导入学习很慢"的主源）：BATCH 5→12、并发 5→8、maxTokens
+  // 800→1600。200 万字书切片达 2000 片时，旧参数需要 400 次串行批调用（80 波，
+  // 墙钟 20-50 分钟），远超逐块分析本身。配套精标上限：只有前 600 片进 LLM 精标，
+  // 其余沿用切片入库时已打好的规则标签（preClassify）——检索按 keywords 命中排序，
+  // 600 片精标密度足够覆盖 topK 检索场景，规则标签是合法兜底而非缺失。
+  const LLM_TAG_LIMIT = 600;
+  const llmSlices = slices.slice(0, LLM_TAG_LIMIT);
+  const skipped = slices.length - llmSlices.length;
+  if (skipped > 0) {
+    sse?.send?.({ type: 'status', message: `切片共 ${slices.length} 片：前 ${llmSlices.length} 片 AI 精标，其余 ${skipped} 片沿用规则标签（全书覆盖，速度优先）` });
+  }
+  const BATCH = 12;
+  const concurrency = 8;
   const batches = [];
-  for (let i = 0; i < slices.length; i += BATCH) {
-    batches.push(slices.slice(i, i + BATCH));
+  for (let i = 0; i < llmSlices.length; i += BATCH) {
+    batches.push(llmSlices.slice(i, i + BATCH));
   }
   let tagged = 0;
   let failed = 0;
@@ -1434,7 +1453,7 @@ async function tagSlicesRateLimited({ config, ctrl, slices, sse }) {
         const r = await runLLMStream(config, [
           { role: 'system', content: SCENE_TAG_SYSTEM },
           { role: 'user', content: user }
-        ], { ctrl, maxTokens: 800, streamIdleTimeout: 600000 });
+        ], { ctrl, maxTokens: 1600, streamIdleTimeout: 600000 });
         const arr = extractArray(r?.content || '');
         if (Array.isArray(arr)) {
           for (const item of arr) {
@@ -4342,6 +4361,12 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
       .map((k) => k.id)
       .filter((id) => !manualIds.includes(id));
     const knowledgeIds = [...manualIds, ...autoIds];
+    // v1.4.130 使用端可见性：formatKnowledgeBlock 按 status='learned' 静默过滤，
+    // 用户勾了学习失败/未完成的库，生成时零注入零提示——"学习库没用"的静默失败
+    const planUnlearned = getUnlearnedCorporaTitles(manualIds);
+    if (planUnlearned.length) {
+      send({ type: 'status', message: `知识库《${planUnlearned.join('》《')}》尚未学习完成，本次方案未注入其内容` });
+    }
     const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
     let planSamples = '';
     if (knowledgeIds.length) {
@@ -6021,6 +6046,12 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       .map((k) => k.id)
       .filter((id) => !manualIds.includes(id));
     const knowledgeIds = [...manualIds, ...autoIds];
+    // v1.4.130 使用端可见性：与方案路由同款——勾选了未学完/学习失败的库时显式提示，
+    // 不让 formatKnowledgeBlock 的静默过滤吞掉"为什么没学到"的答案
+    const chapterUnlearned = getUnlearnedCorporaTitles(manualIds);
+    if (chapterUnlearned.length) {
+      send({ type: 'status', message: `知识库《${chapterUnlearned.join('》《')}》尚未学习完成，本次正文未注入其内容` });
+    }
     const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
     let knowledgeSamples = '';
     let plotReferenceBlock = '';
