@@ -1594,3 +1594,14 @@ Entries discovered by the Agent during task execution should follow this format:
   - 正则补漏：用户报的漏网原话逐字进测试再修（本例"多少年前没说完的话"——旧正则 未(说出口|说完)的话|没说出口的话 两分支各漏一半，合并为 (没|未)(说出口|说完) 一步覆盖）。
   - 题材错配门防误伤设计：身份字段查全量错配词（主角是谁一目了然），叙事文本只查强错配词——校园文的"母亲是总监/单亲家庭"是合法设定与配角，全量词表会误伤；正则分两档（YOUTH_ID_MISMATCH_RE/YOUTH_MAIN_MISMATCH_RE）。
   - 评审加维度必须同步三处：prompts.js 评审系统（维度定义+示例 JSON+总分阈值）、routes.js 消费端（total 阈值）、rewritePrompt（重写要求）；只改提示词不改消费端，新维度的分数不参与判定等于白加。
+
+[Project Knowledge Summary]
+- Date: 2026-11-05
+- Context: Discovered by Agent while修复"灵感生成器生成速度很慢很慢"（v1.4.129，用户实报）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 用户报"慢"先分清是耗时还是体感：/ideas 链路典型 3-6 分钟（生成 60-150s 流式 → 评审 30-90s 非流式静默 → 弱条目重写 60-150s，最坏 5 次串行 LLM 大调用）。实锤本例主因是体感黑洞——前端 InspirationGenerator.vue 只注册 onStatus 不注册 onDelta（runIdeaGen 推的 delta 全被丢弃），生成开始到解析完成 statusText 全程为空，评审段零反馈，用户全程盯空白。
+  - SSE 任务的体感三板斧：起点 status（任务开始即告知）+ 进度节流 status（onDelta 每累积 N 字推一条"已输出 N 字"）+ 各阶段语义化 status（评审/重写/补救轮分开发）。前端 statusText 模板已在渲染（653/658 行），后端加 status 即生效，无需改前端。
+  - 评审与重写合并成单次 LLM 调用可省 60-120 秒，但重写需要 userPrompt 全量上下文（axisBlock 槽位分配/题材硬约束）保证重写产物守规矩——合并会让重写在评审 payload 的贫瘠上下文里进行，质量回退风险大于提速收益，用户质量敏感史（v120-v128 连续 9 轮质量投诉）下不做此合并。
+  - 生成输出字段瘦身要查前端真实使用再决定：outline_H5 在创意卡片详情里逐条展示（InspirationGenerator.vue 735-737），砍字段=砍功能。输出体积优化前先 grep 前端。
+  - 测试里的节流/计数预期要手算核对边界（本例 30 次×30 字=900 字，600 处触发后 lastMark=600，余 300 < 600 不再触发——第一版预期写成 [600, 900] 翻车）。
