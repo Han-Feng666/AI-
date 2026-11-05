@@ -1616,3 +1616,15 @@ Entries discovered by the Agent during task execution should follow this format:
   - 采样/检索函数无 query 分支的默认行为要审计：按序取开头是最常见的隐性静默失败（合理默认应是均匀散布）；改散布时每采样点均分 maxChars 预算，避免装填循环"装满即停"让散布失效。
   - LLM 学习类产物的"空壳检测"门槛：核心 8 维每维 <40 字即空话（"文笔流畅"4 字 vs 实质描述 40+ 字），过半维度空壳时警告用户重学——静默标 learned 是假成功，用户体感"学了个寂寞"。
   - 打标/AI 升级类兜底链的裁剪原则：规则标签（preClassify）是合法兜底而非缺失，LLM 只需精标高频使用区（检索按 keywords 命中排序，前 600 片精标密度够 topK 场景）。
+
+[Project Knowledge Summary]
+- Date: 2026-11-05
+- Context: Discovered by Agent while修复"知识学习库/风格库学不透参考书"（v1.4.131，用户实报质疑）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - "学不透"先量压缩比再看 schema 供需：块分析 2 万字输入 → 1200 token 输出 = 40:1 压缩，一整本书最终汇成几千字书评卡；一条链路上有两个信息瓶颈（逐块分析、综合再压），扩深度要同时抬两处的预算（maxTokens 与 compactPartialResults 截断长度），只抬一处等于白抬。
+  - 多级分析管线要查"综合阶段 schema 与块分析 schema 的供需对齐"：风格库综合要 15 维（含章节开篇/伏笔节奏/多线叙事），块分析只产 8 维——大半维度从未被提取，综合 LLM 只能从浅描述里编造。综合提示词要求的每个维度，块分析 schema 里必须有对应字段供米（本例补过渡/伏笔/节奏三维后才闭环）。
+  - 结构技法维度必须要求"引用原句"（过渡处/伏笔埋设与回收处），否则产出仍是"擅长悬念"式标签；同时允许"本段无"的如实出口，防编造。可操作描述的判据：写清"用什么手法、怎么衔接、埋在哪句话"。
+  - 块分析输出预算与维度数联动：8 维 1-2 句 1200 token 够，11 维 2-4 句装不进会被截断成非法 JSON 反而触发重试循环；扩维后 3000 token（压缩比 40:1→16:1）。导入耗时代价：每块多 ~1800 输出 token，全书多 3-6 分钟——深度换时间，用户诉求是深度。
+  - 加维度的下游同步清单（本例全链 6 处）：块分析 schema（prompts.js）→综合 schema（prompts.js）→注入渲染（knowledge_store.js formatKnowledgeBlock parts.push）→体检字段（routes.js SE_QUALITY_FIELDS）→空壳阈值分母（硬编码 <4 改自适应 Math.ceil(len/2)）→历史测试断言（v110 截断长度/v130 体检数组与阈值正则）。渲染层是可选渲染（if 字段存在），旧 8 维库存量数据天然兼容。
+  - 用户问"能不能学会 XXX"类能力质疑，先答现状真实边界再动手：诚实告知"概括性标签 vs 可操作结构知识"的差距，比直接改代码更能建立信任；改完后同类能力问题可量化对比（11 维/3000 token/16:1）。
