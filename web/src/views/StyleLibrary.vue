@@ -7,6 +7,9 @@ import FanqieImportDialog from '../components/FanqieImportDialog.vue';
 import FanqieBatchBar from '../components/FanqieBatchBar.vue';
 import BookSearchDialog from '../components/BookSearchDialog.vue';
 
+// v1.4.137 参考库合并：embedded 模式下作为参考库页的 tab 嵌入，隐藏自身页头标题
+defineProps({ embedded: { type: Boolean, default: false } });
+
 const styles = ref([]);
 const loading = ref(false);
 const fanqieOpen = ref(false);
@@ -242,7 +245,7 @@ onMounted(load);
 <template>
   <div>
     <div class="page-head">
-      <div>
+      <div v-if="!embedded">
         <h2 class="page-title">风格库</h2>
         <p class="page-sub">导入你喜欢的小说文本，AI 自动提取作者写作风格并保存，创作时可单独或融合多种风格</p>
       </div>

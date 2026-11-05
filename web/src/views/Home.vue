@@ -468,7 +468,7 @@ onBeforeUnmount(() => { unmounted = true; if (jobsTimer) clearInterval(jobsTimer
             </template>
             <div v-if="!knowledgeLoading && !availableKnowledge.length" class="knowledge-empty">
               暂无匹配的知识库。
-              <el-link type="primary" @click="router.push('/knowledge')">前往知识学习库导入</el-link>
+              <el-link type="primary" @click="router.push({ path: '/library', query: { tab: 'knowledge' } })">前往参考库导入</el-link>
             </div>
           </div>
         </el-form-item>
@@ -496,7 +496,7 @@ onBeforeUnmount(() => { unmounted = true; if (jobsTimer) clearInterval(jobsTimer
             </template>
             <div v-if="!styleLibsLoading && !styleLibrary.length" class="knowledge-empty">
               风格库为空。
-              <el-link type="primary" @click="router.push('/styles')">前往风格库导入</el-link>
+              <el-link type="primary" @click="router.push({ path: '/library', query: { tab: 'style' } })">前往参考库导入</el-link>
             </div>
           </div>
         </el-form-item>

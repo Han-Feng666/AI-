@@ -7,6 +7,9 @@ import FanqieImportDialog from '../components/FanqieImportDialog.vue';
 import FanqieBatchBar from '../components/FanqieBatchBar.vue';
 import BookSearchDialog from '../components/BookSearchDialog.vue';
 
+// v1.4.137 参考库合并：embedded 模式下作为参考库页的 tab 嵌入，隐藏自身页头标题
+defineProps({ embedded: { type: Boolean, default: false } });
+
 const corpora = ref([]);
 const loading = ref(false);
 const fanqieOpen = ref(false);
@@ -310,7 +313,7 @@ onMounted(load);
 <template>
   <div>
     <div class="page-head">
-      <div>
+      <div v-if="!embedded">
         <h2 class="page-title">知识学习库</h2>
         <p class="page-sub">导入优秀小说 txt，AI 自动学习其文笔、剧情逻辑、人物塑造和世界观构建方式，创作同类小说时可勾选参考</p>
       </div>

@@ -295,11 +295,11 @@ function onPresetDragStart(e, name) {
 let syncing = false;
 
 function goStyles() {
-  router.push('/styles');
+  router.push({ path: '/library', query: { tab: 'style' } });
 }
 
 function goKnowledge() {
-  router.push('/knowledge');
+  router.push({ path: '/library', query: { tab: 'knowledge' } });
 }
 
 onMounted(() => {

@@ -55,3 +55,44 @@ test('v137: 手动"转为文风库"按钮保留（自动链路的补齐通道）
   assert.ok(vueSrc.includes('转为文风库'), '前端按钮必须保留');
   assert.ok(apiSrc.includes('deriveStyleFromKnowledge'), 'api 层方法必须保留');
 });
+
+// ===== 参考库合并（风格库/知识库单页双 tab，用户反馈没必要分两个窗口）=====
+
+const routerSrc = readFileSync(join(__dirname, '..', '..', 'web', 'src', 'router', 'index.js'), 'utf8');
+const appSrc = readFileSync(join(__dirname, '..', '..', 'web', 'src', 'App.vue'), 'utf8');
+const refSrc = readFileSync(join(__dirname, '..', '..', 'web', 'src', 'views', 'ReferenceLibrary.vue'), 'utf8');
+
+test('v137: 参考库单页双 tab 合并，旧地址自动跳转', () => {
+  assert.ok(refSrc.includes("import KnowledgeBase from './KnowledgeBase.vue'"), '参考库页须嵌入知识库组件');
+  assert.ok(refSrc.includes("import StyleLibrary from './StyleLibrary.vue'"), '参考库页须嵌入风格库组件');
+  assert.ok(refSrc.includes('<KnowledgeBase embedded />'), '知识库须以 embedded 模式嵌入');
+  assert.ok(refSrc.includes('<StyleLibrary embedded />'), '风格库须以 embedded 模式嵌入');
+  // tab 状态与 URL query 同步（外部直达 /library?tab=style 可落到文风 tab）
+  assert.ok(refSrc.includes("route.query.tab === 'style'"), 'tab 须响应 URL query');
+  // 路由：/library 新入口 + 旧地址 redirect（书签/旧链接不 404）
+  assert.ok(routerSrc.includes("path: '/library'"), '须注册 /library 路由');
+  assert.ok(routerSrc.includes("path: '/styles', redirect:"), '/styles 须重定向');
+  assert.ok(routerSrc.includes("path: '/knowledge', redirect:"), '/knowledge 须重定向');
+  assert.ok(routerSrc.includes("query: { tab: 'style'"), '/styles 须落到文风 tab');
+  assert.ok(routerSrc.includes("query: { tab: 'knowledge'"), '/knowledge 须落到知识 tab');
+});
+
+test('v137: 侧边菜单单入口，站内跳转全部指向 /library', () => {
+  assert.ok(appSrc.includes('index="/library"'), '菜单须有参考库入口');
+  assert.ok(!appSrc.includes('index="/styles"'), '旧风格库菜单项须移除');
+  assert.ok(!appSrc.includes('index="/knowledge"'), '旧知识库菜单项须移除');
+  // 站内不允许再有直达旧地址的跳转（redirect 只是兜底，入口统一走新地址）
+  assert.ok(!vueSrc.includes("router.push('/knowledge')"), '知识库页面不得再跳旧地址');
+  const homeSrc = readFileSync(join(__dirname, '..', '..', 'web', 'src', 'views', 'Home.vue'), 'utf8');
+  assert.ok(!homeSrc.includes("router.push('/styles')") && !homeSrc.includes("router.push('/knowledge')"),
+    '首页不得再跳旧地址');
+});
+
+test('v137: 两页面 embedded prop 隐藏页头（tab 内不重复大标题）', () => {
+  assert.ok(vueSrc.includes('defineProps({ embedded:'), '知识库组件须支持 embedded');
+  assert.ok(readFileSync(join(__dirname, '..', '..', 'web', 'src', 'views', 'StyleLibrary.vue'), 'utf8').includes('defineProps({ embedded:'),
+    '风格库组件须支持 embedded');
+  assert.ok(vueSrc.includes('v-if="!embedded"'), '知识库页头标题须随 embedded 隐藏');
+  assert.ok(readFileSync(join(__dirname, '..', '..', 'web', 'src', 'views', 'StyleLibrary.vue'), 'utf8').includes('v-if="!embedded"'),
+    '风格库页头标题须随 embedded 隐藏');
+});

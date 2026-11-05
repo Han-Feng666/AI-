@@ -11,7 +11,7 @@ const styleIds = ref([]);
 const selectedStyles = computed(() => store.allStyles.filter((s) => styleIds.value.includes(s.id)));
 
 function goStyles() {
-  router.push('/styles');
+  router.push({ path: '/library', query: { tab: 'style' } });
 }
 
 onMounted(() => {

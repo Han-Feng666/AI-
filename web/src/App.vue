@@ -48,13 +48,9 @@ onMounted(() => {
             <el-icon><Setting /></el-icon>
             <span>设置</span>
           </el-menu-item>
-          <el-menu-item index="/styles">
-            <el-icon><Brush /></el-icon>
-            <span>风格库</span>
-          </el-menu-item>
-          <el-menu-item index="/knowledge">
+          <el-menu-item index="/library">
             <el-icon><Reading /></el-icon>
-            <span>知识学习库</span>
+            <span>参考库</span>
           </el-menu-item>
           <el-menu-item index="/skills">
             <el-icon><Lightning /></el-icon>
