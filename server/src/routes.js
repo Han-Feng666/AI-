@@ -1647,6 +1647,33 @@ function longestCommonSubstring(a, b) {
   return aa.slice(bestEnd - bestLen, bestEnd);
 }
 
+// v1.4.128 换皮查重助手：字符三元组 Jaccard。长公共子串对"中途换词"的同骨架文本
+// 不敏感（换皮只改名字与名词，公共子串被切碎），三元组集合重合度能稳定抓到换皮：
+// 同剧情改名后三元组大量重合，不同剧情重合度极低。
+function trigramSet(s) {
+  const t = String(s || '');
+  const set = new Set();
+  for (let i = 0; i + 3 <= t.length; i++) set.add(t.slice(i, i + 3));
+  return set;
+}
+
+function trigramJaccard(a, b) {
+  const A = trigramSet(a);
+  const B = trigramSet(b);
+  if (!A.size || !B.size) return 0;
+  let inter = 0;
+  for (const g of A) if (B.has(g)) inter++;
+  return inter / (A.size + B.size - inter);
+}
+
+// 创意查重文本：标题+反差核+钩子+梗概+金手指。槽位原文先剔除——
+// 槽位措辞被多条创意同时采用是机制设计的合法结果，计入会把"用了同一槽位"误判成换皮
+function ideaDedupBlobOf(it, slots) {
+  let s = [it?.title, it?.core_contrast, it?.hook, it?.logline, it?.protagonist?.golden_finger].filter(Boolean).join('｜');
+  for (const slot of slots || []) s = s.split(slot).join('');
+  return s;
+}
+
 // 标题是否为"第一章/第2章"式占位（未真正生成标题）
 function isPlaceholderTitle(t) {
   const s = String(t || '').trim();
@@ -2384,15 +2411,20 @@ ${blocks.join('\n\n')}`;
     ? OPENING_DRIVES_FANTASY
     : (isRomance ? OPENING_DRIVES_ROMANCE : OPENING_DRIVES);
   const driveSlots = shuffle(drivePool).slice(0, ideaCount);
-  // 差异化执行块（v1.4.94）：v1.4.84~.93 的"四轴逐条硬钉死"把创意逼成填表——
-  // 每条创意=同一公式换词，反差核被槽位憋死（用户实报雷同、没看点）。改为
-  // "批内硬差异下限 + 候选方向自由取舍"：防雷同靠差异下限与生成后批次查重门，
-  // 把创作空间还给模型。候选池仍保留，只作为防收敛的参考，不再逐条强制。
-  const axisBlock = `本批 ${ideaCount} 个创意必须在「核心优势、主角身份、核心冲突、开场形态」四项里至少三项彼此不同，且每个创意的 core_contrast（反常识内核）机制互不相同；每条创意都要有一个"只有这个故事才有"的钩子，优先在候选方向之外自创更强的方案，不要为贴合候选而写平庸。
-候选核心优势方向（供分散参考，可改可换）：${gfSlots.join(' ／ ')}
-候选主角身份方向（供分散参考，可改可换）：${idSlots.join(' ／ ')}
-候选核心冲突机制（供分散参考）：${conflictSlots.join(' ／ ')}
-候选开场驱动形态（供分散参考）：${driveSlots.join(' ／ ')}${gfSlotNote}
+  // 差异化执行块：v1.4.94 曾把四轴从"逐条硬钉死"放开为"候选方向自由取舍"修填表感；
+  // v1.4.128 校正回摆——用户实报放开后模型整批收敛到同一套路（同剧情改名字）。
+  // 平衡点：只有核心冲突机制按序硬分配（雷同的最大来源是冲突骨架收敛），
+  // 优势/身份/开场保持自由+批内互异底线（防填表感回归），反差核完全自由。
+  // 生成后另有确定性换皮查重门兜底（reviewAndRewrite 预扫 1.5）。
+  const axisBlock = `本批 ${ideaCount} 个创意防雷同的硬规则（v1.4.128：用户实报"生成的创意是同一剧情只改名字，重生成多少次都一样"——差异轴从可选参考升级为骨架分配）：
+- 核心冲突机制按序分配：第 1 条创意用候选清单第 1 个机制作主线冲突骨架，第 2 条用第 2 个，依此类推——机制措辞可以改写得更有画面感，但骨架机制本身不得替换成清单之外的套路。以"比赛/竞赛/名次"为主线的创意全批至多一条。
+- 核心优势、主角身份、开场形态三项保持自由：候选方向是首选基线，可以在贴合题材的前提下自创更强的方向，但自创后同批各条彼此必须不同（例如严禁整批都收敛成"底层身份+隐藏实力被高层忽视"或"偷养神兽/宝物瞒过所有人"这一类同构形态）。
+- 每个创意的 core_contrast（反常识内核）机制互不相同；每条创意都要有一个"只有这个故事才有"的钩子，不要为贴合候选而写平庸。
+- 本批任何两条创意遮住主角名与题材词后不得是同一个故事——主线骨架、优势/金手指机制、冲突形态三项中有两项相同即视为换皮雷同，必须推倒重想其中一条。
+候选核心优势方向（首选基线，可升级）：${gfSlots.join(' ／ ')}
+候选主角身份方向（首选基线，可升级）：${idSlots.join(' ／ ')}
+候选核心冲突机制（按序分配，机制不得替换）：${conflictSlots.join(' ／ ')}
+候选开场驱动形态（首选基线，可升级）：${driveSlots.join(' ／ ')}${gfSlotNote}
 - 严禁把"亡故长辈留下遗物/遗言/托付"当作默认开场（未分配到此类驱动的创意不得用它开局）。
 - 冲突必须发生在"正在进行的利害"上：对手就在眼前、利益当场可争、退一步就当场受损。严禁把"追查多年前旧事/翻旧案/完成遗愿/替人带话/把没说出口的话说出口"当作主线骨架（悬疑推理/刑侦题材除外）——过去的事只能作背景引子，故事主体是当下持续推进的对抗与争夺。${needsFreeIdentity ? '\n- 穿越题材专属底线：每条创意的主角都是身穿异世的穿越者，开局举目无亲、身份不预设、随契机逐步获得——严禁开局打工受使唤、严禁现代职业直译成古代营生。' : ''}`;
 
@@ -3098,11 +3130,20 @@ ${axisBlock}
     const seedAllowsCost = /代价|寿命|记忆|献祭|折损|牺牲/.test(String((req.body || {}).seed || '') + String(locked.goldenFinger || ''));
     const COST_ABUSE_RE = new RegExp(['寿元', '阳寿', '燃烧(生命|寿|血|修为)', '折损寿', '以(命|寿)换', '失去(记忆|神智|一段记忆)', '抹去(一段)?记忆', '献祭(情感|灵魂|爱人|寿)', '折损(心智|根基|情感|寿)', '透支(生命|寿)', '减寿|折寿', '(每次|每用|每施展一次)[^。]{0,12}(失忆|忘掉|忘记|折寿|减寿)'].join('|'));
     const gfBlobOf = (it) => [it?.protagonist?.golden_finger, it?.protagonist2?.golden_finger, it?.core_contrast, ...(Array.isArray(it?.selling_point) ? it.selling_point : [])].join(' ');
-    // v1.4.125 扩容：除"查案/追凶"外，补"追查旧事"的非查案措辞变体——遗愿执行/
-    // 未说出口的话/多年前旧事/尘封往事/翻旧账，用户实报这类骨架在非悬疑题材泛滥
-    const CASE_MAIN_RE = /查案|破案|查明(真相|内幕|真凶)|查清(真相|内幕)|追查(真相|凶手|幕后|旧事|当年)|调查(旧案|陈年|当年|往事)|翻(旧案|旧账)|寻找(真凶|凶手)|灭门|灭族|满门(被灭|被杀|被屠)|血案|未(说出口|说完)的话|没说出口的话|(完成|执行|兑现)[^，。；]{0,4}遗愿|遗(愿|言)托付|替[^，。；]{0,6}(带话|传话|完成遗愿)|多年前(的)?(恩怨|旧事|悬案|秘密|真相|约定)|尘封(多年|已久)?的(秘密|往事|真相)|旧案重启/;
-    const mainBlobOf = (it) => [it?.logline, it?.hook, it?.story_engine?.central_question, it?.story_engine?.antagonist, ...(Array.isArray(it?.outline_H5) ? it.outline_H5 : [])].join(' ');
-    const isMysteryGenre = genreList.some((g) => /悬疑|推理|刑侦|侦探|探案/.test(g));
+  // v1.4.125 扩容：除"查案/追凶"外，补"追查旧事"的非查案措辞变体——遗愿执行/
+  // 未说出口的话/多年前旧事/尘封往事/翻旧账，用户实报这类骨架在非悬疑题材泛滥
+  // v1.4.128 补漏：用户原话"把多少年前没说完的话说出来"含"没说完的话"——
+  // 旧正则只匹配"没说出口的话/未说完的话"，两个分支各漏一半，合并为 (没|未)(说出口|说完)
+  const CASE_MAIN_RE = /查案|破案|查明(真相|内幕|真凶)|查清(真相|内幕)|追查(真相|凶手|幕后|旧事|当年)|调查(旧案|陈年|当年|往事)|翻(旧案|旧账)|寻找(真凶|凶手)|灭门|灭族|满门(被灭|被杀|被屠)|血案|(没|未)(说出口|说完)的话|(完成|执行|兑现)[^，。；]{0,4}遗愿|遗(愿|言)托付|替[^，。；]{0,6}(带话|传话|完成遗愿)|多年前(的)?(恩怨|旧事|悬案|秘密|真相|约定)|尘封(多年|已久)?的(秘密|往事|真相)|旧案重启/;
+  const mainBlobOf = (it) => [it?.logline, it?.hook, it?.story_engine?.central_question, it?.story_engine?.antagonist, ...(Array.isArray(it?.outline_H5) ? it.outline_H5 : [])].join(' ');
+  const idBlobOf = (it) => [it?.protagonist?.identity, it?.protagonist2?.identity].filter(Boolean).join(' ');
+  const isMysteryGenre = genreList.some((g) => /悬疑|推理|刑侦|侦探|探案/.test(g));
+  // v1.4.128 题材错配门（青春/校园向）：用户实报勾选校园/青春/言情却生成
+  // "中年职场人"创意——genreConformityBlock 的文字约束挡不住模型收敛，
+  // 必须确定性拦截。身份字段查全量错配词（主角是谁一目了然）；
+  // 叙事文本只查强错配词（父母辈的"总监/高管"在校园文里是合法配角，不能误伤）
+  const YOUTH_ID_MISMATCH_RE = /中年|离婚|单亲妈妈|单亲爸爸|单亲家长|退休|总裁|总经理|总监|部门经理|中层管理|职场老手|人到中年|不惑/;
+  const YOUTH_MAIN_MISMATCH_RE = /中年人|人到中年|中年危机|不惑之年|部门经理|职场老手|退休(返聘|教师)/;
     const reviewAndRewrite = async (list) => {
       if (!Array.isArray(list) || !list.length) return list;
       if (elapsedMs() > IDEAS_TIME_BUDGET_MS) return list; // 整体预算耗尽才全跳过（预扫是正则，成本为零）
@@ -3117,6 +3158,45 @@ ${axisBlock}
         } else if (!isMysteryGenre && CASE_MAIN_RE.test(mainBlobOf(it))) {
           weakIdx.push(i);
           reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：主线撞"惨案→查案/追凶"懒人骨架——非悬疑题材严禁用调查/追凶推进。改用对抗/争夺/博弈推进：冲突来自具体的对手持续阻挠（资源争夺/大比竞争/势力攻防/立场对撞），悬念来自利害未兑现`);
+        } else if (isYouth && (YOUTH_ID_MISMATCH_RE.test(idBlobOf(it)) || YOUTH_MAIN_MISMATCH_RE.test(mainBlobOf(it)))) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：题材错配——用户勾选的是青春/校园/言情题材，这条创意的主角却是中年/职场人。主角必须是高中生/大学生/刚踏入社会的年轻人，故事舞台落在校园与家庭，重写整条创意`);
+        }
+      }
+      // 预扫 1.5：换皮查重（确定性、零成本、不受时间预算约束）。
+      // 用户实报：生成的创意是同一剧情只改名字，重生成多少次、换什么题材勾选都一样——
+      // 提示词约束挡不住模型的收敛惯性，必须确定性拦截。两道关：
+      // ①批内两两比对 ②与用户已生成过的创意（excludeIdeas）比对。
+      // 阈值：三元组 Jaccard >= 0.25 或最长公共子串 >= 12 字。校准数据（合成换皮样本
+      // 实测）：同文换名 0.85、中度换词换皮 0.35、语义换皮（骨架同措辞全换）0.02——
+      // 后者归 LLM 评审 distinctiveness 维管；合法不同创意 0.00-0.02，0.25 有整条无人区缓冲。
+      // 槽位原文先剔除（用同一槽位是机制设计的结果，不算换皮）。
+      {
+        const slotsToStrip = [...gfSlots, ...idSlots, ...conflictSlots, ...driveSlots];
+        const blobs = list.map((it) => ideaDedupBlobOf(it, slotsToStrip));
+        const dupHit = (a, b) => trigramJaccard(a, b) >= 0.25 || longestCommonSubstring(a, b).length >= 12;
+        for (let i = 0; i < blobs.length; i++) {
+          if (weakIdx.includes(i)) continue;
+          for (let j = i + 1; j < blobs.length; j++) {
+            if (weakIdx.includes(j)) continue;
+            if (dupHit(blobs[i], blobs[j])) {
+              weakIdx.push(j);
+              reasons.push(`创意${j + 1}《${String(list[j].title || '').slice(0, 20)}》：与创意${i + 1}换皮雷同——遮住主角名与题材词后是同一个故事。重写必须换掉主线骨架与冲突形态（换名字/换功法名/换地图不算重写），并保证与本批其余创意也互不相同`);
+            }
+          }
+        }
+        if (Array.isArray(excluded) && excluded.length) {
+          const exBlobs = excluded.map((e) => slotsToStrip.reduce((s, slot) => s.split(slot).join(''), String(e || '')));
+          for (let i = 0; i < blobs.length; i++) {
+            if (weakIdx.includes(i)) continue;
+            for (const eb of exBlobs) {
+              if (dupHit(blobs[i], eb)) {
+                weakIdx.push(i);
+                reasons.push(`创意${i + 1}《${String(list[i].title || '').slice(0, 20)}》：与用户已生成过的创意换皮雷同（同一剧情只换了名字）——本次生成必须给出全新的主线骨架与冲突机制`);
+                break;
+              }
+            }
+          }
         }
       }
       // 预扫二：LLM 评审兜底（时间预算允许时），与预扫一并集
@@ -3142,7 +3222,7 @@ ${axisBlock}
             const i = Number(rv?.index);
             if (!Number.isInteger(i) || i < 0 || i >= list.length || weakIdx.includes(i)) continue;
             const total = Number(rv?.total) || 0;
-            const weak = String(rv?.verdict || '').toLowerCase() === 'weak' || (total > 0 && total <= 24);
+            const weak = String(rv?.verdict || '').toLowerCase() === 'weak' || (total > 0 && total <= 30);
             if (weak) {
               weakIdx.push(i);
               reasons.push(`创意${i + 1}《${String(list[i].title || '').slice(0, 20)}》：${String(rv?.reason || '质量不达标').slice(0, 120)}`);
@@ -3153,7 +3233,7 @@ ${axisBlock}
       if (!weakIdx.length) return list;
       send({ type: 'status', message: `质量评审发现 ${weakIdx.length} 个创意不达标，正在定向重写…` });
       const weakList = weakIdx.map((i) => list[i]);
-      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
+      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）；重写后的每条创意必须与本批其他创意及用户已生成过的创意明显不同——主线骨架/优势机制/冲突形态至少两项换新，严禁只换名字换皮。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
       try {
         const out = await runIdeaGen(rewritePrompt);
         const rewritten = extractArray(out);
@@ -11516,4 +11596,4 @@ export default router;
 
 // v1.4.110：命名导出内部工具函数供测试使用
 // v1.4.126：applyPlan 一并导出——方案重建的正文保留行为是丢章事故的核心防线，测试直接调用验证
-export { chunkWholeText, compactPartialResults, applyPlan, savePartialDraftOnFailure };
+export { chunkWholeText, compactPartialResults, applyPlan, savePartialDraftOnFailure, trigramSet, trigramJaccard, ideaDedupBlobOf };
