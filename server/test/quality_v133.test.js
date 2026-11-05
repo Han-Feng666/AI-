@@ -25,7 +25,7 @@ test('v133: 成章校验链含章法原句搬用检测', () => {
   assert.ok(seg[0].includes('longestCommonSubstring(line, full)'), '应用 LCS 比对章法行与成章正文');
   assert.ok(seg[0].includes('seg.length >= 12'), '重合门槛应为 12 字连续（v128 换皮查重同标定）');
   assert.ok(routesSrc.includes('照抄参考作品章法原句'), '拒绝原因应含"照抄/参考作品"（regen 降级正则双命中）');
-  assert.ok(routesSrc.includes('严禁搬入本书'), '应给出原创表达的修复指引');
+  assert.ok(routesSrc.includes('严禁原样搬入本书'), '应给出"保留手法改编要素"的修复指引（v134 口径校准后）');
 });
 
 test('v133: 搬用命中应跳过 LLM 深度检测（章节已注定重生成）', () => {

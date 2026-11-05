@@ -340,7 +340,7 @@ export function getChunkCraftBlock(corporaIds, opts = {}) {
     total += line.length;
   }
   if (!lines.length) return '';
-  return `【参考作品章法示范（一手拆解：该书在同类场景的实际写法，含手法引用。仅学习其手法，其中人物/情节/地名一律不得用于本书）】\n${lines.join('\n')}`;
+  return `【参考作品章法示范（一手拆解：该书在同类场景的实际写法，含手法引用。仅学习其手法；人物名/称谓严禁使用，地名可复用，情节可借鉴其冲突与节奏骨架但须改编场景与因果，不得原样照搬事件组合）】\n${lines.join('\n')}`;
 }
 
 /**

@@ -4394,7 +4394,7 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
     // v1.4.132 一手章法示范：方案阶段无具体场景，用均匀采样呈现全书章法
     // （过渡怎么接/伏笔怎么埋/节奏怎么张弛的块级拆解，非全书平均概括）
     const planCraftBlock = knowledgeIds.length ? getChunkCraftBlock(knowledgeIds, { maxChars: 2000 }) : '';
-    const planKnowledgeBlock = knowledgeBlock + (planSamples ? `\n\n【已导入小说剧情参考（仅借鉴其节奏与冲突设置，禁止照抄剧情、禁止使用其中任何人物名/地名/情节）】\n${planSamples}` : '') + planCraftBlock;
+    const planKnowledgeBlock = knowledgeBlock + (planSamples ? `\n\n【已导入小说剧情参考（可借鉴其节奏与冲突设置，但情节要素须改编——换场景载体/换因果链/换人物关系组合，事件序列不得原样照搬；人物名/称谓严禁使用，地名可复用）】\n${planSamples}` : '') + planCraftBlock;
     if (planKnowledgeBlock) {
       send({ type: 'status', message: '已加载知识学习库参考，正在生成方案…' });
     }
@@ -6098,7 +6098,7 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
         return brief || null;
       }).filter(Boolean);
       if (plotRefs.length) {
-        plotReferenceBlock = `\n\n【已导入同类小说的剧情结构参考（仅概括其节奏特点，属其他作品——其中出现的人物/地名/情节一律不得用于本书正文）】\n${plotRefs.join('\n')}`;
+        plotReferenceBlock = `\n\n【已导入同类小说的剧情结构参考（仅概括其节奏特点，属其他作品——人物名/称谓严禁用于本书；地名可复用；情节可借鉴其节奏与冲突结构，但事件组合与因果链须改编，不得原样照搬）】\n${plotRefs.join('\n')}`;
       }
     }
     const skillIds = getNovelSkillIds(novel);
@@ -6894,7 +6894,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
               if (craftLifted.length >= 3) break;
             }
             if (craftLifted.length) {
-              problems.push({ desc: `照抄参考作品章法原句（${craftLifted.length} 处）："${craftLifted.join('""')}"——章法示范仅用于学习过渡/伏笔/节奏的手法，原句与情节细节严禁搬入本书，请全部换成原创表达` });
+              problems.push({ desc: `照抄参考作品章法原句（${craftLifted.length} 处）："${craftLifted.join('""')}"——章法示范仅用于学习过渡/伏笔/节奏的手法，原句与情节细节严禁原样搬入本书，请保留手法与结构、改编成原创词句与事件要素` });
             }
           }
         } catch { /* 章法搬用检测失败不阻塞 */ }
