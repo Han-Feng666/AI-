@@ -2543,8 +2543,12 @@ ${axisBlock}
     let full = '';
     let ideas = null;
     // 单轮生成：流式/非流式两路统一收口（主循环与门禁补救轮共用）
-    const runIdeaGen = async (userText) => {
+    // v1.4.129 体感优化：生成全程前端只渲染 status 事件（onDelta 未注册，delta 被丢弃），
+    // 长输出期间界面完全静止是"很慢"体感的最大来源。onDelta 里按字数节流推进度 status
+    // （每 +600 字一条），重写/补救轮通过 progressLabel 区分语境。
+    const runIdeaGen = async (userText, progressLabel = '正在构思创意') => {
       let out = '';
+      let lastMark = 0;
       if (config?.forceNonStreaming) {
         const r = await chat({ config, messages: [
           { role: 'system', content: IDEAS_SYSTEM },
@@ -2560,13 +2564,21 @@ ${axisBlock}
           task: 'planning',
           temperature: Number(config.temperature) || 0.9,
           maxTokens: maxOut,
-          onDelta: (d) => { out += d; send({ type: 'delta', content: d }); }
+          onDelta: (d) => {
+            out += d;
+            send({ type: 'delta', content: d });
+            if (out.length - lastMark >= 600) {
+              lastMark = out.length;
+              send({ type: 'status', message: `${progressLabel}（已输出 ${out.length} 字）…` });
+            }
+          }
         });
       }
       return out;
     };
     // 生成+解析自动重试：模型偶发输出坏格式（前缀文字/半截 JSON/引号错配），
     // 正则自愈+截断修复覆盖不了全部形态；直接重发一次比让用户手动点"重新生成"体验好
+    send({ type: 'status', message: `正在构思 ${ideaCount} 个创意，模型输出较长请稍候…` });
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (attempt === 2 && elapsedMs() > IDEAS_TIME_BUDGET_MS) break; // 时间预算耗尽，不再重试
       full = await runIdeaGen(userPrompt);
@@ -3097,7 +3109,7 @@ ${axisBlock}
       }
       send({ type: 'status', message: '正在按违规反馈自动重试一轮…' });
       const roundPrompt = `${userPrompt}\n\n【上一轮违规反馈——本轮必须修正】\n${feedback}`;
-      const roundFull = await runIdeaGen(roundPrompt);
+      const roundFull = await runIdeaGen(roundPrompt, '补救轮进行中');
       const roundIdeas = extractArray(roundFull);
       if (!Array.isArray(roundIdeas) || !roundIdeas.length) return null;
       return gateIdeas(roundIdeas);
@@ -3201,6 +3213,8 @@ ${axisBlock}
       }
       // 预扫二：LLM 评审兜底（时间预算允许时），与预扫一并集
       if (elapsedMs() <= IDEAS_TIME_BUDGET_MS * 0.6) {
+        // v1.4.129：评审是非流式静默调用（30-90 秒无任何反馈），必须显式告知用户
+        send({ type: 'status', message: '创意已生成，正在质量评审…' });
         let review = null;
         try {
           const r = await chat({
@@ -3235,7 +3249,7 @@ ${axisBlock}
       const weakList = weakIdx.map((i) => list[i]);
       const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）；重写后的每条创意必须与本批其他创意及用户已生成过的创意明显不同——主线骨架/优势机制/冲突形态至少两项换新，严禁只换名字换皮。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
       try {
-        const out = await runIdeaGen(rewritePrompt);
+        const out = await runIdeaGen(rewritePrompt, '正在定向重写不达标创意');
         const rewritten = extractArray(out);
         if (!Array.isArray(rewritten) || !rewritten.length) return list;
         const gatedRewritten = gateIdeas(rewritten).ideas;
