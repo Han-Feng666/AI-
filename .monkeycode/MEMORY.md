@@ -1727,3 +1727,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - node --test 全量挂起排查链：单跑各文件定位挂点文件 → stash 改动跑基线对照 → 查 free -m 与 ps（内存/CPU/线程/fd）——本例根因是环境内存被气球抽到仅剩 400MB，node 测试进程退出清理阶段卡死（CPU 0%、fd 已清空、测试全过但不退），与代码改动无关。
   - 低内存环境的测试策略：分批跑（每批 ≤10 个文件、timeout 60s/文件、批间看 free），批跑全过后内存回升再跑一次全量拿汇总数字；不要在内存 <500MB 可用时下"代码引入挂起"的结论——先看 free，"基线过改动挂"可能是内存紧张度的时间巧合。
   - 挂起进程鉴别特征：RSS 只有几 MB 的 pgrep 命中是 timeout/sh 包装进程；真正的 node 卡死看 /proc/PID/status 的 Threads/VmRSS 与 fd 列表——fd 全空 + CPU 0% = 退出清理等待，不是正则回溯（那会 CPU 100%）。
+
+[Project Knowledge Summary]
+- Date: 2026-11-07
+- Context: Discovered by Agent while治理隐忍爆发钩子泛滥（v1.4.140，用户实报"无论什么题材全是查案/吞噬掠夺/把多少年的话说出来"）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - "把没说出口的话说出口"类禁令在生成提示词里躺了几个版本用户仍在遇到——生成层禁令对 LLM 是弱约束，新增模板投诉的落地动作永远是三层（生成禁令+确定性预扫+评审判定），只改提示词等于没改。
+  - 模板正则扩词表复用既有检测分支优于新建检测块：隐忍爆发句式并入 CASE_MAIN_RE（查案回望骨架同族——都是"过去的事的回响"），reason 文案双关覆盖，零新结构。
+  - 钩子类模板检测的字段范围收窄到钩子层（title/hook/logline/core_contrast/selling_point）：隐忍写进世界观/outline 是合法背景，写进钩子才是偷懒骨架——检测范围宽了会误伤正常叙事。
+  - 用户对"看点"的参照系是传统网文（斗破苍穹/万古神帝）：具体的成长线（收集/升级/大比）+画面感事件，对抗情绪宣泄与解谜回望——评审与重写提示词里的方向指引要往"正在进行的利害+可反复使用的成长线"引。
