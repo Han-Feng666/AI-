@@ -19,8 +19,9 @@ test('v136: 金手指成长模式池与身份档位池存在且槽位数充足',
   assert.ok(gfPatterns, 'GF_PATTERNS 池必须存在');
   const gfItems = gfPatterns[1].split("',").length;
   assert.ok(gfItems >= 7, `金手指成长模式池至少 7 项（ideaCount 上限 6），实际 ${gfItems}`);
-  // 成长模式覆盖面：积累蓄势之外必须另有方向（用户实报三条全是积累蓄势型）
-  for (const kw of ['转化汲取', '规则洞察', '推演复盘', '交易对价']) {
+  // 成长模式覆盖面：积累蓄势之外必须另有方向（用户实报三条全是积累蓄势型）。
+  // v1.4.139：「转化汲取型」措辞引导吞噬流，已替换为「万法熔铸型」。
+  for (const kw of ['万法熔铸', '规则洞察', '推演复盘', '交易对价']) {
     assert.ok(gfPatterns[1].includes(kw), `成长模式池应含「${kw}」方向`);
   }
   const idTiers = routesSrc.match(/const ID_TIERS = \[([\s\S]*?)\];/);
@@ -63,7 +64,7 @@ test('v136: 换皮雷同定义从三项扩到六项（axisBlock 与 rewritePromp
 test('v136: LLM 评审 distinctiveness 扩六项并明确同构判例', () => {
   assert.ok(promptsSrc.includes('主角身份档位（底层蛰伏/陨落重起/伪装潜伏/体制内新人/在野散人/执棋代理人/上位者困境'),
     '评审 distinctiveness 须列身份档位清单');
-  assert.ok(promptsSrc.includes('金手指成长模式（积累蓄势/转化汲取/规则洞察/赋予承诺/交易对价/推演复盘/共生反噬/场域主宰'),
+  assert.ok(promptsSrc.includes('金手指成长模式（积累蓄势/万法熔铸/规则洞察/赋予承诺/交易对价/推演复盘/共生反噬/场域主宰'),
     '评审 distinctiveness 须列成长模式清单');
   const m = promptsSrc.match(/distinctiveness[\s\S]{0,600}?六项中有两项与批内某条相同/);
   assert.ok(m, '评审须按六项中两项判定换皮');
