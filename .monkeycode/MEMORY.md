@@ -1709,3 +1709,21 @@ Entries discovered by the Agent during task execution should follow this format:
   - 书源可选能力的处理模式：exploreUrl/ruleExplore 缺省不报错（旧源继续可搜索导入），sourceRowToItem 回显 exploreUrl、前端下拉只列有 explore 的源、无源时 alert 给"去管理书源导入带分类的源"的明确指引——能力降级链不断。
   - 书源结构变更用"加列 + ON CONFLICT 更新"：book_sources 加 explore_url 列（ensureColumn 迁移），导入书源时 ON CONFLICT(source_url) 同步刷新——用户重新导入书源包即可升级旧源，无需删库。
   - 需要弹窗的内容对象不要直接当 el-dialog 的 v-model（对象非 boolean 语义混乱）：用独立 visible ref + 数据 ref 分离。
+
+[Project Knowledge Summary]
+- Date: 2026-11-07
+- Context: Discovered by Agent while治理吞噬掠夺流模板泛滥（v1.4.139，用户实报玄幻创意全是吞噬流+加"不要这种设定"被无视+重新生成只换人名）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 用户负向约束（想法框写"不要X"）必须三层落地，只进生成提示词挡不住：LLM 对否定句遵循弱（大象效应，"不要吞噬"反而激活吞噬表征）——(1) 生成层 axisBlock 加"用户排除要求最高优先级"行，(2) 确定性预扫层对点名模板做正则拦截，(3) LLM 评审层把用户想法框原文注入评审消息、违反即 logic ≤3 且 reason 引用原句。
+  - 模式轴池的措辞本身就是引导：v1.4.136 GF_PATTERNS"转化汲取型（能力从对象夺取/炼化）"按序硬分配反而把模型推向吞噬流——轴池替换要连动三处（生成池/评审提示词清单/rewritePrompt 清单），测试断言也要同步（v136 断言更新先例）。
+  - 模板拦截正则用"动词+宾语"双词共现而非单词黑名单：吞噬流正则 =（吞噬/掠夺/炼化/吸收/汲取）+（修为/记忆/神魂/血脉/气运）同句才命中，"吞兵器/炼化妖丹/吸收灵气"等以物为源合法设定不误伤；反向语序（宾语在前）也要覆盖。
+
+[Project Knowledge Summary]
+- Date: 2026-11-07
+- Context: Discovered by Agent while v1.4.139 全量回归挂起排查（单文件测试 51ms 全过但进程不退出）
+- Category: Troubleshooting & Debugging | Build Methods
+- Instructions:
+  - node --test 全量挂起排查链：单跑各文件定位挂点文件 → stash 改动跑基线对照 → 查 free -m 与 ps（内存/CPU/线程/fd）——本例根因是环境内存被气球抽到仅剩 400MB，node 测试进程退出清理阶段卡死（CPU 0%、fd 已清空、测试全过但不退），与代码改动无关。
+  - 低内存环境的测试策略：分批跑（每批 ≤10 个文件、timeout 60s/文件、批间看 free），批跑全过后内存回升再跑一次全量拿汇总数字；不要在内存 <500MB 可用时下"代码引入挂起"的结论——先看 free，"基线过改动挂"可能是内存紧张度的时间巧合。
+  - 挂起进程鉴别特征：RSS 只有几 MB 的 pgrep 命中是 timeout/sh 包装进程；真正的 node 卡死看 /proc/PID/status 的 Threads/VmRSS 与 fd 列表——fd 全空 + CPU 0% = 退出清理等待，不是正则回溯（那会 CPU 100%）。
