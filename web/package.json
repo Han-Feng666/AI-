@@ -1,6 +1,6 @@
 {
   "name": "novel-studio-web",
-  "version": "1.4.139",
+  "version": "1.4.140",
   "private": true,
   "type": "module",
   "scripts": {
