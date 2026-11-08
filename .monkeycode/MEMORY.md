@@ -1737,3 +1737,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - 模板正则扩词表复用既有检测分支优于新建检测块：隐忍爆发句式并入 CASE_MAIN_RE（查案回望骨架同族——都是"过去的事的回响"），reason 文案双关覆盖，零新结构。
   - 钩子类模板检测的字段范围收窄到钩子层（title/hook/logline/core_contrast/selling_point）：隐忍写进世界观/outline 是合法背景，写进钩子才是偷懒骨架——检测范围宽了会误伤正常叙事。
   - 用户对"看点"的参照系是传统网文（斗破苍穹/万古神帝）：具体的成长线（收集/升级/大比）+画面感事件，对抗情绪宣泄与解谜回望——评审与重写提示词里的方向指引要往"正在进行的利害+可反复使用的成长线"引。
+
+[Project Knowledge Summary]
+- Date: 2026-11-07
+- Context: Discovered by Agent while治理预知流与写滥身份（v1.4.141，用户实报"主角不是杂役就是奴隶""全都有预知未来的能力"）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 轴池判例措辞本身就是引导源：底层蛰伏档判例写"杂役/学徒"、推演复盘轴写"预演/窥探因果"，模型落地时照抄判例并滑向最典型具象化（预演→预知未来）——新增/修改硬分配轴时判例要用"方向描述+禁止写滥落点"双段式，判例词表定期按用户实报清洗。
+  - 检测字段要选对作用域：预知流查金手指字段（gfBlobOf）、杂役身份查身份字段（idBlobOf），跟查案查主线字段（mainBlobOf）同构——每类模板命中它语义所在的字段族，宽了误伤窄了漏。
+  - 用户 seed 点名要的设定必须放行（seedAllows 模式第三次复用：代价→预知→杂役）：seed/locked 字段命中模板词族即跳过对应检测——确定性拦截与用户自主权不冲突。
+  - 拦截 reason 里给替代判例（"当铺朝奉的鉴宝眼力/镖局趟子手的押镖路线/暗桩消息贩子的线人网络"）比只说"禁止X"有效——模型需要可模仿的正例落点。
