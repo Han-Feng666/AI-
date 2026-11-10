@@ -1747,3 +1747,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - 检测字段要选对作用域：预知流查金手指字段（gfBlobOf）、杂役身份查身份字段（idBlobOf），跟查案查主线字段（mainBlobOf）同构——每类模板命中它语义所在的字段族，宽了误伤窄了漏。
   - 用户 seed 点名要的设定必须放行（seedAllows 模式第三次复用：代价→预知→杂役）：seed/locked 字段命中模板词族即跳过对应检测——确定性拦截与用户自主权不冲突。
   - 拦截 reason 里给替代判例（"当铺朝奉的鉴宝眼力/镖局趟子手的押镖路线/暗桩消息贩子的线人网络"）比只说"禁止X"有效——模型需要可模仿的正例落点。
+
+[Project Knowledge Summary]
+- Date: 2026-11-07
+- Context: Discovered by Agent while题材质量增强（v1.4.142，用户实报"校园言情生成的全是比赛"并要求参考番茄/七猫/起点的真实题材库）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 同一模板反复出现要查"题材分支漏网"：校园比赛禁令 v1.4.87 只写进 buildYouthEngineBlock 的 hasRomance 分支，无言情分支反而把"竞赛名次"列为长线标的首选——多分支提示词块要逐分支核对同一禁令是否存在，漏网分支就是收敛出口。
+  - 题材专属冲突池优于通用池+禁令：CONFLICT_YOUTH（12 项零比赛骨架）直接替换青春题材的 conflictPool 引用，模型拿到的候选全是可用的正向骨架——给正向候选比"禁止 X"更能对抗收敛。
+  - 平台题材库是骨架参照系：用户点名番茄/七猫/起点——校园青春骨架=关系拉扯/家庭阻力/梦想撕扯/成长同盟/流言风波，玄幻骨架=资源争夺/大比/宗门博弈/势力攻防，按题材建池时先查该分类在真实平台的在售骨架清单。
+  - "看点"的两个可检测特征：金手指有可反复使用的成长线（收集/升级/解锁），钩子里有可见的预期爽点（扬眉吐气/反杀/翻盘时刻）——缺任一项即打回，评审维度分别挂 logic 与 hook_power。
