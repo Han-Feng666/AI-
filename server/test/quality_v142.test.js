@@ -16,7 +16,8 @@ test('v1.4.142 校园青春专用冲突池：零比赛条目', () => {
   assert.ok(count >= 10, `青春池至少 10 项骨架，实际 ${count}`);
   assert.ok(m[1].includes('双向心动'), '须含言情骨架');
   assert.ok(m[1].includes('梦想与家庭的撕扯'), '须含成长/家庭骨架');
-  assert.ok(routesSrc.match(/const conflictPool = isYouth \? CONFLICT_YOUTH/), '校园青春题材须优先走青春池');
+  // v1.4.143 路由重构：青春池改为 pickSpinePool 内的优先级分支（行为等价）
+  assert.ok(routesSrc.includes('if (isYouth) return CONFLICT_YOUTH;'), '校园青春题材须优先走青春池');
 });
 
 test('v1.4.142 预扫比赛分支：CONTEST_RE 与放行条件', () => {
