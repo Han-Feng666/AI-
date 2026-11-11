@@ -1767,3 +1767,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - pickSpinePool 路由顺序即优先级：玄幻(hasTrueFantasyTag)→青春(isYouth)→古言→言情(isRomance)→历史(+种田)→科幻→悬疑灵异→游戏电竞→都市→通用；新题材池插入路由时同步测试的 indexOf 顺序断言与正则字面串（字面串改动会让 indexOf 返回 -1 假失败）。
   - 骨架条目必须是展开句（对抗双方+升级路径+终局指向）且入池前跑烂模板过滤（吞噬/预知/憋年/杂役/查案零条目断言）——池子本身是引导源，条目写滥了整个池变成收敛放大器。
   - 封装判断（isYouth/isRomance/hasTrueFantasyTag）内的题材关键词不出现在路由块字面里——测试断言分"字面关键词"与"封装调用"两类分开断言，避免假失败。
+
+[Project Knowledge Summary]
+- Date: 2026-11-11
+- Context: Discovered by Agent while 补全骨架池覆盖度（v1.4.144，pickSpinePool 路由静态模拟发现 135/232 题材落通用池）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - 路由覆盖度验证法：从 web/src/utils/format.js 的 GENRES 全清单逐项模拟 pickSpinePool（模拟脚本放 /tmp/opencode/route-sim.mjs，从 routes.js 源码动态 eval 提取正则保证与源码同步），统计池命中分布+落通用池清单——比凭记忆列关键词可靠。
+  - 正则改写的回归陷阱：重写长正则时逐词 diff 新旧词表（v144 重写 URBAN 正则漏抄"豪门"）；跨池同名词（"争霸"在历史/玄幻/星际语义冲突）按最强语义词建特判行放最前。
+  - 测试断言同步点：改路由分支行后必须同步所有 indexOf/includes 字面断言的历史测试文件（本轮 v121/v143 均需同步），正则字面串任何增删都会让 indexOf 返回 -1 假失败。
+  - 落通用池是合理设计的词类：机制标签（重生/穿越/系统流）、爽点标签（打脸/逆袭/扮猪吃虎）、氛围/载体标签（治愈/日常/同人/轻小说）——单勾时无题材语义，通用池+主题材组合勾选是正确行为，勿强行路由。
