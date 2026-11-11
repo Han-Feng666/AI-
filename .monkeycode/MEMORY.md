@@ -1757,3 +1757,13 @@ Entries discovered by the Agent during task execution should follow this format:
   - 题材专属冲突池优于通用池+禁令：CONFLICT_YOUTH（12 项零比赛骨架）直接替换青春题材的 conflictPool 引用，模型拿到的候选全是可用的正向骨架——给正向候选比"禁止 X"更能对抗收敛。
   - 平台题材库是骨架参照系：用户点名番茄/七猫/起点——校园青春骨架=关系拉扯/家庭阻力/梦想撕扯/成长同盟/流言风波，玄幻骨架=资源争夺/大比/宗门博弈/势力攻防，按题材建池时先查该分类在真实平台的在售骨架清单。
   - "看点"的两个可检测特征：金手指有可反复使用的成长线（收集/升级/解锁），钩子里有可见的预期爽点（扬眉吐气/反杀/翻盘时刻）——缺任一项即打回，评审维度分别挂 logic 与 hook_power。
+
+[Project Knowledge Summary]
+- Date: 2026-11-07
+- Context: Discovered by Agent while推广全题材骨架池（v1.4.143，用户主诉"AI 自由发挥质量太低，所有题材都要参考番茄/七猫/起点"）
+- Category: Workflow & Collaboration
+- Instructions:
+  - 骨架池模式的推广原则：给"参考平台在售结构的正向骨架候选+按序硬分配"优于"禁令清单"——禁令治已知收敛方向（吞噬/预知/比赛），骨架池从源头限定候选空间，两者配合（池内正向+池外禁令）。
+  - pickSpinePool 路由顺序即优先级：玄幻(hasTrueFantasyTag)→青春(isYouth)→古言→言情(isRomance)→历史(+种田)→科幻→悬疑灵异→游戏电竞→都市→通用；新题材池插入路由时同步测试的 indexOf 顺序断言与正则字面串（字面串改动会让 indexOf 返回 -1 假失败）。
+  - 骨架条目必须是展开句（对抗双方+升级路径+终局指向）且入池前跑烂模板过滤（吞噬/预知/憋年/杂役/查案零条目断言）——池子本身是引导源，条目写滥了整个池变成收敛放大器。
+  - 封装判断（isYouth/isRomance/hasTrueFantasyTag）内的题材关键词不出现在路由块字面里——测试断言分"字面关键词"与"封装调用"两类分开断言，避免假失败。
