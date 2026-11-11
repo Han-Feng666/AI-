@@ -46,8 +46,8 @@ test('v121: CONFLICT_FANTASY 专用冲突池且按题材分轨', () => {
   for (const kw of ['宗门资源争夺', '大比与排位之争', '势力扩张与卫戍', '规则漏洞']) {
     assert.ok(m[1].includes(kw), `玄幻冲突池应含 ${kw}`);
   }
-  // v1.4.143 路由重构：字面三目改为 pickSpinePool 内的优先级分支（行为等价）
-  assert.ok(routesSrc.includes('if (hasTrueFantasyTag(joined)) return CONFLICT_FANTASY;'), '冲突池应按玄幻优先分轨');
+  // v1.4.143/144 路由重构：字面三目改为 pickSpinePool 内的优先级分支（行为等价）
+  assert.ok(routesSrc.includes('if (hasTrueFantasyTag(joined) || /剑与魔法|矮人|哥布林|漫威|DC|哈利波特/.test(joined)) return CONFLICT_FANTASY;'), '冲突池应按玄幻优先分轨');
 });
 
 // ===== 3. 评审管线确定性预扫 =====

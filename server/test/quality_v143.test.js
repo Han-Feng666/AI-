@@ -26,7 +26,7 @@ test('v1.4.143 骨架池路由：pickSpinePool 覆盖全部大类', () => {
   const order = routesSrc.indexOf('hasTrueFantasyTag(joined)') < routesSrc.indexOf('isYouth) return CONFLICT_YOUTH');
   assert.ok(order, '玄幻池须先于青春池');
   assert.ok(routesSrc.indexOf('/宫廷|宅斗|侯府|王妃|古言|闺阁|妃嫔|古代言情/') < routesSrc.indexOf('if (isRomance) return CONFLICT_RELATIONAL'), '古言池须先于言情池');
-  assert.ok(routesSrc.indexOf('if (isRomance) return CONFLICT_RELATIONAL') < routesSrc.indexOf('/历史|架空|王朝|官场|历史穿越|争霸|种田/'), '言情池须先于历史池');
+  assert.ok(routesSrc.indexOf('if (isRomance) return CONFLICT_RELATIONAL') < routesSrc.indexOf('/历史|架空|王朝|官场|历史穿越|种田|权谋|谋士|军师|帝王|皇后/'), '言情池须先于历史池');
 });
 
 test('v1.4.143 路由关键词覆盖主流题材清单', () => {
