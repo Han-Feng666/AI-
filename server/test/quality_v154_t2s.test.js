@@ -56,6 +56,6 @@ test('v154: 生成注入通道全简体（文风传染治理）', () => {
 test('v154: 版本号 bump 到 1.5.0（补丁版本纪律）', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.22', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.23', `${p} 版本须为 1.5.0`);
   }
 });

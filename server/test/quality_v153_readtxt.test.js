@@ -60,6 +60,6 @@ test('v153: getPlotArcSamples 行为（无样本返回空，标签正确）', ()
 test('v153: 版本号 bump 到 1.5.0（补丁版本纪律）', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.22', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.23', `${p} 版本须为 1.5.0`);
   }
 });

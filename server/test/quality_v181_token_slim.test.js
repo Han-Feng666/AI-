@@ -21,7 +21,7 @@ const { createRequire } = await import('node:module');
 const require2 = createRequire(import.meta.url);
 for (const p of ['package.json', '../web/package.json']) {
   const pkg = require2(path.join(ROOT, p));
-  assert.equal(pkg.version, '1.5.22', `${p} 版本须为 1.5.17`);
+  assert.equal(pkg.version, '1.5.23', `${p} 版本须为 1.5.17`);
 }
 
 test('v181-1 buildSkeletonBriefLite：精简上下文形态（卷定位+名册+截断）', () => {

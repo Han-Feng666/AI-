@@ -2147,17 +2147,20 @@ router.post('/novels/import-txt', async (req, res) => {
   if (!chapters.length) return res.status(400).json({ error: '未能从 TXT 中解析出任何章节内容' });
 
   try {
-    // 事务：建 novel + 章节；任何一步失败整体回滚，不残留半成品
-    const info = db.prepare(
-      'INSERT INTO novels (title, genre, concept, chapter_word_count, target_chapters) VALUES (?,?,?,?,?)'
-    ).run(rawTitle, genre || '', `从 TXT 导入：${chapters.length} 章`, 2000, chapters.length);
-    const novelId = Number(info.lastInsertRowid);
-    const insertChapter = db.prepare(
-      'INSERT INTO chapters (novel_id, chapter_index, title, content, summary, word_count) VALUES (?,?,?,?,?,?)'
-    );
+    // 事务：建 novel + 章节；任何一步失败整体回滚，不残留半成品。
+    // 注意 BEGIN 必须在 novels INSERT 之前：原实现的 BEGIN 在 novel 插入之后，
+    // novel 行已被自动提交在事务外，章节写入失败回滚时会残留一本空书（注释与行为不符）。
     const insertAll = db.prepare('BEGIN');
     insertAll.run();
+    let novelId = 0;
     try {
+      const info = db.prepare(
+        'INSERT INTO novels (title, genre, concept, chapter_word_count, target_chapters) VALUES (?,?,?,?,?)'
+      ).run(rawTitle, genre || '', `从 TXT 导入：${chapters.length} 章`, 2000, chapters.length);
+      novelId = Number(info.lastInsertRowid);
+      const insertChapter = db.prepare(
+        'INSERT INTO chapters (novel_id, chapter_index, title, content, summary, word_count) VALUES (?,?,?,?,?,?)'
+      );
       chapters.forEach((ch, i) => {
         insertChapter.run(novelId, i + 1, ch.title, ch.content, '', countWords(ch.content));
       });
@@ -4158,7 +4161,7 @@ router.delete('/novels/:id', async (req, res) => {
     db.prepare('DELETE FROM novel_stage_memories WHERE novel_id = ?').run(req.params.id);
     db.prepare('DELETE FROM novel_character_profiles WHERE novel_id = ?').run(req.params.id);
     // v1.4.114：这些表没有 FK 级联（历史上漏删），一并清掉避免孤儿数据
-    for (const t of ['generation_stats', 'manager_messages', 'manager_memory', 'pending_tool_calls', 'memory_archive', 'quality_metrics']) {
+    for (const t of ['generation_stats', 'manager_messages', 'manager_memory', 'pending_tool_calls', 'memory_archive', 'quality_metrics', 'manager_sessions']) {
       try { db.prepare(`DELETE FROM ${t} WHERE novel_id = ?`).run(req.params.id); } catch { /* 表不存在则跳过 */ }
     }
     db.prepare('DELETE FROM novels WHERE id = ?').run(req.params.id);
