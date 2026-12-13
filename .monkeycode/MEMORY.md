@@ -1798,3 +1798,11 @@ Entries discovered by the Agent during task execution should follow this format:
 - Context: 用户明令全局创作铁律（v1.5.15 起）
 - Instructions:
   - 用户明令的全局创作铁律固化在 server/src/prompts.js：EMOTION_POISON_CORE（女主情感唯一指向主角+无感情污点）、PROTAG_FORM_CORE（主角禁魂穿/夺舍/重生，穿越只能身穿）；检测正则 PROTAG_FORM_TROPE_RE/FEMALE_INTIMATE_TROPE_RE；细纲/正文/总管三层拦截在 routes.js。用户后续提新禁令时在同一体系扩展，勿另起炉灶。
+
+[User Instruction Summary]
+- Date: 2026-12-13
+- Context: 用户第二次实报灵感质量（"之前已经说过了"）——灵感主角是"行脚药贩"这类小商贩，金手指是"炼化无主残灵/废矿/枯药、以己身为炉炼枯血为薪"这类炼化废料型
+- Instructions:
+  - 新增两条全局创作铁律并纳入既有"全局创作铁律体系"（延续 line 1800 的扩展原则，勿另起炉灶）：①主角身份禁低微——禁小商贩（药贩/货郎/行脚商贩/挑夫/脚夫/摊主/小贩/行商/游商）、禁商铺打工（伙计/跑堂/店小二/药童）、禁下人/奴隶/奴仆（杂役/婢女/丫鬟/小厮/家丁/下人/仆役/苦力/长工/佃户）；②金手指禁收破烂——禁"炼化/吞噬残灵/废矿/枯药/废料/垃圾/破烂/古封印升级"及"以己身/人身为炉炼废料"。
+  - 落地严格三层（缺一不可，prompt 管方向 + gate 管兜底 + 池子从源头清洗）：①prompt 红线——axisBlock 内【身份低微红线】【金手指收破烂红线】；②生成后确定性门禁——gateIdeas 内 LOWLY_ID_RE（扫 protagonist.identity）+ WASTE_GF_RE（扫 golden_finger/core_contrast），用户显式锁定时豁免；③源头池清洗——玄幻 ID_POOL 移除杂役/药童/农户/学徒/伙计/守夜等低微槽位，换名门真传/世家子弟/守剑人/剑修等高身份或独立手艺位置。
+  - 通用原则（可复用）：用户点名"不要某类身份/金手指"时，必须三处同步——池子移除该槽位（否则模型照槽位生成）、prompt 加红线、gate 加确定性剔除正则；只改 prompt 不改池子和 gate 会复发（本轮"之前已经说过了"即因只有软性 prompt 禁令、无池子清洗与 gate 兜底）。

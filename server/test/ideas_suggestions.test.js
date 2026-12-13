@@ -167,9 +167,9 @@ describe('POST /ideas 锁定字段硬约束', () => {
     const ideasJSON = [
       {
         title: '守约之人', genre: '玄幻', hook: '大殿上当众立誓，三年之约钉进命纹。',
-        logline: '外门杂役弟子林晚，以残缺功法补全为基，踏宗门大比登顶之路。',
+        logline: '名门真传弟子林晚，以残缺功法补全为基，踏宗门大比登顶之路。',
         core_contrast: '守约 vs 背约',
-        protagonist: { name: '林晚', identity: '外门杂役弟子', personality: '谨慎盘算', golden_finger: '残缺功法补全' },
+        protagonist: { name: '林晚', identity: '名门真传弟子', personality: '谨慎盘算', golden_finger: '残缺功法补全' },
         outline_H5: ['第一段', '第二段', '第三段', '第四段', '第五段']
       }
     ];
@@ -200,9 +200,9 @@ describe('POST /ideas 锁定字段硬约束', () => {
     const ideasJSON = [
       {
         title: '守约之人', genre: '玄幻', hook: '大殿上当众立誓，三年之约钉进命纹。',
-        logline: '外门杂役弟子林晚，以残缺功法补全为基，踏宗门大比登顶之路。',
+        logline: '名门真传弟子林晚，以残缺功法补全为基，踏宗门大比登顶之路。',
         core_contrast: '守约 vs 背约',
-        protagonist: { name: '林晚', identity: '外门杂役弟子', personality: '谨慎盘算', golden_finger: '残缺功法补全' },
+        protagonist: { name: '林晚', identity: '名门真传弟子', personality: '谨慎盘算', golden_finger: '残缺功法补全' },
         outline_H5: ['第一段', '第二段', '第三段', '第四段', '第五段']
       },
       {

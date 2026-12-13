@@ -46,6 +46,6 @@ test('v152: 超大目标骨架精简（防单次输出超 token 上限截断）'
 test('v152: 版本号 1.5.0 保持', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.17', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.18', `${p} 版本须为 1.5.0`);
   }
 });

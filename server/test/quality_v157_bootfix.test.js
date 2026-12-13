@@ -54,6 +54,6 @@ test('v157: 补丁器须把运行时依赖打进补丁（node_modules 补洞）'
 test('v157: 版本号 bump 到 1.5.0', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.17', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.18', `${p} 版本须为 1.5.0`);
   }
 });
