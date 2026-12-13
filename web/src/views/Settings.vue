@@ -321,7 +321,29 @@ const localStatus = ref(null);
 const localLoading = ref(false);
 const detecting = ref(false);
 const selectedOllamaModel = ref('');
-const localMode = ref('auto');
+// v1.5.8：Ollama 自定义服务地址（装在别的机器/非默认端口时填）
+const ollamaUrl = ref('');
+const ollamaUrlSaved = ref(false);
+
+async function saveOllamaUrl() {
+  const u = ollamaUrl.value.trim().replace(/\/+$/, '');
+  if (u && !/^https?:\/\//i.test(u)) return ElMessage.warning('地址需以 http:// 或 https:// 开头');
+  detecting.value = true;
+  try {
+    const result = await api.setOllamaUrl(u);
+    ollamaUrlSaved.value = true;
+    if (result.available) {
+      ElMessage.success(`已连接：${result.url}（v${result.version || '?'}，${result.models.length} 个模型可用）`);
+    } else {
+      ElMessage.warning(`地址已保存（${result.savedUrl}），但未检测到服务。请确认 Ollama 已启动且地址可达。若你的本地服务是 vLLM / LM Studio 等 OpenAI 兼容服务（非 Ollama），请到上方「模型接入」选「自定义」填 Base URL 接入。`);
+    }
+    await loadLocalStatus();
+  } catch (e) {
+    ElMessage.error(e.message);
+  } finally {
+    detecting.value = false;
+  }
+}
 
 async function loadLocalStatus() {
   localLoading.value = true;
@@ -329,6 +351,7 @@ async function loadLocalStatus() {
     localStatus.value = await api.getLocalModelStatus();
     localMode.value = localStatus.value?.mode || 'auto';
     selectedOllamaModel.value = localStatus.value?.ollama?.selectedModel || '';
+    if (!ollamaUrlSaved.value) ollamaUrl.value = localStatus.value?.ollama?.savedUrl || localStatus.value?.ollama?.url || 'http://localhost:11434';
     if (localStatus.value?.transformers?.selectedModel) {
       transformersModel.value = localStatus.value.transformers.selectedModel;
     }
@@ -687,7 +710,9 @@ const PROVIDERS = [
   { value: 'custom', name: '自定义 (OpenAI 兼容)', baseUrl: '', model: '' }
 ];
 
-const needKey = computed(() => store.llm_config.provider !== 'ollama');
+// v1.5.9：custom（自定义 OpenAI 兼容）也免强制 Key——本地 vllm / LM Studio /
+// 无鉴权中转没有 Key，此前会被"请填写 API Key"卡住无法接入；有鉴权的服务照常可填
+const needKey = computed(() => store.llm_config.provider !== 'ollama' && store.llm_config.provider !== 'custom');
 
 // 分阶段思考强度：四个生成环节独立档位，'inherit' 跟随全局 reasoning
 const THINKING_STAGES = [
@@ -928,6 +953,16 @@ async function onUpdateFileChosen(e) {
           <el-select v-model="store.llm_config.provider" style="width: 100%" @change="onProviderChange">
             <el-option v-for="p in PROVIDERS" :key="p.value" :label="p.name" :value="p.value" />
           </el-select>
+        </el-form-item>
+
+        <el-form-item label="API Base URL">
+          <el-input
+            v-model="store.llm_config.baseUrl"
+            placeholder="https://api.deepseek.com（自定义 OpenAI 兼容服务填你的地址，如 http://localhost:8000/v1）"
+            @input="scheduleAutoFetch"
+            @blur="scheduleAutoFetch"
+          />
+          <div class="field-tip" style="margin-top:6px">切换服务商会自动填入对应地址；选「自定义 (OpenAI 兼容)」或其他服务商用你自己的地址时，直接在这里修改。</div>
         </el-form-item>
 
         <el-form-item :label="needKey ? 'API Key' : 'API Key（本地模型可留空）'">
@@ -1278,6 +1313,12 @@ async function onUpdateFileChosen(e) {
             </div>
             <el-tag v-if="localStatus?.ollama?.available" type="success" effect="light" size="small">可用</el-tag>
             <el-button v-else size="small" :loading="detecting" @click="detectOllamaNow">检测 Ollama</el-button>
+          </div>
+          <div class="ollama-url-row" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:0 4px 10px 4px">
+            <span style="font-size:12px; color:var(--el-text-color-secondary)">服务地址</span>
+            <el-input v-model="ollamaUrl" size="small" placeholder="http://localhost:11434" style="width:260px" @keyup.enter="saveOllamaUrl" />
+            <el-button size="small" :loading="detecting" @click="saveOllamaUrl">保存并检测</el-button>
+            <span style="font-size:12px; color:var(--el-text-color-secondary)">Ollama 装在别的机器或非默认端口时改这里（如 http://192.168.1.5:11434）</span>
           </div>
           <div v-if="localStatus?.ollama?.available && localStatus?.ollama?.models?.length" class="layer-body">
             <el-select v-model="selectedOllamaModel" placeholder="选择本地模型" filterable style="width: 300px" size="small">

@@ -57,6 +57,7 @@ function broadcast(obj) {
 }
 
 export function beginSession(meta = {}) {
+  reapStaleSessions();
   sessionCounter += 1;
   const s = {
     id: `t${Date.now().toString(36)}-${sessionCounter}`,
@@ -115,8 +116,20 @@ export function endSession(sid, status = 'done') {
   }
 }
 
+// v1.5.4 僵尸会话兜底：chat() 包装层正常会在 done/error 路径都收尾，但任何未来
+// 代码路径漏调 endSession 时，active Map 里会残留 status='thinking' 的会话——前端
+// 历史列表里就是永远"思考中"的死轮次。超时（无增量更新超过 10 分钟）的活跃会话
+// 惰性强制收尾（beginSession/getSnapshot 时扫一遍，零定时器成本）
+const STALE_SESSION_MS = 10 * 60 * 1000;
+function reapStaleSessions() {
+  for (const s of [...active.values()]) {
+    if (Date.now() - s.updatedAt > STALE_SESSION_MS) endSession(s.id, 'error');
+  }
+}
+
 // 新连接首帧：最近开启的会话（进行中优先）+ 其余进行中会话 + 最近结束环
 export function getSnapshot() {
+  reapStaleSessions();
   const acts = [...active.values()].sort((a, b) => b.startedAt - a.startedAt);
   const session = acts[0] || lastStarted || history[0] || null;
   const rest = [];

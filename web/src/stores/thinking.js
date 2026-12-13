@@ -15,6 +15,12 @@ export const useThinkingStore = defineStore('thinking', {
   state: () => ({
     sessions: [],
     activeId: null,
+    // v1.5.4（用户实报"查看前几轮思考过程，结果还是显示思考中"）：
+    // 跟随最新标志。此前 think_start/snapshot 无条件把 activeId 拉回最新轮——
+    // 生成流程的质检/续写循环连续开新思考会话，用户切到历史轮查看时每次都被
+    // 拉回正在思考的新轮，历史轮永远"看不到"。用户手动选历史轮后停止跟随，
+    // 选回最新轮（或清空）恢复跟随
+    followLatest: true,
     connected: false,
     _es: null
   }),
@@ -48,13 +54,18 @@ export const useThinkingStore = defineStore('thinking', {
     },
     _handle(msg) {
       if (msg.type === 'snapshot') {
+        const prevActiveId = this.activeId;
+        const prevFollow = this.followLatest;
         this.sessions = [];
         if (msg.session) this.sessions.push({ ...msg.session, text: capText(msg.session.text) });
         for (const h of msg.history || []) {
           if (h.id !== msg.session?.id) this.sessions.push({ ...h, text: capText(h.text) });
         }
         if (this.sessions.length > MAX_SESSIONS) this.sessions.length = MAX_SESSIONS;
-        this.activeId = msg.session?.id || this.sessions[0]?.id || null;
+        // v1.5.4：重连 snapshot 不打断用户正在查看的历史轮——用户已选会话仍在
+        // 列表中且未跟随最新时保持原选择（此前无条件拉回当前活跃轮）
+        const keep = !prevFollow && prevActiveId && this.sessions.some((x) => x.id === prevActiveId);
+        this.activeId = keep ? prevActiveId : (msg.session?.id || this.sessions[0]?.id || null);
         return;
       }
       if (msg.type === 'think_start') {
@@ -68,7 +79,9 @@ export const useThinkingStore = defineStore('thinking', {
           updatedAt: msg.startedAt
         });
         if (this.sessions.length > MAX_SESSIONS) this.sessions.length = MAX_SESSIONS;
-        this.activeId = msg.id;
+        // v1.5.4：仅跟随模式下才切到新会话——用户停在前几轮时新会话静默入列，
+        // 下拉列表里可见但不抢占视图
+        if (this.followLatest) this.activeId = msg.id;
         return;
       }
       if (msg.type === 'think_delta') {
@@ -91,10 +104,13 @@ export const useThinkingStore = defineStore('thinking', {
     },
     setActive(id) {
       this.activeId = id;
+      // v1.5.4：选回最新轮（或无选择）恢复跟随；选历史轮停止跟随
+      this.followLatest = !id || id === (this.sessions[0]?.id ?? null);
     },
     clear() {
       this.sessions = [];
       this.activeId = null;
+      this.followLatest = true;
     }
   }
 });

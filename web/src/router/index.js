@@ -10,7 +10,9 @@ const routes = [
   { path: '/knowledge', redirect: (to) => ({ path: '/library', query: { tab: 'knowledge', ...to.query } }) },
   { path: '/ideas', name: 'ideas', component: () => import('../views/InspirationGenerator.vue') },
   { path: '/shared-characters', name: 'shared-characters', component: () => import('../views/SharedCharacters.vue') },
-  { path: '/skills', name: 'skills', component: () => import('../views/SkillsLibrary.vue') }
+  { path: '/skills', name: 'skills', component: () => import('../views/SkillsLibrary.vue') },
+  { path: '/market', name: 'market', component: () => import('../views/PluginMarket.vue') },
+  { path: '/poison-rules', name: 'poison-rules', component: () => import('../views/PoisonRules.vue') }
 ];
 
 const router = createRouter({

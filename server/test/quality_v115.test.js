@@ -35,12 +35,21 @@ before(async () => {
     promptsSrc.match(/const SOUL_TRANS_RE = [^\n]+/),
     promptsSrc.match(/const NO_FAMILY_RE = [^\n]+/),
     promptsSrc.match(/const HARD_CONSTRAINT_MARK_RE = [^\n]+/),
-    promptsSrc.match(/const HARD_CONSTRAINT_SPLIT_RE = [^\n]+/)
+    promptsSrc.match(/const HARD_CONSTRAINT_SPLIT_RE = [^\n]+/),
+    // v1.5.0：analyzeConceptConstraints 新增毒点 flags 依赖的正则常量（沙箱注入）
+    promptsSrc.match(/const NEG_PREFIX = [^\n]+/),
+    promptsSrc.match(/const NEG_SUFFIX = [^\n]+/),
+    promptsSrc.match(/const NO_REBIRTH_RE = [^\n]+/),
+    promptsSrc.match(/const NO_CUCKOLD_RE = [^\n]+/)
   ];
   const core = promptsSrc.match(/export const CONCEPT_FIDELITY_CORE = `[\s\S]*?`;/);
   assert.ok(core, 'prompts.js 应包含 CONCEPT_FIDELITY_CORE');
+  // v1.5.0：buildConceptFidelityRule 调用 buildPoisonBanBlock（毒点禁令块）。
+  // 本测试只验证双女主锁定/硬约束块，毒点块无关——桩成空串即可（真实逻辑由
+  // quality_v161_poison.test.js 覆盖）
+  const poisonStub = 'const buildPoisonBanBlock = () => "";const buildEmotionPoisonBlock = () => "";';
   promptFns = new Function(
-    `${consts.filter(Boolean).map((c) => c[0].replace(/^const/, 'const')).join('\n')}\n${core[0].replace(/^export /, '')}\nconst escapePromptInput = (s) => String(s || '');\n${fns.join('\n')}\nreturn { analyzeConceptConstraints, extractHardConstraints, buildConceptFidelityRule };`
+    `${consts.filter(Boolean).map((c) => c[0].replace(/^const/, 'const')).join('\n')}\n${core[0].replace(/^export /, '')}\nconst escapePromptInput = (s) => String(s || '');\n${poisonStub}\n${fns.join('\n')}\nreturn { analyzeConceptConstraints, extractHardConstraints, buildConceptFidelityRule };`
   )();
 });
 
@@ -110,7 +119,8 @@ test('v115: PLAN_DEADLINE_MS 按 target 扩容且封顶10小时', () => {
 
 test('v115: while 循环含停滞检测分支', () => {
   assert.ok(routesSrc.includes('isPlanStalled()'), '批循环应检查停滞');
-  assert.ok(routesSrc.includes('PLAN_STALL_MS = 30 * 60 * 1000'), '停滞阈值应为 30 分钟');
+  // v1.4.152 起停滞阈值改为分档（超长篇 60 分钟、其余 30 分钟），包含式断言
+  assert.ok(routesSrc.includes('PLAN_STALL_MS = target >= 500 ? 60 * 60 * 1000 : 30 * 60 * 1000'), '停滞阈值应分档（超长篇 60 分钟）');
   assert.ok(routesSrc.includes('planLastProgressAt = Date.now(); // 批次成功'), '批次成功应重置停滞锚点');
   assert.ok(routesSrc.includes('if (planLastProgressAt) planLastProgressAt = Date.now();'), '流式取回应刷新停滞锚点');
 });
@@ -127,7 +137,8 @@ test('v115: SetupPanel 自动保存 watch 覆盖 knowledgeIds 与 lengthClass', 
 test('v115: startPlan 生成前强制落库知识库勾选', () => {
   const m = setupPanelSrc.match(/async function startPlan[\s\S]*?store\.generatePlan/);
   assert.ok(m, 'startPlan 应存在');
-  assert.ok(m[0].includes("saveNovelSettings({ knowledge_corpus_ids: knowledgeIds.value, length_class: lengthClass.value })"), '生成前应显式保存知识库勾选与篇幅档');
+  // v1.4.152 起强制落库参数扩展了 target_chapters，断言改为包含式（v115 语义不变）
+  assert.ok(m[0].includes('saveNovelSettings({ knowledge_corpus_ids: knowledgeIds.value, length_class: lengthClass.value'), '生成前应显式保存知识库勾选与篇幅档');
 });
 
 // ===== 5. 首稿风格库注入（AI 味治理）=====

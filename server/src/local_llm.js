@@ -6,6 +6,7 @@
  */
 import { db, getSetting, setSetting } from './db.js';
 import { getGenreTemplates, generatePersonalityDialog, normalizeGenre } from './genre_engine.js';
+import { stripThinkBlocks, createThinkFilter } from './llm.js';
 import { join } from 'path';
 
 const OLLAMA_DEFAULT_URL = 'http://localhost:11434';
@@ -63,7 +64,8 @@ export async function ollamaChat({ url, model, messages, onDelta, signal, temper
   }
   if (!onDelta) {
     const data = await resp.json();
-    return { content: data.message?.content || '', finishReason: 'stop' };
+    // v1.4.151：本地推理模型（qwen3/deepseek-r1 等）把思考包在  标签里——剥掉防污染正文
+    return { content: stripThinkBlocks(data.message?.content || ''), finishReason: 'stop' };
   }
   // 流式：Ollama 逐行返回 JSON
   const reader = resp.body.getReader();
@@ -71,6 +73,8 @@ export async function ollamaChat({ url, model, messages, onDelta, signal, temper
   let buffer = '';
   let full = '';
   let finishReason = 'stop';
+  // v1.4.151：流式同样过 think 过滤状态机（标签跨帧切开也能识别）
+  const thinkFilter = createThinkFilter(null);
   while (true) {
     if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
     const { done, value } = await reader.read();
@@ -84,13 +88,18 @@ export async function ollamaChat({ url, model, messages, onDelta, signal, temper
       try {
         const json = JSON.parse(t);
         if (json.message?.content) {
-          full += json.message.content;
-          onDelta(json.message.content);
+          const clean = thinkFilter.feed(json.message.content);
+          if (clean) {
+            full += clean;
+            onDelta(clean);
+          }
         }
         if (json.done) finishReason = 'stop';
       } catch { /* skip */ }
     }
   }
+  const tail = thinkFilter.flush();
+  if (tail) { full += tail; onDelta(tail); }
   return { content: full, finishReason };
 }
 
@@ -755,6 +764,8 @@ export async function getLocalModelStatus() {
     ollama: {
       available: ollama.available,
       url: ollama.url,
+      // v1.5.8：已保存的自定义地址（available=false 时 url 为空，前端靠它回显用户填的地址）
+      savedUrl: getSetting('ollama_url', '') || 'http://localhost:11434',
       models: ollama.models,
       version: ollama.version,
       selectedModel: savedOllamaModel || (ollama.models[0] || '')

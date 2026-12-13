@@ -16,7 +16,9 @@ test('v1.4.139 金手指模式池：转化汲取型替换为万法熔铸型', ()
   assert.ok(!pool.includes('转化汲取型'), '不得再保留转化汲取型（措辞引导吞噬流）');
   assert.ok(!/吞噬/.test(pool), '模式池措辞本身不得出现吞噬引导');
   const count = (pool.match(/^\s{4}'/gm) || []).length;
-  assert.equal(count, 7, '池子仍为 7 项（1 换 1）');
+  // v1.4.149：池子由 7 扩到 9（补至宝养成型/面板数值型两条市场主轴高爽点模式，
+  // 用户实报还债/反噬式低质量灵感），1 换 1 的约束演进为不缩池
+  assert.ok(count >= 7, `池子不得少于 7 项，实际 ${count}`);
 });
 
 test('v1.4.139 axisBlock：吞噬流禁令 + 用户排除最高优先级', () => {
@@ -26,11 +28,14 @@ test('v1.4.139 axisBlock：吞噬流禁令 + 用户排除最高优先级', () =>
 });
 
 test('v1.4.139 预扫 1.7：吞噬掠夺流确定性检测存在', () => {
-  assert.ok(routesSrc.includes('预扫 1.7'), '预扫 1.7 必须存在');
-  const m = routesSrc.match(/const DEVOUR_RE = (\/[\s\S]+?\/);/);
-  assert.ok(m, 'DEVOUR_RE 必须存在');
+  // v1.4.145：DEVOUR_RE 提升到常量区（new RegExp 多分支形态），并必须在判定链中
+  // 真实应用——v1.4.139 曾把正则定义在独立块里从未执行（死代码），吞噬流创意
+  // 从这道门畅通无阻，本次回归锁定"定义 + 应用"两处都在。
+  const defM = routesSrc.match(/const DEVOUR_RE = (\/[\s\S]+?\/|new RegExp\(\[[\s\S]*?\]\.join\('\|'\)\));/);
+  assert.ok(defM, 'DEVOUR_RE 必须存在');
   // eslint-disable-next-line no-eval
-  const DEVOUR_RE = eval(m[1]);
+  const DEVOUR_RE = eval(defM[1]);
+  assert.ok(/!seedAllowsDevour && DEVOUR_RE\.test\(gfBlobOf\(it\)\)/.test(routesSrc), 'DEVOUR_RE 必须在预扫判定链中实际应用（防死代码回归）');
   // 应拦：以人为源夺取能力要素
   for (const s of ['吞噬他的修为', '掠夺死者的记忆', '炼化对方的神魂', '吸收敌人血脉', '他吞噬了长老的全部修为', '夺走其气运', '吞掉师尊的记忆']) {
     assert.ok(DEVOUR_RE.test(s), `应命中：${s}`);
@@ -65,7 +70,7 @@ test('v1.4.139 评审系统提示词：logic 加用户要求与吞噬流判定�
 });
 
 test('v1.4.139 rewritePrompt：同步吞噬流禁令与用户排除要求', () => {
-  const m = routesSrc.match(/const rewritePrompt = `[\s\S]{0,2000}?\`;/);
+  const m = routesSrc.match(/const rewritePrompt = `[\s\S]{0,6000}?\`;/);
   assert.ok(m, 'rewritePrompt 存在');
   const src = m[0];
   assert.ok(src.includes('严禁吞噬流'), '重写任务须含吞噬流禁令');

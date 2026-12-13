@@ -47,7 +47,7 @@ test('v1.4.141 预扫一：PRECOG_RE 与 SERVILE_ID_RE 检测', () => {
   }
   assert.ok(routesSrc.includes('seedAllowsPrecog'), '用户 seed 要求预知类设定时须放行');
   assert.ok(routesSrc.includes('seedAllowsServile'), '用户 seed 要求杂役类设定时须放行');
-  assert.ok(routesSrc.includes('PRECOG_RE.test(gfBlobOf(it))'), '预知检测须作用于金手指字段');
+  assert.ok(/PRECOG_RE\.test\((?:isVillainTrans[^:]*:\s*)?gfBlobOf\(it\)\)/.test(routesSrc), '预知检测须作用于金手指字段');
   assert.ok(routesSrc.includes('SERVILE_ID_RE.test(idBlobOf(it))'), '杂役检测须作用于身份字段');
   assert.ok(routesSrc.includes('当铺朝奉的鉴宝眼力'), '杂役 reason 须给出替代判例');
 });

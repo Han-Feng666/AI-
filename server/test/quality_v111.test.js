@@ -133,11 +133,14 @@ test('buildPlanScaleBlock 短篇返回空串', () => {
 test('buildPlanScaleBlock 1600 章玄幻给足规模硬下限', () => {
   const block = buildPlanScaleBlock(1600, '三个位面的玄幻争霸故事');
   assert.ok(block.includes('世界观规模硬要求'), '应含规模块');
-  assert.ok(block.includes('至少 16 个'), `势力下限 16，实际：${block.slice(0, 200)}`);
-  assert.ok(block.includes('至少 30 个'), '角色下限 30');
+  // v1.4.152 超大目标（≥800 章）骨架精简档位：势力 12/角色 22/world_view 1000-1600
+  // （防单次输出超 token 上限截断，规模在批次与细纲阶段展开）
+  assert.ok(block.includes('至少 12 个'), `势力下限 12（超大精简档），实际：${block.slice(0, 200)}`);
+  assert.ok(block.includes('至少 22 个'), '角色下限 22（超大精简档）');
   assert.ok(block.includes('至少 20 层'), `境界 ceil(1600/80)=20 层`);
   assert.ok(block.includes('至少分 14 卷'), `分卷 ceil(1600/120)=14 卷`);
-  assert.ok(block.includes('1500-2600 字'), 'world_view 字数下限');
+  assert.ok(block.includes('1000-1600 字'), 'world_view 字数（超大精简档）');
+  assert.ok(block.includes('超大长篇骨架精简铁律'), '超大目标须注入骨架精简铁律');
 });
 
 test('buildPlanScaleBlock 灵感位面结构强制展开', () => {

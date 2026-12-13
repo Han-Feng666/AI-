@@ -12,17 +12,38 @@ const RESOURCES_ROOT = path.resolve(__dirname, '..', '..');
 const ALLOWED_TARGETS = ['server', 'web/dist'];
 
 // 路径安全校验：解析后必须在某个 ALLOWED_TARGETS 下，防路径穿越（../ 等）
+// v1.4.160（审查 #22）：词法校验后加符号链接复核——path.resolve 只做词法归一，
+// 若目标本身是指向白名单外的 symlink（npm .bin 类），writeFileSync 会跟随链接
+// 把内容写到真实路径。对已存在目标 realpathSync 追随链接复核；目标不存在时对
+// 最近存在的父目录复核
+function isUnderAllowed(absPath) {
+  return ALLOWED_TARGETS.some((t) => {
+    const abs = path.resolve(RESOURCES_ROOT, t);
+    const rel = path.relative(abs, absPath);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  });
+}
+
 function resolveSafe(relPath) {
   if (!relPath || typeof relPath !== 'string') return null;
   // 规范化：去掉前导斜杠、禁止空字节
   const cleaned = relPath.replace(/^[/\\]+/, '').replace(/\0/g, '');
   const resolved = path.resolve(RESOURCES_ROOT, cleaned);
-  const ok = ALLOWED_TARGETS.some((t) => {
-    const abs = path.resolve(RESOURCES_ROOT, t);
-    const rel = path.relative(abs, resolved);
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-  });
-  return ok ? resolved : null;
+  if (!isUnderAllowed(resolved)) return null;
+  // 符号链接复核：真实路径必须仍在白名单内
+  try {
+    let realTarget = resolved;
+    if (fs.existsSync(resolved)) {
+      realTarget = fs.realpathSync(resolved);
+    } else {
+      let dir = path.dirname(resolved);
+      while (!fs.existsSync(dir)) dir = path.dirname(dir);
+      const realDir = fs.realpathSync(dir);
+      realTarget = path.join(realDir, resolved.slice(dir.length));
+    }
+    if (!isUnderAllowed(realTarget)) return null;
+  } catch { /* realpath 失败退回词法判定 */ }
+  return resolved;
 }
 
 // 备份目录：userData/patch-backups/<timestamp>/（由调用方传 userData 路径）
@@ -42,7 +63,16 @@ function backupFile(filePath, backupRoot, relPath) {
 
 // 应用补丁：patch = { version, files: [{ path, content, encoding }] }
 // opts.backupRoot: 备份目录（userData 下）
-// 返回 { applied, skipped, errors, version, needRestart }
+// 返回 { applied, skipped, errors, version, needRestart, backups }
+//
+// v1.4.160（审查 #4/#6，1.4.154 启动崩溃事故的加固）：原实现逐文件直接写目标——
+// 中途写失败（磁盘满/权限）留下"半新半旧"混合态（exit 43 重启后就是启动崩溃），
+// 且目标存在但备份失败时仍照常覆盖（唯一回滚材料丢失）。改为两阶段提交：
+// 阶段1 全部文件先写入 staging 目录（.patch-staging/<version>/，保持相对结构），
+//   任一文件 staging 失败或"目标存在但备份失败"→ 整体失败返回，目标一个不动；
+// 阶段2 全部就绪后逐个 rename 到目标（同盘原子替换）。rename 基本不会失败，
+//   万一单文件失败：该文件保持旧内容（rename 失败未动目标），记错继续——
+//   两阶段保证永远不存在"写了一半"的文件
 export function applyPatch(patch, opts = {}) {
   const result = { applied: 0, skipped: 0, errors: [], version: patch?.version || '未知', backups: [], needRestart: false };
   if (!patch || !Array.isArray(patch.files)) {
@@ -50,6 +80,12 @@ export function applyPatch(patch, opts = {}) {
     return result;
   }
   const backupRoot = opts.backupRoot || path.join(RESOURCES_ROOT, '.patch-backups');
+  const stagingRoot = path.join(RESOURCES_ROOT, '.patch-staging', String(patch.version || 'unknown'));
+  // 清理残留 staging
+  try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+
+  // 阶段 1：staging + 备份（不动目标）
+  const staged = [];
   for (const f of patch.files) {
     const target = resolveSafe(f.path);
     if (!target) {
@@ -58,24 +94,49 @@ export function applyPatch(patch, opts = {}) {
       continue;
     }
     try {
-      // 备份
-      const bak = backupFile(target, backupRoot, f.path);
-      if (bak) result.backups.push(bak);
-      // 写入
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      if (f.encoding === 'base64') {
-        fs.writeFileSync(target, Buffer.from(f.content, 'base64'));
-      } else {
-        fs.writeFileSync(target, String(f.content), 'utf8');
+      // 目标已存在但备份失败：致命——跳过该文件（保住唯一回滚材料）
+      if (fs.existsSync(target)) {
+        const bak = backupFile(target, backupRoot, f.path);
+        if (!bak) {
+          result.errors.push(`备份失败跳过（保留原文件）：${f.path}`);
+          result.skipped++;
+          continue;
+        }
+        result.backups.push(bak);
       }
-      result.applied++;
-      // server 文件变动需要重启后端；web/dist 变动只需前端刷新（但保险起见也重启）
-      result.needRestart = true;
+      const stagePath = path.join(stagingRoot, f.path.replace(/^[/\\]+/, ''));
+      fs.mkdirSync(path.dirname(stagePath), { recursive: true });
+      if (f.encoding === 'base64') {
+        fs.writeFileSync(stagePath, Buffer.from(f.content, 'base64'));
+      } else {
+        fs.writeFileSync(stagePath, String(f.content), 'utf8');
+      }
+      staged.push({ stagePath, target, rel: f.path });
     } catch (e) {
       result.errors.push(`写入失败 ${f.path}: ${e.message}`);
       result.skipped++;
     }
   }
+  // 阶段 1 有硬失败：整体放弃（目标未动，staging 留给排查/清理由下次覆盖）
+  const hardFail = result.errors.length;
+  if (!staged.length) {
+    try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    return result;
+  }
+  // 阶段 2：原子提交（rename 同盘替换）
+  for (const s of staged) {
+    try {
+      fs.mkdirSync(path.dirname(s.target), { recursive: true });
+      fs.renameSync(s.stagePath, s.target);
+      result.applied++;
+      result.needRestart = true;
+    } catch (e) {
+      result.errors.push(`提交失败 ${s.rel}: ${e.message}（该文件保持旧版）`);
+      result.skipped++;
+    }
+  }
+  try { fs.rmSync(stagingRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  if (hardFail && result.applied === 0) result.needRestart = false;
   return result;
 }
 

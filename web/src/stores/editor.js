@@ -9,7 +9,6 @@ const _defaultSliceState = {
   novel: null, chapters: [], characters: [], relationships: [], factions: [],
   foreshadowings: [], worldSettings: [],
   busy: false, busyLabel: '', genStream: '', genProgress: 0,
-  chatMessages: [], chatStream: '', chatBusy: false,
   activeChapter: null, chapterLoading: false, chapterEdit: false, editContent: '',
   workspace: 'setup', generationAsk: null,
   adaptJob: null, adaptCandidates: [], adaptDialog: false, adaptPlanStream: '',
@@ -21,6 +20,8 @@ export const useEditorStore = defineStore('editor', {
     novelId: null,
     novel: null,
     loadingNovel: false,
+    // v1.4.151 聊天→生成闭环：总管授权建书后置 true，SetupPanel 挂载后自动开始方案生成
+    autoPlanPending: false,
 
     chapters: [],
     activeChapter: null,
@@ -34,15 +35,11 @@ export const useEditorStore = defineStore('editor', {
     genProgress: 0,
     styleDeviation: null,
 
-    chatMessages: [],
-    chatStream: '',
-    chatBusy: false,
 
     characters: [],
     relationships: [],
     factions: [],
     _genAbort: null,
-    _chatAbort: null,
     _chapterReq: 0,
 
     allStyles: [],
@@ -85,7 +82,7 @@ export const useEditorStore = defineStore('editor', {
 
   actions: {
     // === 多书并行：slice 切换骨架（REQ-03） ===
-    _persistentFields: ['novel','chapters','characters','relationships','factions','foreshadowings','worldSettings','busy','busyLabel','genStream','chatMessages','chatStream','chatBusy','activeChapter','chapterLoading','chapterEdit','editContent','workspace','generationAsk','adaptJob','adaptCandidates','adaptDialog','adaptPlanStream','adaptBusy','adaptTargetChapter','adaptCompare'],
+    _persistentFields: ['novel','chapters','characters','relationships','factions','foreshadowings','worldSettings','busy','busyLabel','genStream','activeChapter','chapterLoading','chapterEdit','editContent','workspace','generationAsk','adaptJob','adaptCandidates','adaptDialog','adaptPlanStream','adaptBusy','adaptTargetChapter','adaptCompare'],
 
     _saveSlice(novelId) {
       if (!novelId) return;
@@ -125,7 +122,6 @@ export const useEditorStore = defineStore('editor', {
       this._chapterReq = slice._chapterReq || 0;
       // abort 函数从独立 Map 恢复，或置为 null
       this._genAbort = this._abortHandlers.get(String(novelId) + '_gen') || null;
-      this._chatAbort = this._abortHandlers.get(String(novelId) + '_chat') || null;
     },
 
     // 切到指定 novel：保存旧顶层 slice → 清顶层 → 顶层目标Activated → loadNovel 拉最新数据 + 读 Job 状态恢复 busy
@@ -141,26 +137,28 @@ export const useEditorStore = defineStore('editor', {
     // 从后端 GET 当前 novel 的 Job 状态，恢复 busy/busyLabel/genStream（切书/刷新后还原）
     async syncJobState() {
       if (!this.novelId) return;
+      // v1.4.160（审查 #2）：请求令牌——晚到的旧书 job 响应不得写状态/abort 新书
+      const reqId = String(this.novelId);
       try {
         const job = await api.getActiveJob(this.novelId);
+        if (reqId !== String(this.novelId)) return;
         if (job && job.status === 'running') {
           // v1.4.113：优先用服务端计算的年龄（基于心跳 updated_at，与服务器时区一致）。
           // 前端本地解析只是兜底——created_at 是服务器 localtime 字符串（无时区后缀），
           // 不能加 'Z' 当 UTC 解析（曾导致西半球用户刷新页面就误杀活任务）
-          let elapsed = Number(job.age_minutes);
-          if (!Number.isFinite(elapsed)) {
-            const createdAt = new Date(String(job.created_at).replace(' ', 'T')).getTime();
-            elapsed = Number.isFinite(createdAt) ? (Date.now() - createdAt) / 60000 : 0;
-          }
-          // 后端已带心跳（heartbeatJob）+ 30 分钟无进展清理，这里只拦极端僵尸（1 小时）
-          if (elapsed > 60) {
+          // v1.4.160（审查 #8）：兜底解析按浏览器本地时区读服务器时间，东西半球
+          // 任一方向偏移都会放大/缩小 elapsed 误杀健康任务——age_minutes 缺失时
+          // 干脆按 0 处理（服务器才是权威，前端本地推算必错），僵尸清理完全交给
+          // 后端心跳+30 分钟无进展机制
+          const elapsed = Number(job.age_minutes);
+          if (Number.isFinite(elapsed) && elapsed > 60) {
             api.abortJob(this.novelId).catch(() => {});
             this.busy = false;
             this.busyLabel = '';
             this._genAbort = null;
             return;
           }
-          // 恢复忙碌态，并让「停止生成」对恢复的僵尸 job 也生效（调用后端 abort 接口清理）
+          // 恢复忙碌态，并让「停止生成」对恢复的 job 也生效（调用后端 abort 接口清理）
           this.busy = true;
           this._genAbort = () => {
             api.abortJob(this.novelId).catch(() => {});
@@ -218,8 +216,14 @@ export const useEditorStore = defineStore('editor', {
     async loadNovel(id) {
       this.novelId = id;
       this.loadingNovel = true;
+      // v1.4.160（审查 #2 切书竞态）：请求令牌守卫——快速切书时晚到的旧响应
+      // 不得覆盖新书的 novel/chapters/novelId（书架连点两本书，A 的响应晚于 B 到达
+      // 会把界面拉回 A）。响应回来先校验仍是当前书再写状态
+      const reqId = String(id);
+      this._loadReq = reqId;
       try {
         const novel = await api.getNovel(id);
+        if (this._loadReq !== reqId || String(this.novelId) !== reqId) return;
         this.novel = novel;
         this.chapters = novel.chapters || [];
         this.characters = novel.characters || [];
@@ -232,12 +236,13 @@ export const useEditorStore = defineStore('editor', {
         if (withContent.length) {
           this.selectChapter(withContent[withContent.length - 1].chapter_index);
         }
-        // 读 Job 状态恢复忙碌指示
+        // 读 Job 状态恢复忙碌指示（syncJobState 内部同样带 novelId 守卫）
         await this.syncJobState();
+        if (this._loadReq !== reqId || String(this.novelId) !== reqId) return;
         // Phase 7：进入小说时拉一次候选版本，若有则在 SetupPanel 弹待采纳横幅
         this.fetchPendingVersion();
       } finally {
-        this.loadingNovel = false;
+        if (this._loadReq === reqId) this.loadingNovel = false;
       }
     },
 
@@ -368,10 +373,6 @@ export const useEditorStore = defineStore('editor', {
           this.genStream = '';
           this.genProgress = 0;
         }
-      }
-      if (this.chatBusy && this._chatAbort) {
-        this._chatAbort();
-        this._chatAbort = null;
       }
     },
 
@@ -810,61 +811,9 @@ export const useEditorStore = defineStore('editor', {
       }
     },
 
-    // ---------- 对话 ----------
-    async loadChat() {
-      try {
-        this.chatMessages = await api.getChat(this.novelId);
-      } catch { /* ignore */ }
-    },
-
-    async clearChat() {
-      await api.clearChat(this.novelId);
-      this.chatMessages = [];
-      this.chatStream = '';
-    },
-
-    async sendChat(content) {
-      if (this.chatBusy || this.busy) return;
-      const originId = this.novelId;
-      if (!Array.isArray(this.chatMessages)) this.chatMessages = [];
-      this.chatBusy = true;
-      this.chatStream = '';
-      try {
-        this.chatMessages.push({ role: 'user', content });
-        const p = api.sendChat(this.novelId, { content }, {
-          onDelta: (d) => {
-            const cur = this._fieldOf(originId, 'chatStream') || '';
-            this._commit(originId, { chatStream: cur + unescapeUnicode(d) });
-          }
-        });
-        this._chatAbort = p.abort;
-        const data = await p;
-        if (data && data.reply) {
-          this._pushChatMessage(originId, { role: 'assistant', content: data.reply });
-        } else {
-          this._pushChatMessage(originId, { role: 'assistant', content: '(AI 未返回内容，请重试)' });
-        }
-      } catch (e) {
-        if (e.message !== '已停止') {
-          this._pushChatMessage(originId, { role: 'assistant', content: `⚠ 出错了：${e.message}` });
-        }
-      } finally {
-        this._commit(originId, { chatBusy: false, chatStream: '', _chatAbort: null });
-      }
-    },
-
-    _pushChatMessage(originId, msg) {
-      if (String(this.novelId) === String(originId)) {
-        this.chatMessages.push(msg);
-      } else {
-        const s = this._slices.get(String(originId)) || {};
-        if (!Array.isArray(s.chatMessages)) s.chatMessages = [];
-        s.chatMessages.push(msg);
-        this._slices.set(String(originId), s);
-      }
-    },
-
     // ---------- 角色 ----------
+    // v1.4.160（审查 #18）：旧对话链路（loadChat/clearChat/sendChat/_pushChatMessage）
+    // 已无任何组件调用（聊天早已迁至 manager store），删除
     async createCharacter(data) {
       const c = await api.createCharacter(this.novelId, data);
       this.characters.push(c);

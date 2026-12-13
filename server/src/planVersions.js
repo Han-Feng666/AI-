@@ -90,3 +90,61 @@ export function getDraft(novelId) {
   try { r.form = JSON.parse(r.form); } catch { r.form = {}; }
   return r;
 }
+
+// v1.4.150 方案生成断点续跑（用户实报：200+ 章方案生成到 80% 中断——
+// 20-50 分钟长任务任何一环断掉全部白跑，重点击只能从第一章重头生成）。
+// 每批章节规划成功后落盘骨架+已规划章节；重新生成时 resume 从断点批次继续。
+// v1.4.152 并发段落盘为稀疏数组（null 洞=未规划），planned 按实际章数统计
+export function savePlanProgress(novelId, skeleton, chapters, target) {
+  const planned = (Array.isArray(chapters) ? chapters : []).filter(Boolean).length;
+  db.prepare(`INSERT INTO plan_progress (novel_id, skeleton, chapters, target, planned, updated_at)
+    VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))
+    ON CONFLICT(novel_id) DO UPDATE SET skeleton = excluded.skeleton, chapters = excluded.chapters,
+      target = excluded.target, planned = excluded.planned, updated_at = datetime('now','localtime')`)
+    .run(novelId, JSON.stringify(skeleton), JSON.stringify(chapters), target, planned);
+}
+
+export function getPlanProgress(novelId) {
+  const r = db.prepare('SELECT * FROM plan_progress WHERE novel_id = ?').get(novelId);
+  if (!r) return null;
+  try {
+    return { skeleton: JSON.parse(r.skeleton), chapters: JSON.parse(r.chapters), target: r.target, planned: r.planned, updatedAt: r.updated_at };
+  } catch { return null; }
+}
+
+export function deletePlanProgress(novelId) {
+  db.prepare('DELETE FROM plan_progress WHERE novel_id = ?').run(novelId);
+}
+
+// v1.5.16（用户实报"点生成创作方案从零开始，上次 50 章进度没了"）：从头生成在
+// 5119 行先删旧进度——旧版前端无确认弹窗直接从头时，旧快照立即被毁；新一轮再
+// 中途失败（402/断网）就真全丢。修复：从头生成前把旧快照备份，本轮失败且备份
+// 比本轮更完整时自动还原（保住上一次的可续跑进度），本轮成功应用后清备份。
+export function backupPlanProgress(novelId) {
+  const r = db.prepare('SELECT * FROM plan_progress WHERE novel_id = ?').get(novelId);
+  if (!r) return false;
+  db.prepare(`INSERT INTO plan_progress_backup (novel_id, skeleton, chapters, target, planned, updated_at)
+    VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))
+    ON CONFLICT(novel_id) DO UPDATE SET skeleton = excluded.skeleton, chapters = excluded.chapters,
+    target = excluded.target, planned = excluded.planned, updated_at = datetime('now','localtime')`)
+    .run(r.novel_id, r.skeleton, r.chapters, r.target, r.planned);
+  return true;
+}
+
+export function restorePlanProgressFromBackup(novelId) {
+  const b = db.prepare('SELECT * FROM plan_progress_backup WHERE novel_id = ?').get(novelId);
+  if (!b) return false;
+  const cur = db.prepare('SELECT planned FROM plan_progress WHERE novel_id = ?').get(novelId);
+  // 备份比当前进度更完整（或当前已无进度）才还原——本轮已生成更多章时保留本轮
+  if (cur && Number(cur.planned || 0) >= Number(b.planned || 0)) return false;
+  db.prepare(`INSERT INTO plan_progress (novel_id, skeleton, chapters, target, planned, updated_at)
+    VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))
+    ON CONFLICT(novel_id) DO UPDATE SET skeleton = excluded.skeleton, chapters = excluded.chapters,
+    target = excluded.target, planned = excluded.planned, updated_at = datetime('now','localtime')`)
+    .run(b.novel_id, b.skeleton, b.chapters, b.target, b.planned);
+  return true;
+}
+
+export function deletePlanProgressBackup(novelId) {
+  db.prepare('DELETE FROM plan_progress_backup WHERE novel_id = ?').run(novelId);
+}

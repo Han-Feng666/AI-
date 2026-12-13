@@ -1,4 +1,5 @@
 import { db, getSetting, setSetting } from './db.js';
+import { toSimplified } from './t2s.js';
 
 export function countWords(text) {
   if (!text) return 0;
@@ -97,7 +98,8 @@ export function getStylesBorrowedNames(ids) {
       if (parsed && Array.isArray(parsed.characters)) names.push(...parsed.characters);
     } catch { /* analysis 是纯文本或为空 */ }
   }
-  return names.filter((n) => String(n || '').trim().length >= 2);
+  // v1.4.154 繁体源风格书人名名单简体化（与知识库名单同款治理）
+  return names.map((n) => toSimplified(String(n || '').trim())).filter((n) => n.length >= 2);
 }
 
 // v1.4.111 参考作品人名清洗：把参考文本中的原作人名/称谓替换为"原作角色N"，
@@ -653,7 +655,15 @@ export const AI_BLACKLIST = [
   '眼底闪过一抹', '眼中闪过一丝讶异', '如释重负', '若有所思地看着',
   '意味深长地看', '恰到好处的', '职业化的笑容', '标准的假笑',
   '锋利的棱角', '坚毅的轮廓', '冷峻的面容', '苍白的纸', '刺骨的寒意',
-  '钻心的疼', '森然的杀意', '狰狞的伤疤', '黝黑的肌肤', '白皙修长的手指'
+  '钻心的疼', '森然的杀意', '狰狞的伤疤', '黝黑的肌肤', '白皙修长的手指',
+  // 2026-11 扩充（v1.4.161 用户实报"正文仍有明显 AI 味"）：高频动作模板词——
+  // AI 让角色用同一套小动作演戏（摇头/点头/挑眉/耸肩/倒吸凉气），一章内反复出现即模板化
+  '摇了摇头', '点了点头', '耸了耸肩', '摊了摊手', '挑了挑眉', '揉了揉太阳穴',
+  '倒吸一口凉气', '倒吸了一口凉气', '咽了咽口水', '咽了口唾沫', '握紧了拳头',
+  '攥紧了拳头', '松了口气', '长舒一口气', '舒了口气', '眨了眨眼', '眯了眯眼',
+  '清了清嗓子', '咬了咬牙', '抿了抿唇', '扯了扯嘴角', '挽了挽袖子',
+  '揉了揉眉心', '敲了敲桌子', '敲了敲桌面', '抱起了双臂', '环住了双臂',
+  '整理了一下情绪', '定了定神', '稳了稳心神', '压下心中的', '按捺住心中的'
 ];
 
 // ---------- AI 高频句式模板（正则级，比词级黑名单更能抓"AI 腔调"） ----------
@@ -3676,6 +3686,12 @@ export function cleanAiText(text) {
   s = s.replace(/\*\*([^*\n]{1,60})\*\*/g, '$1').replace(/\*([^*\n]{1,40})\*/g, '$1');
   s = s.replace(/^#{1,6}\s+/gm, '');
   s = s.replace(/^[ \t]*[-*+][ \t]+(?=[\u4e00-\u9fff])/gm, '');
+  // 0c) v1.4.145 剥思考泄漏：思考模型把 <think>/<thinking>/<reasoning> 思考过程混进正文时，
+  //     表现正是"多语言混杂的碎片内容"。成对标签整段删除；只有开头未闭合的标签视为
+  //     整段都是思考，替换为空由上层空内容兜底逻辑重试。
+  s = s.replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1\s*>/gi, '');
+  s = s.replace(/^[\s\S]*?<think>[\s\S]*$/i, (m) => (/<\/think>/i.test(m) ? m : ''));
+  s = s.replace(/^[ \t]*<\/?(think|thinking|reasoning)>[ \t]*$/gim, '');
   // 1) 英文标点一律转全角（仅处理中文相邻的半角标点，保留句子中真正的英文内容）
   s = s
     .replace(/([\u4e00-\u9fff\u3000-\u303f])[ \t]*,[ \t]*(?=[\u4e00-\u9fff\u201c\u2018])/g, '$1，')
@@ -3763,6 +3779,58 @@ export function cleanAiText(text) {
     if (s === before) break;
   }
   return s;
+}
+
+// v1.4.145 输出健全性检测：识别模型抽风产生的乱码与多语言混杂输出（用户实报：
+// 整本改编的输出全是乱码和多种语言文字混合）。返回问题描述数组，空数组 = 输出正常。
+// 只做确定性判定，供改编/正文落库前把守最后一道关。
+export function detectGarbledText(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return ['输出为空'];
+  // 先剥成对思考标签再判定（思考泄漏单独按未闭合判定）
+  const s = raw.replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1\s*>/gi, '').trim();
+  const issues = [];
+  if (!s) return ['输出只有思考过程没有正文'];
+  if (/<(think|thinking|reasoning)>/i.test(s) && !/<\/(think|thinking|reasoning)>/i.test(s)) {
+    issues.push('输出是思考过程而非正文');
+  }
+  // 多文字系统混杂：中文小说正文不应整段出现西里尔/韩文/假名/阿拉伯/泰/天城/希腊/希伯来文
+  const scripts = [
+    ['西里尔文', /[\u0400-\u04FF]/g],
+    ['韩文谚文', /[\uAC00-\uD7AF\u1100-\u11FF]/g],
+    ['日文假名', /[\u3040-\u30FF]/g],
+    ['阿拉伯文', /[\u0600-\u06FF]/g],
+    ['泰文', /[\u0E00-\u0E7F]/g],
+    ['天城文', /[\u0900-\u097F]/g],
+    ['希腊文', /[\u0370-\u03FF]/g],
+    ['希伯来文', /[\u0590-\u05FF]/g]
+  ];
+  const present = scripts
+    .map(([name, re]) => [name, (s.match(re) || []).length])
+    .filter(([, n]) => n >= 3);
+  if (present.length >= 2) {
+    issues.push(`多种语言文字混杂（${present.map(([n, c]) => `${n}×${c}`).join('、')}）`);
+  } else if (present.length === 1 && present[0][1] > Math.max(20, s.length * 0.02)) {
+    issues.push(`混入大量${present[0][0]}字符（${present[0][1]}处）`);
+  }
+  // 乱码特征：替换符（解码失败产物）与控制字符
+  const replacement = (s.match(/\uFFFD/g) || []).length;
+  if (replacement > Math.max(3, Math.floor(s.length * 0.005))) {
+    issues.push(`存在 ${replacement} 处乱码替换符`);
+  }
+  const ctrl = (s.match(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g) || []).length;
+  if (ctrl > 5) issues.push(`存在 ${ctrl} 个控制字符`);
+  // 中英文占比：简体中文正文里西文字符远多于汉字 = 中英混杂废稿
+  const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  const latin = (s.match(/[A-Za-z]/g) || []).length;
+  if (s.length >= 200 && cjk < s.length * 0.25) {
+    issues.push('中文占比过低，输出疑似不是简体中文正文');
+  } else if (latin > cjk && cjk > 0) {
+    issues.push(`英文字符数（${latin}）多于中文（${cjk}），输出疑似中英混杂`);
+  }
+  // 模型输出异常的典型形态：连续 10 个以上相同汉字（如"啊啊啊啊啊…"成片）
+  if (/([\u4e00-\u9fff])\1{9,}/.test(s)) issues.push('存在连续重复单字的异常片段');
+  return issues;
 }
 
 // 质量门判定：黑名单"高频复用"才判 AI 味、需要再润色；偶尔用一次属于正常写作。

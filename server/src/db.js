@@ -196,6 +196,23 @@ CREATE TABLE IF NOT EXISTS plan_drafts (
   form TEXT NOT NULL,
   updated_at TEXT DEFAULT (datetime('now','localtime'))
 );
+CREATE TABLE IF NOT EXISTS plan_progress (
+  novel_id INTEGER PRIMARY KEY REFERENCES novels(id) ON DELETE CASCADE,
+  skeleton TEXT NOT NULL,
+  chapters TEXT NOT NULL,
+  target INTEGER NOT NULL,
+  planned INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS plan_progress_backup (
+  novel_id INTEGER PRIMARY KEY REFERENCES novels(id) ON DELETE CASCADE,
+  skeleton TEXT NOT NULL,
+  chapters TEXT NOT NULL,
+  target INTEGER NOT NULL,
+  planned INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
 
 CREATE TABLE IF NOT EXISTS plan_change_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -269,6 +286,16 @@ CREATE TABLE IF NOT EXISTS manager_messages (
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_manager_msgs ON manager_messages(novel_id, id);
+
+-- v1.4.152 总管多任务会话：一个会话=一个任务，聊天历史按会话隔离，
+-- 从根上解决"聊新书时历史全是上一本书的语境导致总管锚定上一本"
+CREATE TABLE IF NOT EXISTS manager_sessions (
+  id TEXT PRIMARY KEY,
+  novel_id INTEGER,
+  title TEXT DEFAULT '新任务',
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
 
 CREATE TABLE IF NOT EXISTS manager_memory (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -438,6 +465,10 @@ function ensureColumn(table, column, ddl) {
   }
 }
 ensureColumn('chapters', 'summary', 'summary TEXT DEFAULT \'\'');
+// v1.4.159 会话级话题粘性（用户实报"聊新书设定途中点开旧书，总管转头就要改旧书"）：
+// 会话记住话题状态——'current'（围绕当前打开的书）/ 'switched'（讨论新书/另一部，
+// 作者翻看别的书不改变话题，写意图兜底在此模式下禁用，防对错书发起修改）
+ensureColumn('manager_sessions', 'topic_mode', "topic_mode TEXT DEFAULT 'current'");
 ensureColumn('chapters', 'emotion', "emotion TEXT DEFAULT ''");
 ensureColumn('chapters', 'arc_hint', "arc_hint TEXT DEFAULT ''");
 ensureColumn('chapters', 'hook', "hook TEXT DEFAULT ''");
@@ -462,6 +493,11 @@ ensureColumn('world_settings', 'source', "source TEXT DEFAULT 'manual'");
 ensureColumn('novels', 'constitution', "constitution TEXT DEFAULT ''");
 ensureColumn('characters', 'shared_id', 'shared_id INTEGER DEFAULT NULL');
 ensureColumn('foreshadowings', 'expected_recall_chapter', "expected_recall_chapter INTEGER");
+// v1.4.152 总管多任务会话迁移：老消息/待授权调用归入 'default' 会话
+ensureColumn('manager_messages', 'session_id', "session_id TEXT DEFAULT 'default'");
+ensureColumn('pending_tool_calls', 'session_id', "session_id TEXT DEFAULT 'default'");
+db.exec('CREATE INDEX IF NOT EXISTS idx_manager_msgs_session ON manager_messages(session_id, id)');
+db.exec("INSERT OR IGNORE INTO manager_sessions (id, novel_id, title) VALUES ('default', NULL, '默认任务')");
 
 // ===== 知识学习库（导入小说学习文笔/剧情/逻辑） =====
 db.exec(`
@@ -549,6 +585,70 @@ CREATE TABLE IF NOT EXISTS skills (
   updated_at TEXT DEFAULT (datetime('now','localtime'))
 );
 `);
+
+// ===== v1.5.0 插件市场 =====
+db.exec(`
+CREATE TABLE IF NOT EXISTS plugin_sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL UNIQUE,
+  enabled INTEGER DEFAULT 1,
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS plugins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  plugin_id TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  source_id INTEGER,
+  source_name TEXT DEFAULT '',
+  target_id INTEGER,
+  meta TEXT DEFAULT '{}',
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS poison_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  pattern TEXT NOT NULL,
+  guidance TEXT NOT NULL DEFAULT '',
+  enabled INTEGER DEFAULT 1,
+  source TEXT NOT NULL DEFAULT 'custom',
+  plugin_id TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+`);
+
+// 官方市场源种子（GitHub raw 上的 market.json；索引内声明国内镜像序列）
+// v1.5.1：内置离线市场源（随软件分发的 server/market/，不联网开箱即用）；
+// 升级用户按 URL 判定独立补插（不看行数，避免老库拿不到内置源）
+{
+  const srcCount = db.prepare('SELECT COUNT(*) as c FROM plugin_sources').get().c;
+  if (srcCount === 0) {
+    db.prepare('INSERT INTO plugin_sources (name, url) VALUES (?, ?)').run(
+      '官方市场',
+      'https://raw.githubusercontent.com/ai-novel-studio/market/main/market.json'
+    );
+  }
+  const hasLocal = db.prepare('SELECT COUNT(*) as c FROM plugin_sources WHERE url = ?').get('local://builtin').c;
+  if (!hasLocal) {
+    db.prepare('INSERT INTO plugin_sources (name, url) VALUES (?, ?)').run('内置市场', 'local://builtin');
+  }
+  // 内置毒点规则种子行：管理页展示用（检测代码仍用 prompts.js 内置常量，行为不变）
+  const ruleCount = db.prepare("SELECT COUNT(*) as c FROM poison_rules WHERE source = 'builtin'").get().c;
+  if (ruleCount === 0) {
+    const seedBuiltin = [
+      { name: '转世重生毒点', pattern: '(转世|轮回|万古前|带着记忆重生|前世修为|夺舍重生|借尸还魂)', guidance: '禁止转世重生设定：主角身世、奇遇、金手指必须来自当世' },
+      { name: '绿帽毒点', pattern: '(未婚夫|旧爱|心上人|她心里一直装着|等他轮回归来|爱人，等他轮回归来)', guidance: '女主情感归属唯一指向主角，禁止任何第三者情感连接' },
+      { name: '女主亲密异性关系', pattern: '(故交|挚友|青梅竹马|念念不忘|并肩而行|并肩作战)', guidance: '女主不得有亲密异性关系：故交/挚友/青梅竹马/念念不忘对象只能是主角或女性' }
+    ];
+    const ins = db.prepare("INSERT INTO poison_rules (name, pattern, guidance, source) VALUES (?,?,?,'builtin')");
+    for (const r of seedBuiltin) ins.run(r.name, r.pattern, r.guidance);
+  }
+}
 
 // 预设技能种子数据
 const skillCount = db.prepare('SELECT COUNT(*) as c FROM skills').get().c;

@@ -47,7 +47,7 @@ test('v132: 正文路由按本章标题/概要检索一手章法', () => {
 });
 
 test('v132: 方案路由注入均匀采样章法块', () => {
-  assert.ok(routesSrc.includes('getChunkCraftBlock(knowledgeIds, { maxChars: 2000 })'), '方案阶段应无 query 均匀采样');
+  assert.ok(routesSrc.includes('getChunkCraftBlock(knowledgeIds, { maxChars: 1200 })'), '方案阶段应无 query 均匀采样');
   assert.ok(routesSrc.includes('+ planCraftBlock'), '章法块应拼进方案知识块');
 });
 

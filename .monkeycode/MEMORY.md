@@ -1777,3 +1777,24 @@ Entries discovered by the Agent during task execution should follow this format:
   - 正则改写的回归陷阱：重写长正则时逐词 diff 新旧词表（v144 重写 URBAN 正则漏抄"豪门"）；跨池同名词（"争霸"在历史/玄幻/星际语义冲突）按最强语义词建特判行放最前。
   - 测试断言同步点：改路由分支行后必须同步所有 indexOf/includes 字面断言的历史测试文件（本轮 v121/v143 均需同步），正则字面串任何增删都会让 indexOf 返回 -1 假失败。
   - 落通用池是合理设计的词类：机制标签（重生/穿越/系统流）、爽点标签（打脸/逆袭/扮猪吃虎）、氛围/载体标签（治愈/日常/同人/轻小说）——单勾时无题材语义，通用池+主题材组合勾选是正确行为，勿强行路由。
+
+[Project Knowledge Summary]
+- Date: 2026-11-12
+- Context: Discovered by Agent while fixing idea golden-finger gates and adaptation garbled output (v1.4.145)
+- Category: Testing Methods
+- Instructions:
+  - 后端全量测试命令：`cd /workspace/server && npm test`（即 node --experimental-test-module-mocks --test test/*.test.js），约 570 个测试、耗时约 100 秒；单跑某文件用 `node --test test/quality_vNNN.test.js`。
+  - quality_vNNN.test.js 是源码结构断言测试（readFileSync routes.js/prompts.js 后 indexOf/match/eval 正则），重构 routes.js 内部结构（函数签名、代码块位置、正则定义形态）必须同步更新对应历史测试，否则会假失败；eval 提取正则/函数实体的写法可用于单测路由内部门禁逻辑。
+
+[Project Knowledge Summary]
+- Date: 2026-11-25
+- Context: Discovered by Agent while packaging the v1.5.3 recovery zip (cp of the whole server dir timed out at 609M)
+- Category: Operations & Deployment
+- Instructions:
+  - Recovery zip packing must exclude server/node_modules, server/data, server/.web-cache and *.log; copying the full server dir (with node_modules) is 600M+ and times out. Working flow: mkdir /tmp/opencode/recoveryXXX/out/web; first create an intermediate tar FILE (NOT a pipe): `tar -C /workspace -cf /tmp/opencode/op.tar --exclude=... server`, verify with `tar -tf op.tar | grep -c node_modules` = 0, then `cd out && tar -xf /tmp/opencode/op.tar`; then `tar -C /workspace/web -cf - dist | tar -C web -xf -` (extract straight into web/ with the -C option on the extracting tar; do NOT extract to CWD then `mv dist web/dist` — if web/dist already exists the mv nests dist as web/dist/dist); zip -rq ../ai-novel-studio-X.Y.Z-recovery.zip server web (final size ~2M; verify with `unzip -l | grep -c node_modules` = 0). CAUTION: the piped form (`tar -cf - ... | tar -xf -`) is NOT reliable for --exclude in this environment (node_modules leaked in twice); also never reuse an out/ dir that once contained node_modules — leftover files pollute the final zip. Do NOT assume a path like /tmp/opencode/recoveryXXX is fresh (it may collide with a dir from an older round days ago holding node_modules leftovers; mkdir -p silently accepts it). Always use a unique dir name, e.g. /tmp/opencode/rXXX-$(date +%s).
+
+[User Instruction Summary]
+- Date: 2026-12-04
+- Context: 用户明令全局创作铁律（v1.5.15 起）
+- Instructions:
+  - 用户明令的全局创作铁律固化在 server/src/prompts.js：EMOTION_POISON_CORE（女主情感唯一指向主角+无感情污点）、PROTAG_FORM_CORE（主角禁魂穿/夺舍/重生，穿越只能身穿）；检测正则 PROTAG_FORM_TROPE_RE/FEMALE_INTIMATE_TROPE_RE；细纲/正文/总管三层拦截在 routes.js。用户后续提新禁令时在同一体系扩展，勿另起炉灶。

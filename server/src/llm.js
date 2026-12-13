@@ -48,12 +48,135 @@ export function unescapeUnicode(str) {
   return out;
 }
 
+// v1.4.151 正文污染修复（用户实报：生成的正文里有乱码和英文等乱七八糟的字）：
+// 推理模型经中转网关常把思考过程包在 content 字段的 <think>...</think> 标签里返回
+// （而非结构化 reasoning_content 字段）——大段英文思考/自言自语直接污染正文。
+// 两层防御：非流式走静态 stripThinkBlocks；流式走 createThinkFilter 状态机
+// （标签可能被 delta 帧切开（<thi|nk>），用部分前缀 holdback 保证跨帧识别）。
+// 剥出的思考转交 onReason 进思考面板，正文流全程干净。
+const THINK_OPEN = '<think>';
+const THINK_CLOSE = '</think>';
+
+// 静态剥离：完整 <think>...</think> 块 + 未闭合的截断残段（流被截断时模型没来得及写闭合标签）
+export function stripThinkBlocks(s) {
+  let out = String(s || '');
+  // 完整块：剥块 + 吃闭合侧紧跟的换行分隔（与流式状态机行为一致，避免剥离后留空行）
+  out = out.replace(/<think>[\s\S]*?<\/think>(?:\r?\n)?/g, '');
+  // 未闭合：从 <think> 起到结尾全部是思考（正文已被截断，保留会污染）
+  out = out.replace(/<think>[\s\S]*$/, '');
+  // 孤立闭合标签（部分网关只发结尾）：清掉
+  out = out.replace(/<\/think>(?:\r?\n)?/g, '');
+  return out;
+}
+
+// 流式 think 标签过滤状态机：feed(delta) 返回净正文帧（调用方转发给 onDelta），
+// think 段经 onReason 回调转思考面板，flush 在流结束时清 holdback 残留。
+// holdback 只 hold 标签可能的前缀（≤7字符），下一帧拼接后再判定，保证正文零丢失。
+export function createThinkFilter(onReason) {
+  let inThink = false;
+  let hold = '';
+  // 刚翻出 think 块：正文重新开始处紧跟的换行分隔一并吃掉（与静态版对齐，避免剥离后留空行）
+  let eatNL = false;
+  const tailOverlap = (s, tag) => {
+    for (let n = Math.min(s.length, tag.length - 1); n > 0; n--) {
+      if (s.endsWith(tag.slice(0, n))) return n;
+    }
+    return 0;
+  };
+  const dispatch = (seg) => {
+    if (!seg) return;
+    if (inThink) {
+      try { onReason?.(seg); } catch { /* 思考回调失败不影响正文流 */ }
+    }
+  };
+  const feed = (chunk) => {
+    let buf = hold + String(chunk || '');
+    hold = '';
+    let out = '';
+    while (buf) {
+      // think 块刚闭合：正文续接处起头的换行分隔吃掉一个
+      if (!inThink && eatNL) {
+        const m = /^\r?\n/.exec(buf);
+        if (m) { buf = buf.slice(m[0].length); }
+        eatNL = false;
+        if (!buf) break;
+      }
+      const tag = inThink ? THINK_CLOSE : THINK_OPEN;
+      const idx = buf.indexOf(tag);
+      if (idx >= 0) {
+        const seg = buf.slice(0, idx);
+        if (inThink) dispatch(seg); else out += seg;
+        inThink = !inThink;
+        if (!inThink) eatNL = true;
+        buf = buf.slice(idx + tag.length);
+        continue;
+      }
+      // 无完整标签：尾部若是标签前缀则 hold 等下一帧拼接判定
+      //（整个 buf 都是前缀时也必须 hold，否则  <thi  这样的半截标签会被当正文吐出）
+      const ov = tailOverlap(buf, tag);
+      if (ov > 0) {
+        const seg = buf.slice(0, buf.length - ov);
+        if (inThink) dispatch(seg); else out += seg;
+        hold = buf.slice(buf.length - ov);
+        buf = '';
+      } else {
+        if (inThink) dispatch(buf); else out += buf;
+        buf = '';
+      }
+    }
+    return out;
+  };
+  const flush = () => {
+    const rest = hold;
+    hold = '';
+    if (!rest) return '';
+    if (inThink) { dispatch(rest); return ''; }
+    return rest;
+  };
+  return { feed, flush };
+}
+
 // 部分模型/中转网关在支持 function-calling 但协议不完整时，会在 content 里以 XML 文本
 // 形式输出工具调用（<function_calls><invoke name="X"><parameter name="k">v</parameter>...</invoke></function_calls>），
 // 而非 OpenAI 结构化 message.tool_calls。此函数把这类文本解析成 {name,args} 列表，供上层当 toolCalls 使用。
 export function parseTextToolCalls(content) {
   const s = String(content || '');
   const out = [];
+  // v1.5.14（用户实报 DeepSeek 官方 API）：deepseek 系模型偶发把工具调用以官方
+  // DSML 内部标记写进 content（如 <｜｜DSML｜｜ invoke name="outline_doctor">…），
+  // 结构同 <invoke> XML 但分隔符是全角竖线（U+FF5C）+ "DSML" 字样。识别并解析成
+  // toolCalls，否则工具不执行、内部标记原文泄漏进聊天界面。
+  // 宽容各变体：竖线数量 0~n、半角/全角混用、标记与关键字之间可有空格
+  const DSML_TAG = '[｜|]*\\s*DSML\\s*[｜|]*\\s*';
+  const dsmlInvokeRe = new RegExp(`<${DSML_TAG}invoke\\s+name\\s*=\\s*"([^"]+)"([\\s\\S]*?)</${DSML_TAG}invoke>`, 'gi');
+  let dm;
+  while ((dm = dsmlInvokeRe.exec(s)) !== null) {
+    const name = dm[1].trim();
+    const body = dm[2] || '';
+    const args = {};
+    const dsmlParamRe = new RegExp(`<${DSML_TAG}parameter\\s+name\\s*=\\s*"([^"]+)"([^>]*)>([\\s\\S]*?)</${DSML_TAG}parameter>`, 'gi');
+    let pm;
+    let hasParam = false;
+    while ((pm = dsmlParamRe.exec(body)) !== null) {
+      hasParam = true;
+      const key = pm[1].trim();
+      let val = pm[3].trim();
+      // string="false" 表示非字符串类型：尝试 JSON 解析（数字/布尔/对象），失败回退字符串
+      try { val = JSON.parse(val); } catch { /* keep as string */ }
+      args[key] = val;
+    }
+    if (!hasParam) {
+      const jsonM = body.match(/(\{(?:[^{}]|\{[^{}]*\})*\}|\[(?:[^\[\]]|\[[^\[\]]*\])*\])/);
+      if (jsonM) {
+        try { Object.assign(args, JSON.parse(jsonM[1])); } catch { /* ignore */ }
+      }
+    }
+    out.push({
+      id: `dsml_${out.length}_${Math.random().toString(36).slice(2, 8)}`,
+      name,
+      args: JSON.stringify(args)
+    });
+  }
   const invokeRe = /<invoke\s+name\s*=\s*"([^"]+)"([\s\S]*?)<\/invoke>/gi;
   let m;
   while ((m = invokeRe.exec(s)) !== null) {
@@ -423,7 +546,10 @@ function buildHeaders(config) {
   try {
     // 429 自动重试：单次请求瞬时命中限流/配额不足时，进入服务商冷却并退避后重试，
     // 而不是直接把 429 抛给上层导致整条生成链路中断。最多重试 3 次，仍失败才抛错。
-    const MAX_429_RETRY = 3;
+    // v1.5.3（用户实报"软件又开始卡顿"）：interactive 请求（总管聊天/授权确认/模型测试
+    // 等用户在线等回复的场景）最多重试 1 次——退避等待上限 15 秒，快速把"网关限流中"
+    // 反馈给用户，避免单请求内部退避最长 120 秒 × 3 次重试（= 最长 6 分钟界面转圈无响应）
+    const MAX_429_RETRY = opts.interactive ? 1 : 3;
     // 400 Unsupported parameter 自愈：部分严格网关（如 hcnsec、one-api 变体）对不认识的参数
     // 直接 400 拒绝（如 enable_thinking / thinking / top_k）。收到此类错误时自动剔除被点名的
     // 参数并立即重发，最多剔除 3 次，让任意 OpenAI 兼容端点都能跑通。
@@ -480,9 +606,12 @@ function buildHeaders(config) {
       // 命限流：记录冷却并退避（Retry-After 优先，否则按限速器计算），等待服务商窗口恢复
       onRateLimited(Number(resp.headers?.get?.('retry-after')));
       const retryAfterSec = Number(resp.headers?.get?.('retry-after'));
+      const retryCapMs = opts.interactive ? 15000 : 120000;
       const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-        ? Math.min(retryAfterSec * 1000, 120000)
-        : Math.max(8000, 1000 * (attempt + 1) * 4);
+        ? Math.min(retryAfterSec * 1000, retryCapMs)
+        : opts.interactive
+          ? 5000
+          : Math.max(8000, 1000 * (attempt + 1) * 4);
       const doAbortSleep = new Promise((resolve) => {
         const t = setTimeout(resolve, waitMs);
         if (signal) signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
@@ -517,15 +646,33 @@ function buildHeaders(config) {
       throw new Error(`接口不存在（HTTP 404）：请检查 Base URL 与模型名是否拼写正确。${detail}`);
     }
     if (resp.status === 429) {
-      const err = new Error(`请求过于频繁或额度不足（HTTP 429）：请稍后重试或检查余额。${detail}`);
+      // v1.5.6（用户实报"总管对话一直 429，其他功能正常"）：429 三种常见成因与自助路径——
+      // RPM/TPM 限流（该模型渠道对请求频率/单请求 token 数有配额）、日配额用完、并发超限。
+      // 只有部分功能 429 时基本是渠道对该模型限流：到设置→模型路由给对应任务换模型即可
+      const err429ScopeHint = (o) => `：模型「${cfg.model}」所在渠道限流或当日额度用完。等 1-2 分钟再试；若反复出现且其他功能正常，说明该渠道对此模型限流（频率/单请求大小/日配额），请到设置→模型路由把${o?.task === 'chat' ? '「总管对话」' : '该任务'}换到另一个模型或渠道。`;
+      // v1.5.12（用户实报"inference exceeds tpm/rpm limit"）：网关明确说单次推理
+      // token 超令牌 TPM 配额——等再久也没用，唯一出路是提高网关令牌的 TPM 限额或换渠道
+      const tpmHit = /exceeds\s*(?:the\s*)?tpm|exceeds\s*tpm\/rpm|tpm\s*limit/i.test(detail);
+      const err = tpmHit
+        ? new Error(`请求被限流（HTTP 429）：你的 API 网关返回「${detail}」——这个令牌的 TPM（每分钟 token 数）配额低于单次请求所需的 token 量，总管对话这类大请求会被限死（测试连接等小请求正常）。解决办法：1）到网关（中转站）后台把该令牌的 TPM 限额调大（比如 32 万以上）；2）或到设置→模型路由把「总管对话」换到 TPM 配额更宽的模型或渠道。`)
+        : new Error(`请求被限流（HTTP 429）${err429ScopeHint(opts)}${detail}`);
       const retryAfter = Number(resp.headers?.get?.('retry-after'));
       if (Number.isFinite(retryAfter) && retryAfter > 0) err.retryAfter = retryAfter;
+      // v1.5.13：报错带本次请求实测 token 量——用户报 429 时即可对照网关 TPM 配额定位
+      // （请求 1.4 万 vs 配额 8 千 = 必限；请求 3 千也限 = 频率/日配额问题）
+      const reqEstTok = Math.round(JSON.stringify(body).length / 1.4);
+      err.message += `（本次请求约 ${reqEstTok} tokens）`;
       throw err;
     }
     if (resp.status === 503 && /model_not_found|no available channel/i.test(detail)) {
       throw new Error(`模型不可用（HTTP 503）：当前 API 网关没有渠道提供「${cfg.model}」这个模型。模型名大小写敏感、且中转站模型名可能与官方不同（如 Kimi-K2.6 / DeepSeek-V4-Flash）。请到设置页点击“获取模型列表”，选择列表中的准确名称。${detail}`);
     }
     if (resp.status >= 400 && resp.status < 500) {
+      // v1.5.1（用户实报）：new-api 系网关 400「matched user group has no available
+      // model instance」——令牌所在用户分组下没有该模型的可用渠道。翻译成人话指引
+      if (/no available model instance|user group/i.test(detail)) {
+        throw new Error(`模型 API 拒绝请求（HTTP 400）：你使用的 API 网关（中转站）在当前令牌分组下没有「${cfg.model}」的可用渠道。解决办法：1）到设置页点击“获取模型列表”，改选列表里实际存在的模型名（大小写敏感）；2）到网关后台检查令牌所属分组的渠道是否包含此模型、渠道是否被禁用或耗尽；3）或换一个可用的模型。${detail}`);
+      }
       // 4xx 为确定性错误，重试不会成功，直接抛出
       throw new Error(`模型 API 拒绝请求（HTTP ${resp.status}）：${detail || resp.statusText}`);
     }
@@ -613,12 +760,29 @@ function buildHeaders(config) {
     let content = textOf(choice.message?.content ?? '');
     content = content ? unescapeUnicode(content) : '';
     let reasonOut = pickReasoning(choice.message);
+    // v1.4.151 正文污染修复：剥掉包在 content 里的 think 标签块（推理模型经中转网关的
+    // 常见返回形态），剥出的思考并进 reasoning 输出（思考面板可见，信息不丢）
+    if (content.includes(THINK_OPEN)) {
+      const rc = textOf(choice.message?.content ?? '');
+      const stripped = stripThinkBlocks(content);
+      if (stripped !== content) {
+        const re = new RegExp(`${THINK_OPEN}[\\s\\S]*?(?:${THINK_CLOSE}|$)`, 'g');
+        const parts = [];
+        let mm;
+        while ((mm = re.exec(rc)) !== null) parts.push(mm[0].replace(/<\/?think>/g, ''));
+        if (parts.length) reasonOut = `${reasonOut}\n${parts.join('\n')}`.trim();
+        content = stripped;
+      }
+    }
     let finishReason = choice.finish_reason || 'stop';
     let toolCalls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls.map((tc) => ({
       id: tc.id,
       name: tc.function?.name,
       args: tc.function?.arguments || '{}'
     })) : [];
+    // v1.5.7：原生 tool_calls 标志（区别于 <invoke> XML 文本解析）——总管链路据此
+    // 探测模型 FC 能力，FC 可用时省掉系统提示里的 XML 完整工具文档（省 ~3.3K tokens/请求）
+    let nativeToolCalls = Array.isArray(choice.message?.tool_calls) && choice.message.tool_calls.length > 0;
 
     // 思考模型（如 glm-5.2）在小 max_tokens 下会全部消耗在 reasoning 上，content 为空
     // 检测到这种情况时自动用更大的 max_tokens 重试一次
@@ -639,6 +803,19 @@ function buildHeaders(config) {
         const retryChoice = retryData?.choices?.[0] || {};
         content = textOf(retryChoice.message?.content ?? '');
         content = content ? unescapeUnicode(content) : '';
+        // v1.4.151：重试响应同样剥 think 块（剥出的思考并进 reasoning）
+        if (content.includes(THINK_OPEN)) {
+          const rc = textOf(retryChoice.message?.content ?? '');
+          const stripped = stripThinkBlocks(content);
+          if (stripped !== content) {
+            const re = new RegExp(`${THINK_OPEN}[\\s\\S]*?(?:${THINK_CLOSE}|$)`, 'g');
+            const parts = [];
+            let mm;
+            while ((mm = re.exec(rc)) !== null) parts.push(mm[0].replace(/<\/?think>/g, ''));
+            if (parts.length) reasonOut = `${reasonOut}\n${parts.join('\n')}`.trim();
+            content = stripped;
+          }
+        }
         reasonOut = pickReasoning(retryChoice.message) || reasonOut;
         finishReason = retryChoice.finish_reason || 'stop';
         toolCalls = Array.isArray(retryChoice.message?.tool_calls) ? retryChoice.message.tool_calls.map((tc) => ({
@@ -646,21 +823,31 @@ function buildHeaders(config) {
           name: tc.function?.name,
           args: tc.function?.arguments || '{}'
         })) : [];
+        nativeToolCalls = Array.isArray(retryChoice.message?.tool_calls) && retryChoice.message.tool_calls.length > 0;
       }
     }
 
-    // 兼容"XML 文本形式的工具调用"：模型没走结构化 tool_calls，而是把 <invoke> 写进 content。
-    // 此时把文本调用解析进 toolCalls，并从 content 中剥离，避免把调用片段当回答回显给用户。
-    if (!toolCalls.length && /<function_calls>|<invoke\s+name/i.test(content)) {
+    // 兼容"XML/DSML 文本形式的工具调用"：模型没走结构化 tool_calls，而是把调用写进 content。
+    // v1.5.14：DSML（DeepSeek 官方内部标记）与 <invoke> XML 都解析进 toolCalls 并从
+    // content 剥离，避免调用片段当回答回显给用户、工具也不执行
+    if (!toolCalls.length && (/<function_calls>|<invoke\s+name/i.test(content) || /<[｜|]*\s*DSML\s*[｜|]*\s*(calls|invoke|parameter)/i.test(content))) {
       const txtCalls = parseTextToolCalls(content);
       if (txtCalls.length) {
         toolCalls = txtCalls;
-        content = content.replace(/<function_calls>[\s\S]*?<\/function_calls>/gi, '').trim();
+        // DSML 块先行剥离（整块+残余散标签），再剥 <invoke> XML 形态
+        const dsmlTag = '[｜|]*\\s*DSML\\s*[｜|]*\\s*';
+        content = content
+          .replace(new RegExp(`<${dsmlTag}calls\\s*>[\\s\\S]*?</${dsmlTag}calls\\s*>`, 'gi'), '')
+          .replace(new RegExp(`</?${dsmlTag}(calls|invoke|parameter)[^>]*>`, 'gi'), '')
+          .replace(/<function_calls>[\s\S]*?<\/function_calls>/gi, '')
+          .replace(/<invoke\s+name\s*=\s*"[^"]+"[\s\S]*?<\/invoke>/gi, '')
+          .replace(/<\/?function_calls>/gi, '')
+          .trim();
       }
     }
 
     if (reasonOut) opts.__onReason?.(reasonOut);
-    return { content: unescapeUnicode(content), finishReason, toolCalls };
+    return { content: unescapeUnicode(content), finishReason, toolCalls, nativeToolCalls };
   } catch (e) {
     if (e.name === 'AbortError') {
       if (signal?.aborted) throw e;
@@ -677,6 +864,10 @@ async function consumeStream(resp, onDelta, signal, idleTimeoutMs = 120000, onRe
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let full = '';
+  // v1.4.151 正文污染修复：推理模型经中转站常把思考包在 content 的
+  // <think>...</think> 标签里流式返回——每个 delta 先过 think 过滤状态机，
+  // think 段转 onReason，净正文才进 full/onDelta
+  const thinkFilter = createThinkFilter(onReason);
   let finishReason = '';
   let idleTimer = null;
   let signalAbortCleanup = null;
@@ -748,10 +939,13 @@ async function consumeStream(resp, onDelta, signal, idleTimeoutMs = 120000, onRe
           }
           // content 兼容分段数组（[{type:'text',text:...}]），拍平防 [object Object]
           const delta = unescapeUnicode(textOf(json?.choices?.[0]?.delta?.content ?? ''));
-          if (delta) {
-            full += delta;
+          // v1.4.151：delta 先过 think 过滤状态机（中转站把思考过程包在 content
+          // 的 think 标签里流式返回的场景），净正文才进 full/onDelta
+          const cleanDelta = delta ? thinkFilter.feed(delta) : '';
+          if (cleanDelta) {
+            full += cleanDelta;
             try {
-              onDelta(delta);
+              onDelta(cleanDelta);
             } catch (deltaErr) {
               // onDelta 回调抛异常（如 SSE 写入失败），终止流并抛出
               cancelReader();
@@ -794,16 +988,20 @@ async function consumeStream(resp, onDelta, signal, idleTimeoutMs = 120000, onRe
     try { reader.cancel().catch(() => {}); } catch { /* ignore */ }
   }
 
+  // 流末残留帧处理 + think 过滤器 holdback 清空（未闭合残段进思考面板/正文残字照常透出）
   if (buffer.trim()) {
     const payload = buffer.trim().replace(/^data:/, '').trim();
     if (payload && payload !== '[DONE]') {
       try {
         const json = JSON.parse(payload);
         const delta = unescapeUnicode(json?.choices?.[0]?.delta?.content ?? '');
-        if (delta) { full += delta; onDelta(delta); }
+        const cleanDelta = delta ? thinkFilter.feed(delta) : '';
+        if (cleanDelta) { full += cleanDelta; onDelta(cleanDelta); }
       } catch { /* ignore */ }
     }
   }
+  const tail = thinkFilter.flush();
+  if (tail) { full += tail; try { onDelta(tail); } catch { /* ignore */ } }
 
   return { content: full, finishReason };
 }

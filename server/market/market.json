@@ -1,0 +1,83 @@
+{
+  "name": "AI 小说工坊官方市场",
+  "updated": "2026-11-23",
+  "base_url": "https://raw.githubusercontent.com/ai-novel-studio/market/main",
+  "mirrors": [
+    "https://gitee.com/ai-novel-studio/market/raw/main",
+    "https://cdn.jsdelivr.net/gh/ai-novel-studio/market@main"
+  ],
+  "plugins": [
+    {
+      "id": "tech-suspense-loop",
+      "type": "technique",
+      "version": "1.0.0",
+      "name": "章末悬念钩子",
+      "description": "每章结尾用未解危机/反转预告/情绪高点点刹车三种钩子之一，钩住读者翻页欲。适用于所有连载向长篇。",
+      "tags": ["悬念", "结构", "章末"],
+      "files": ["technique/suspense-loop.md"]
+    },
+    {
+      "id": "tech-show-dont-tell",
+      "type": "technique",
+      "version": "1.0.0",
+      "name": "展示而非叙述",
+      "description": "把情绪陈述改写为可见的动作/微表情/环境反应：不写'他很愤怒'，写'他捏碎了手里的茶杯'。专治 AI 味直陈情绪。",
+      "tags": ["文风", "去AI味", "人物"],
+      "files": ["technique/show-dont-tell.md"]
+    },
+    {
+      "id": "tech-combat-beats",
+      "type": "technique",
+      "version": "1.0.0",
+      "name": "战斗节奏三板斧",
+      "description": "战斗场面按'蓄势-爆发-余波'三拍展开：蓄势写感官细节收紧节奏，爆发用短句连击，余波写身体损耗与场地痕迹。避免战斗流水账。",
+      "tags": ["战斗", "节奏", "玄幻"],
+      "files": ["technique/combat-beats.md"]
+    },
+    {
+      "id": "tech-dialogue-subtext",
+      "type": "technique",
+      "version": "1.0.0",
+      "name": "对话潜台词",
+      "description": "角色对话表层说一件事、深层博弈另一件事：用答非所问、转移话题、以物代答制造潜台词，杜绝角色张口就交底。",
+      "tags": ["对话", "人物", "都市"],
+      "files": ["technique/dialogue-subtext.md"]
+    },
+    {
+      "id": "style-hardboiled-xianxia",
+      "type": "style",
+      "version": "1.0.0",
+      "name": "冷硬仙侠文风包",
+      "description": "短句为主、动词密集、环境冷峻的仙侠文风：参考雪中悍刀行式收放节奏。",
+      "tags": ["文风", "仙侠", "冷硬"],
+      "files": ["style/hardboiled-xianxia.json"]
+    },
+    {
+      "id": "poison-ntr-family",
+      "type": "poison",
+      "version": "1.0.0",
+      "name": "NTR与暧昧擦边毒点包",
+      "description": "禁止女主与其他男性角色的暧昧擦边描写（壁咚/意外跌倒扑怀/共处一室孤男寡女桥段），从源头杜绝 NTR 读者不适。",
+      "tags": ["毒点", "情感", "防NTR"],
+      "files": ["poison/ntr-family.json"]
+    },
+    {
+      "id": "poison-cringe-system",
+      "type": "poison",
+      "version": "1.0.0",
+      "name": "尬点毒点包",
+      "description": "禁止'全场哗然''装逼打脸三连''你不值得我出手'等尬味桥段，净化爽文套路浓度。",
+      "tags": ["毒点", "尬点", "爽文"],
+      "files": ["poison/cringe-system.json"]
+    },
+    {
+      "id": "knowledge-mountain-sect",
+      "type": "knowledge",
+      "version": "1.0.0",
+      "name": "宗门体系资料包",
+      "description": "修仙宗门组织常识：内门/外门/杂役弟子层级、长老会与掌权结构、藏经阁与丹房职能、宗门大比惯例。",
+      "tags": ["资料", "修仙", "世界观"],
+      "files": ["knowledge/mountain-sect.json"]
+    }
+  ]
+}

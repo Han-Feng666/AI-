@@ -23,6 +23,31 @@ const filteredSkills = computed(() => {
   return skills.value.filter((s) => s.type === filterType.value);
 });
 
+// v1.5.1 全局技能：对所有书默认注入（免逐书选用）
+const globalIds = ref([]);
+
+function isGlobal(id) {
+  return globalIds.value.includes(id);
+}
+
+async function loadGlobal() {
+  try {
+    const r = await api.getGlobalSkills();
+    globalIds.value = r.ids || [];
+  } catch { /* 忽略 */ }
+}
+
+async function toggleGlobal(s) {
+  const next = isGlobal(s.id) ? globalIds.value.filter((x) => x !== s.id) : [...globalIds.value, s.id];
+  try {
+    const r = await api.setGlobalSkills(next);
+    globalIds.value = r.ids || [];
+    ElMessage.success(isGlobal(s.id) ? `「${s.name}」已设为全局技能：所有书默认注入` : `「${s.name}」已取消全局`);
+  } catch (e) {
+    ElMessage.error(e.message);
+  }
+}
+
 async function load() {
   loading.value = true;
   try {
@@ -139,7 +164,7 @@ async function removeSkill(s) {
   }
 }
 
-onMounted(load);
+onMounted(() => { load(); loadGlobal(); });
 </script>
 
 <template>
@@ -188,6 +213,9 @@ onMounted(load);
         <div class="skill-foot">
           <span class="skill-time">{{ formatDate(s.updated_at) }}</span>
           <span class="skill-ops" @click.stop>
+            <el-tooltip :content="isGlobal(s.id) ? '全局技能：所有书默认注入，点击关闭' : '设为全局：所有书默认注入（装完即用，免逐书选用）'" placement="top">
+              <el-icon class="op" :style="isGlobal(s.id) ? 'color:#4f46e5' : ''" @click="toggleGlobal(s)"><Promotion /></el-icon>
+            </el-tooltip>
             <el-icon class="op" @click="openEdit(s)"><Edit /></el-icon>
             <el-icon class="op danger" @click="removeSkill(s)"><Delete /></el-icon>
           </span>

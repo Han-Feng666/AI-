@@ -1,6 +1,6 @@
 <script setup>
 import { ref } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { useEditorStore } from '../stores/editor';
 import api from '../api';
 
@@ -14,6 +14,46 @@ const emotionData = ref(null);
 const emotionRange = ref({ start: 1, end: 20 });
 
 async function regeneratePlan() {
+  // v1.5.15：断点续跑检测（同 SetupPanel）——上次生成中断（余额耗尽/断网）时进度
+  // 已落库，默认从中断处继续（只花剩余章节的钱），可选从头重来
+  let resumeFlag = false;
+  try {
+    const prog = await api.getPlanProgress(store.novelId);
+    if (prog && prog.planned && prog.target && prog.planned < prog.target) {
+      const curTarget = Number(store.novel?.target_chapters) || prog.target;
+      if (Number(prog.target) !== curTarget) {
+        try {
+          await ElMessageBox.confirm(
+            `上次中断时已规划 ${prog.planned}/${prog.target} 章，但目标章数已改为 ${curTarget}，进度无法续用，将按新章数从头生成。`,
+            '从头生成',
+            { type: 'info', confirmButtonText: '从头生成', cancelButtonText: '取消' }
+          );
+        } catch { return; }
+      } else {
+        try {
+          await ElMessageBox.confirm(
+            `检测到上次中断的进度：已规划 ${prog.planned}/${prog.target} 章并已保存。选择「从中断处继续」只需支付剩余章节的费用；选择「从头生成」会清空当前所有章节、角色与关系并全额重新生成。`,
+            '继续上次生成？',
+            { type: 'info', confirmButtonText: '从中断处继续（推荐）', cancelButtonText: '取消', distinguishCancelAndClose: true }
+          );
+          resumeFlag = true;
+        } catch (action) {
+          if (action === 'cancel') return;
+          // 点「从头生成」走下方原逻辑（resumeFlag 保持 false）
+        }
+        if (resumeFlag) {
+          try {
+            await store.generatePlan({ concept: store.novel?.concept || '', targetChapters: curTarget, resume: true });
+            store.setWorkspace('chapters');
+            ElMessage.success('已从中断处继续生成创作方案');
+          } catch (e) {
+            ElMessage.error(e.message);
+          }
+          return;
+        }
+      }
+    }
+  } catch { /* 进度查询失败按普通重新生成处理 */ }
   try {
     await ElMessageBox.confirm(
       '重新生成将清空当前所有章节、角色与关系，且不可恢复。确定继续吗？',
@@ -24,7 +64,7 @@ async function regeneratePlan() {
     return;
   }
   try {
-    await store.generatePlan({ concept: store.novel?.concept || '' });
+    await store.generatePlan({ concept: store.novel?.concept || '', targetChapters: Number(store.novel?.target_chapters) || undefined });
     store.setWorkspace('chapters');
     ElMessage.success('已重新生成创作方案');
   } catch (e) {

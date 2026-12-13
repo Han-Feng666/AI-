@@ -1,5 +1,6 @@
 import { db } from './db.js';
 import { scrubNames } from './lib.js';
+import { toSimplified } from './t2s.js';
 
 /**
  * 知识学习库管理 — 导入小说 txt，LLM 学习文笔/剧情/逻辑/世界观/人物塑造
@@ -60,9 +61,9 @@ export function saveSamples(corpusId, chunks) {
     for (let i = 0; i < chunks.length; i++) {
       const c = chunks[i];
       if (typeof c === 'string') {
-        stmt.run(corpusId, i, c, '', '');
+        stmt.run(corpusId, i, toSimplified(c), '', '');
       } else {
-        stmt.run(corpusId, c.slice_index ?? i, c.text, JSON.stringify(c.scene_tags || []), c.keywords || '');
+        stmt.run(corpusId, c.slice_index ?? i, toSimplified(c.text), JSON.stringify(c.scene_tags || []), c.keywords || '');
       }
     }
     db.exec('COMMIT');
@@ -94,6 +95,26 @@ export function getSamples(corpusId, limit = 0) {
     : db.prepare(sql).all(corpusId);
 }
 
+// v1.4.153（用户实报"导入了小说进知识库但 AI 不知道剧情"）：剧情脉络采样——
+// 开头/中段/近结尾各取一片段（默认 3 点×500 字），让方案阶段对整本书的剧情走向
+// 有可感知的骨架（文风/结构参考走 getSampleSnippets 均匀 12 点，剧情脉络走这里）
+export function getPlotArcSamples(corpusId, { points = 3, perPoint = 500 } = {}) {
+  const rows = db.prepare('SELECT chunk_index, text FROM knowledge_samples WHERE corpus_id = ? ORDER BY chunk_index').all(corpusId);
+  if (!rows.length) return '';
+  const out = [];
+  for (let i = 0; i < points; i++) {
+    let idx;
+    if (i === 0) idx = 0;
+    else if (i === points - 1) idx = rows.length - 1;
+    else idx = Math.min(rows.length - 1, Math.round((i / (points - 1)) * (rows.length - 1)));
+    const seg = String(rows[idx]?.text || '').replace(/\s+/g, ' ').trim().slice(0, perPoint);
+    if (!seg) continue;
+    const label = i === 0 ? '开头' : (i === points - 1 ? '近结尾' : '中段');
+    out.push(`【${label}片段】${seg}`);
+  }
+  return toSimplified(out.join('\n'));
+}
+
 export function getCorpusAnalysis(id) {
   const row = db.prepare('SELECT analysis FROM knowledge_corpora WHERE id = ?').get(id);
   return row?.analysis || '';
@@ -111,6 +132,18 @@ export function getKnowledgeByGenres(genres, limit = 3) {
     `SELECT id, title, genre, analysis, total_words FROM knowledge_corpora WHERE status = 'learned' AND (${conditions}) ORDER BY total_words DESC LIMIT ?`
   ).all(...params, limit);
   return rows;
+}
+
+/**
+ * v1.4.150 灵感生成直通注入：用户在灵感页勾选的知识库按 id 精确取回
+ * （点名优先于题材自动匹配——仿写对象必须进来，匹配不上不能静默丢弃）。
+ */
+export function getKnowledgeByIds(ids) {
+  if (!ids || !ids.length) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  return db.prepare(
+    `SELECT id, title, genre, analysis, total_words FROM knowledge_corpora WHERE id IN (${placeholders}) AND status = 'learned'`
+  ).all(...ids);
 }
 
 /**
@@ -133,7 +166,9 @@ export function getCorpusBorrowedNames(corporaIds) {
       if (parsed && Array.isArray(parsed.characters)) names.push(...parsed.characters);
     } catch { /* analysis 纯文本或为空 */ }
   }
-  return names.filter((n) => String(n || '').trim().length >= 2);
+  // v1.4.154 繁体源书隔离名单简体化：繁体人名扫不中简体生成文本（蕭炎≠萧炎），
+  // 名单出口统一转简体，隔离铁律对繁体源书同样生效
+  return names.map((n) => toSimplified(String(n || '').trim())).filter((n) => n.length >= 2);
 }
 
 /**
@@ -220,7 +255,7 @@ export function getSampleSnippets(corpusId, maxChars = 6000, query = '') {
       const t = String(r.text || '');
       result += t.slice(0, maxChars - result.length) + '\n\n';
     }
-    return result.trim();
+    return toSimplified(result.trim());
   }
   // v1.4.130 无 query 时均匀散布采样：原实现按 chunk_index 顺序装满即停，
   // 正文/方案生成的知识样本永远只取书的开头（一本 200 章的书只"参考"了第 1 章）——
@@ -234,7 +269,7 @@ export function getSampleSnippets(corpusId, maxChars = 6000, query = '') {
     result += String(r.text || '').slice(0, per) + '\n\n';
     if (result.length >= maxChars) break;
   }
-  return result.trim();
+  return toSimplified(result.trim());
 }
 
 /**

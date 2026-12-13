@@ -54,7 +54,7 @@ test('v1.4.140 评审系统提示词 logic 维：回望骨架判定', () => {
 });
 
 test('v1.4.140 rewritePrompt：隐忍爆发禁令', () => {
-  const m = routesSrc.match(/const rewritePrompt = `[\s\S]{0,2000}?\`;/);
+  const m = routesSrc.match(/const rewritePrompt = `[\s\S]{0,6000}?\`;/);
   assert.ok(m, 'rewritePrompt 存在');
   const src = m[0];
   assert.ok(src.includes('严禁"憋了X年/藏了X年的话（秘密/真相）今天终于说出来/爆发"式回望钩子'),

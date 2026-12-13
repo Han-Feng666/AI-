@@ -67,7 +67,47 @@ export function getJob(id) {
   return db.prepare('SELECT * FROM import_jobs WHERE id = ?').get(id) || null;
 }
 
+// v1.4.147 卡死看门狗：用户实报"导入有时候莫名其妙中断停止"。
+// 队列循环可能因未预期异常退出（catch 分支写库失败/非 Error 抛出等），
+// 卡在 fetching/analyzing 的任务从此冻结：无错误、无进展、前端永远显示进行中。
+// listJobs 是前端 3 秒轮询入口，在此做双重看门狗自动恢复：
+// 1) 队列已死（running=false）而活动任务还在——循环只会在无 pending 任务时正常退出，
+//    出现该状态说明循环异常死亡，立即判死（不必等心跳超时）；
+// 2) 心跳超时——正常流程下 fetching 每章必 touch（目录分页抓取最坏 ~13 分钟无 touch），
+//    analyzing 每块/每批完成必 touch（单块 LLM 含重试最坏 ~90 分钟），
+//    超阈值仍无心跳判定为挂死。判死任务保留 content，重试免重抓。
+const FETCH_STALL_MINUTES = 30;
+const ANALYZE_STALL_MINUTES = 120;
+
+function reapStalledJobs() {
+  try {
+    if (!running) {
+      const r = db.prepare(
+        `UPDATE import_jobs SET status = 'failed',
+           error = CASE WHEN status = 'analyzing'
+             THEN '导入队列异常退出，任务已中断（全书内容已保留，可直接重试）'
+             ELSE '导入队列异常退出，任务已中断（可直接重试）' END,
+           updated_at = datetime('now','localtime')
+         WHERE status IN ('fetching','analyzing')`
+      ).run();
+      if (r.changes) console.error(`[import-queue] 看门狗：恢复 ${r.changes} 个队列异常退出导致的孤儿任务`);
+      return;
+    }
+    const r = db.prepare(
+      `UPDATE import_jobs SET status = 'failed',
+         error = CASE WHEN status = 'analyzing'
+           THEN '任务长时间无进展，已自动中断（全书内容已保留，可直接重试）'
+           ELSE '任务长时间无进展，已自动中断（可直接重试）' END,
+         updated_at = datetime('now','localtime')
+       WHERE (status = 'fetching' AND updated_at < datetime('now','localtime','-${FETCH_STALL_MINUTES} minutes'))
+          OR (status = 'analyzing' AND updated_at < datetime('now','localtime','-${ANALYZE_STALL_MINUTES} minutes'))`
+    ).run();
+    if (r.changes) console.error(`[import-queue] 看门狗：恢复 ${r.changes} 个长时间无进展的任务`);
+  } catch { /* 看门狗自身失败不影响列表 */ }
+}
+
 export function listJobs() {
+  reapStalledJobs();
   // 列表不含 content 大字段
   return db
     .prepare(
@@ -130,7 +170,12 @@ function kick() {
   if (running) return;
   running = true;
   // 异步驱动，避免阻塞 HTTP 响应与启动流程
-  setTimeout(() => runLoop().catch(() => {}).finally(() => { running = false; }), 0);
+  setTimeout(() => runLoop()
+    .catch((e) => {
+      // v1.4.147：循环退出必须留痕（旧实现完全静默），看门狗依赖 listJobs 兜底恢复
+      console.error('[import-queue] 队列循环异常退出:', e);
+    })
+    .finally(() => { running = false; }), 0);
 }
 
 async function runLoop() {
@@ -149,8 +194,16 @@ async function runLoop() {
     try {
       await executeJob(job);
     } catch (e) {
-      const msg = e instanceof FanqieError ? `${e.code}: ${e.message}` : e.message;
-      touch(job.id, { status: 'failed', error: msg });
+      // v1.4.147：非 Error 抛出（string/undefined）时 e.message 为 undefined，
+      // 旧实现 touch({error: undefined}) 会抛 TypeError 杀死本循环——任务永久卡死
+      const msg = e instanceof FanqieError
+        ? `${e.code}: ${e.message}`
+        : (e && e.message) || String(e);
+      try {
+        touch(job.id, { status: 'failed', error: msg });
+      } catch (e2) {
+        console.error('[import-queue] 写入失败状态出错（队列继续）:', e2);
+      }
     }
   }
 }

@@ -1,5 +1,6 @@
 import { db } from './db.js';
 import { tokenize, buildTfIdf, cosineSim } from './rag.js';
+import { toSimplified } from './t2s.js';
 
 // 切片质量降权词表（v1.4.109）：与 lib.js scanAdjDensity/形容词专项同源的高频
 // AI 修饰词。切片库的作用是给正文当范文——套版修饰密集的片段当范文会把坏习惯
@@ -279,9 +280,11 @@ export function retrieveFromSlices(table, ownerIds, query, { topK = 4, maxChars 
 export function getNovelStyleSnippets(styleIds, query, opts = {}) {
   const slices = retrieveFromSlices('style_slices', styleIds, query, { topK: 4, maxChars: 3000, ...opts });
   if (!slices.length) return { snippets: '', slices: [] };
-  const snippets = slices
+  // v1.4.154 繁体范文出口转换：正文 prompt 注入的范文必须是简体（繁体范文会把
+  // 文风传染给生成正文，混入繁体字）；存量繁体风格库同治
+  const snippets = toSimplified(slices
     .map((s, i) => `[范文${i + 1}]${s.scene_tags?.length ? `（${s.scene_tags.join('/')}）` : ''}\n${s.text}`)
-    .join('\n\n');
+    .join('\n\n'));
   return { snippets, slices };
 }
 
@@ -291,5 +294,6 @@ export function getNovelStyleSnippets(styleIds, query, opts = {}) {
 export function getNovelKnowledgeSnippets(corpusIds, query, opts = {}) {
   const slices = retrieveFromSlices('knowledge_samples', corpusIds, query, { topK: 5, maxChars: 4000, ...opts });
   if (!slices.length) return { snippets: '', slices: [] };
-  return { snippets: slices.map((s) => s.text).join('\n\n---\n\n'), slices };
+  // v1.4.154 繁体知识片段出口转换（与范文同款治理）
+  return { snippets: toSimplified(slices.map((s) => s.text).join('\n\n---\n\n')), slices };
 }

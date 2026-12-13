@@ -87,7 +87,7 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
           try {
             obj = JSON.parse(t.slice(5).trim());
           } catch { continue; }
-          if (obj.type === 'done') { doneReceived = true; return obj.data; }
+          if (obj.type === 'done') { doneReceived = true; try { reader.cancel(); } catch { /* v1.4.160 done 后关流防半开连接 */ } return obj.data; }
           if (obj.type === 'status' && onStatus) onStatus(obj.message);
           else if (obj.type === 'delta' && onDelta) onDelta(obj.content);
           else if (obj.type === 'progress' && onProgress) onProgress(obj.progress, obj.message);
@@ -104,7 +104,7 @@ export async function streamRequest(url, body, { onStatus, onDelta, onError, onP
       if (tail.startsWith('data:')) {
         try {
           const obj = JSON.parse(tail.slice(5).trim());
-          if (obj.type === 'done') { doneReceived = true; return obj.data; }
+          if (obj.type === 'done') { doneReceived = true; try { reader.cancel(); } catch { /* v1.4.160 done 后关流防半开连接 */ } return obj.data; }
           if (obj.type === 'status' && onStatus) onStatus(obj.message);
           else if (obj.type === 'delta' && onDelta) onDelta(obj.content);
           else if (obj.type === 'progress' && onProgress) onProgress(obj.progress, obj.message);
@@ -145,6 +145,7 @@ export const api = {
 
   // 大纲
   generatePlan: (id, data, handlers) => streamRequest(`/novels/${id}/plan`, data, handlers),
+  getPlanProgress: (id) => http.get(`/novels/${id}/plan/progress`),
   revisePlan: (id, data, handlers) => streamRequest(`/novels/${id}/plan/revise`, data, handlers),
 
   // 方案版本化（Phase 3）
@@ -160,12 +161,17 @@ export const api = {
   listActiveJobs: () => http.get('/jobs/active').then((r) => r.jobs),
   abortJob: (id) => http.post(`/novels/${id}/job/abort`).then((r) => r.job),
 
-  // Manager 总管 AI（Phase 5 / Phase 6）
-  managerChat: (novelId, body) => http.post('/manager/chat', body),
+  // Manager 总管 AI（Phase 5 / Phase 6 / v1.4.152 多任务会话）
+  // v1.4.156：SSE 化（原 http.post 一次性返回，总管啃书/思考全程黑盒）
+  managerChat: (novelId, body, handlers) => streamRequest('/manager/chat', body, { idleTimeout: 300000, ...handlers }),
   managerAuthorize: (callId) => http.post(`/manager/tool/${callId}/authorize`),
   managerReject: (callId) => http.post(`/manager/tool/${callId}/reject`),
-  managerMessages: (novelId) => http.get('/manager/messages', { params: { novel_id: novelId || undefined } }),
-  managerClear: (novelId) => http.delete('/manager/messages', { params: { novel_id: novelId || undefined } }),
+  managerMessages: (novelId, sessionId) => http.get('/manager/messages', { params: { novel_id: novelId || undefined, session_id: sessionId || undefined } }),
+  managerClear: (novelId, sessionId) => http.delete('/manager/messages', { params: { novel_id: novelId || undefined, session_id: sessionId || undefined } }),
+  managerSessions: () => http.get('/manager/sessions').then((r) => r.sessions),
+  managerNewSession: (title) => http.post('/manager/sessions', { title }),
+  managerRenameSession: (id, title) => http.post(`/manager/sessions/${id}/rename`, { title }),
+  managerDeleteSession: (id) => http.delete(`/manager/sessions/${id}`),
 
   // Phase 8：关系节点坐标
   getRelNodes: (id) => http.get(`/novels/${id}/relationship-nodes`).then((r) => r.nodes),
@@ -200,15 +206,10 @@ export const api = {
   polishChapter: (id, idx, handlers) => streamRequest(`/novels/${id}/chapters/${idx}/polish`, {}, { ...handlers, idleTimeout: 300000 }),
   reviseChapter: (id, idx, instructions, handlers) => streamRequest(`/novels/${id}/chapters/${idx}/revise`, { instructions }, { ...handlers, idleTimeout: 300000 }),
 
-  // 导出
-  exportNovel: (id) => http.get(`/novels/${id}/export`, { responseType: 'text' }),
+   // 导出
+   exportNovel: (id) => http.get(`/novels/${id}/export`, { responseType: 'text' }),
 
-  // 对话
-  getChat: (id) => http.get(`/novels/${id}/chat`),
-  clearChat: (id) => http.delete(`/novels/${id}/chat`),
-  sendChat: (id, data, handlers) => streamRequest(`/novels/${id}/chat`, data, handlers),
-
-  // 角色
+   // 角色
   getCharacters: (id) => http.get(`/novels/${id}/characters`),
   createCharacter: (id, data) => http.post(`/novels/${id}/characters`, data),
   updateCharacter: (id, cid, data) => http.put(`/novels/${id}/characters/${cid}`, data),
@@ -314,6 +315,26 @@ export const api = {
   importSkills: (files) => http.post('/skills/import', { files }),
   updateSkill: (id, data) => http.put(`/skills/${id}`, data),
   deleteSkill: (id) => http.delete(`/skills/${id}`),
+  getGlobalSkills: () => http.get('/skills/global'),
+  setGlobalSkills: (ids) => http.put('/skills/global', { ids }),
+
+  // v1.5.0 插件市场
+  listMarketSources: () => http.get('/plugin-market/sources'),
+  addMarketSource: (data) => http.post('/plugin-market/sources', data),
+  updateMarketSource: (id, data) => http.put(`/plugin-market/sources/${id}`, data),
+  removeMarketSource: (id) => http.delete(`/plugin-market/sources/${id}`),
+  refreshMarketSource: (id) => http.post(`/plugin-market/sources/${id}/refresh`),
+  listMarketPlugins: (params) => http.get('/plugin-market/plugins', { params }),
+  listInstalledPlugins: () => http.get('/plugin-market/installed'),
+  marketPluginDetail: (sid, pid) => http.get(`/plugin-market/plugins/${sid}/${encodeURIComponent(pid)}`),
+  installMarketPlugin: (sourceId, pluginId) => http.post('/plugin-market/install', { sourceId, pluginId }),
+  uninstallMarketPlugin: (pluginId) => http.post('/plugin-market/uninstall', { pluginId }),
+
+  // v1.5.0 毒点规则
+  listPoisonRules: () => http.get('/poison-rules'),
+  createPoisonRule: (data) => http.post('/poison-rules', data),
+  updatePoisonRule: (id, data) => http.put(`/poison-rules/${id}`, data),
+  deletePoisonRule: (id) => http.delete(`/poison-rules/${id}`),
 
   // 知识学习库
   importKnowledge: (data, handlers) => streamRequest('/knowledge/import', data, handlers),
@@ -350,6 +371,7 @@ export const api = {
   // 本地大模型
   getLocalModelStatus: () => http.get('/local-model/status'),
   detectOllama: () => http.post('/local-model/detect-ollama', {}),
+  setOllamaUrl: (url) => http.post('/local-model/ollama/url', { url }),
   selectOllamaModel: (model, url) => http.post('/local-model/ollama/select', { model, url }),
   setLocalMode: (mode) => http.post('/local-model/mode', { mode }),
   setHfEndpoint: (endpoint) => http.post('/local-model/hf-endpoint', { endpoint }),

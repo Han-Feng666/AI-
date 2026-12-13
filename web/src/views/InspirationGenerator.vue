@@ -1,13 +1,16 @@
 <script setup>
-import { ref, computed, reactive, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, reactive, onMounted, onBeforeUnmount, onActivated } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import api from '../api';
+import { useManagerStore } from '../stores/manager';
 import { GENRES, HOT_GENRES, filterGenres, PRESET_STYLES, formatIdeaAsConcept } from '../utils/format';
+import { extractChapterTarget } from '../utils/chapterTarget';
 
 defineOptions({ name: 'InspirationGenerator' });
 
 const router = useRouter();
+const manager = useManagerStore();
 
 const genres = ref(['玄幻']);
 const genreSearch = ref('');
@@ -231,6 +234,13 @@ function toggleStyleLib(id) {
   const cur = styleIds.value;
   styleIds.value = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
 }
+// v1.4.150 知识库直通：灵感页勾选的知识库点名注入（仿写对象的写作经验直接进提示词）
+const knowledgeList = ref([]);
+const knowledgeIds = ref([]);
+function toggleKnowledgeLib(id) {
+  const cur = knowledgeIds.value;
+  knowledgeIds.value = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
+}
 
 function regenEnabled() {
   return !generating.value && !!styleLibsLoading === false && (ideas.value.length || selectedId.value);
@@ -244,6 +254,15 @@ async function loadStyleLibrary() {
     styleLibrary.value = [];
   } finally {
     styleLibsLoading.value = false;
+  }
+}
+
+async function loadKnowledgeList() {
+  try {
+    const list = await api.listKnowledge();
+    knowledgeList.value = (Array.isArray(list) ? list : []).filter((k) => k && k.id && k.status === 'learned');
+  } catch {
+    knowledgeList.value = [];
   }
 }
 
@@ -286,6 +305,7 @@ async function generate() {
       channel: channel.value,
       stylePresets: stylePresets.value,
       styleIds: styleIds.value,
+      knowledgeCorpusIds: knowledgeIds.value,
       count: ideaCount.value,
       seed: seedIdea.value.trim(),
       marketList: marketList.value.trim(),
@@ -472,7 +492,9 @@ async function buildNovelFromIdea(idea, concept) {
       idea,
       protagonistName: finalName,
       chapterWordCount: 2000,
-      targetChapters: 20,
+      // v1.4.152（用户实报"每本书固定 20 章"）：从种子原文/创意内容里提取作者定下的
+      // 目标章数（"写两千章的超长篇"），提不到才回落默认 20
+      targetChapters: extractChapterTarget(seed, concept, formatIdeaAsConcept(idea)) || 20,
       stylePresets: stylePresets.value,
       styleIds: styleIds.value
     });
@@ -486,13 +508,37 @@ async function buildNovelFromIdea(idea, concept) {
 
 onMounted(() => {
   loadStyleLibrary();
+  loadKnowledgeList();
   // 断线续跑：进入页面时若存在未完成的那次生成（localStorage 残留 requestId），轮询取回结果
   if (activeRequestId) {
     generating.value = true;
     statusText.value = '正在恢复上次未完成的灵感生成…';
     pollIdeaRun(activeRequestId);
   }
+  consumeManagerInspiration();
 });
+
+// v1.4.151 聊天→生成闭环：总管授权 request_generate_ideas 后，聊天结论（开头结尾/
+// 主角/金手指/主线/硬性约束）作为种子灌入想法框 + 题材勾选对齐 + 自动开始生成。
+// keep-alive 下再次进入页面走 onActivated；种子与题材都在 store 里，授权前页面
+// 未挂载也不丢（粘性待办）
+onActivated(() => { consumeManagerInspiration(); });
+
+function consumeManagerInspiration() {
+  const pending = manager.pendingInspiration;
+  if (!pending || pending.type !== 'ideas') return;
+  manager.pendingInspiration = null;
+  if (generating.value) return; // 正在生成：只清待办，不打断进行中的批次
+  if (Array.isArray(pending.genres) && pending.genres.length) {
+    const known = new Set(GENRES);
+    const gs = pending.genres.filter((g) => known.has(g));
+    if (gs.length) genres.value = gs;
+  }
+  if (pending.seed) seedIdea.value = String(pending.seed);
+  if (!genres.value.length) { ElMessage.warning('请至少选择一个小说题材后再生成'); return; }
+  ElMessage.success('已带入 AI 管家整理好的想法，开始生成灵感…');
+  generate();
+}
 
 onBeforeUnmount(() => {
   if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
@@ -582,6 +628,17 @@ onBeforeUnmount(() => {
               :class="{ active: styleIds.includes(s.id) }"
               @click="toggleStyleLib(s.id)"
             >{{ s.name }}</span>
+          </div>
+        </el-form-item>
+        <el-form-item v-if="knowledgeList.length" label="知识学习库（勾选后优先注入该作品的写作经验）">
+          <div class="style-source">
+            <span
+              v-for="k in knowledgeList"
+              :key="k.id"
+              class="style-tag"
+              :class="{ active: knowledgeIds.includes(k.id) }"
+              @click="toggleKnowledgeLib(k.id)"
+            >{{ k.title }}</span>
           </div>
         </el-form-item>
         <el-form-item label="定制主角与剧情（可选）">

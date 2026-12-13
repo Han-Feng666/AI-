@@ -23,6 +23,13 @@ let PORT = Number(process.env.PORT) || 3001;
 let serverProc = null;
 let mainWindow = null;
 
+// v1.5.10：渲染日志缓冲（批量异步写，防每条 console 同步 IO 卡顿主进程）——
+// 模块级声明供 createWindow 写入与 will-quit 退出刷盘共用
+let renderLog = '';
+let renderLogBytes = 0;
+let renderLogBuf = [];
+let renderLogTimer = null;
+
 // 找一个空闲端口，避免与用户其他程序冲突
 function isPortFree(p) {
   return new Promise((resolve) => {
@@ -76,6 +83,23 @@ function startBackend() {
     } catch (e) {
       logFd = null;
     }
+    // v1.4.160（审查 #13）：会话内日志轮转——原逻辑只在 startBackend 开头轮转一次，
+    // 运行中崩溃自动重启（spawn 复用旧 logFd）后不再轮转，挂机数天日志无限增长。
+    // 每次 spawn 前检查 fd 对应文件大小，超 4MB 重开（截断保留末尾 512KB）
+    const rotateLogIfNeeded = () => {
+      try {
+        if (!logFd) return;
+        const st = fs.fstatSync(logFd);
+        if (st.size <= 4 * 1024 * 1024) return;
+        try { fs.closeSync(logFd); } catch {}
+        const buf = Buffer.alloc(512 * 1024);
+        const rfd = fs.openSync(logFile, 'r');
+        fs.readSync(rfd, buf, 0, buf.length, st.size - buf.length);
+        fs.closeSync(rfd);
+        fs.writeFileSync(logFile, `--- [轮转 ${new Date().toISOString()}] 旧日志已截断，保留末尾 512KB ---\n` + buf.toString('utf8'));
+        logFd = fs.openSync(logFile, 'a');
+      } catch { /* 轮转失败继续用旧 fd */ }
+    };
     let settled = false;
     let restarts = 0;
     const fail = (msg) => {
@@ -85,6 +109,7 @@ function startBackend() {
     };
 
     const spawn = () => {
+      rotateLogIfNeeded();
       serverProc = fork(serverEntry(), [], {
         env: {
           ...process.env,
@@ -122,7 +147,23 @@ function startBackend() {
           try {
             fs.appendFileSync(logFile, `[main] backend exited code=${code}, auto restart ${restarts}/3\n`);
           } catch {}
-          setTimeout(spawn, 500);
+          setTimeout(() => {
+            spawn();
+            // v1.4.160（审查 #13）：重启后健康确认——就绪即清零重启预算
+            // （原实现预算只增不减，数小时前累计的 3 次耗尽后后端永久死亡）
+            const confirm = () => {
+              const req = http.get({ host: '127.0.0.1', port: PORT, path: '/api/health', timeout: 500 }, (res) => {
+                res.resume();
+                if (restarts > 0) {
+                  restarts = 0;
+                  try { fs.appendFileSync(logFile, '[main] backend healthy, restart budget reset\n'); } catch {}
+                }
+              });
+              req.on('error', () => { setTimeout(confirm, 1000); });
+              req.on('timeout', () => { req.destroy(); });
+            };
+            setTimeout(confirm, 1000);
+          }, 500);
           // 通知渲染进程：接口暂不可用，马上自动恢复
           try {
             mainWindow && mainWindow.webContents.send('backend-restarting', { attempt: restarts });
@@ -186,9 +227,21 @@ function createWindow() {
   }
 
   // 渲染诊断：页面加载失败时给出明确提示（避免静默白屏）
-  const renderLog = path.join(app.getPath('userData'), 'render.log');
-  // 渲染日志轮转：超过 2MB 截断只保留末尾 200KB（console-message 每条同步 IO，不能无限增长）
-  let renderLogBytes = 0;
+  // v1.5.10（用户实报"软件卡顿"）：render.log 此前对渲染进程每条 console 都
+  // fs.appendFileSync 同步写盘——同步 IO 阻塞 Electron 主进程事件循环，渲染层
+  // 任何库警告/流式日志都会让整个窗口（含页面加载/菜单/事件响应）周期性卡顿。
+  // 改为内存缓冲 + 定时异步批量写（appendFile 回调式），轮转阈值逻辑保留
+  renderLog = path.join(app.getPath('userData'), 'render.log');
+  renderLogBytes = 0;
+  renderLogBuf = [];
+  renderLogTimer = null;
+  const flushRenderLog = () => {
+    renderLogTimer = null;
+    if (!renderLogBuf.length) return;
+    const lines = renderLogBuf.join('');
+    renderLogBuf = [];
+    fs.appendFile(renderLog, lines, () => { /* 异步写失败静默：诊断日志不阻塞应用 */ });
+  };
   try {
     const st = fs.statSync(renderLog);
     renderLogBytes = st.size;
@@ -202,7 +255,9 @@ function createWindow() {
     try {
       const line = `[${event.level}] ${event.message} (${event.sourceId}:${event.lineNumber})\n`;
       renderLogBytes += Buffer.byteLength(line);
-      fs.appendFileSync(renderLog, line);
+      renderLogBuf.push(line);
+      // 200ms 批量异步落盘：不逐条同步写，也不无限积压
+      if (!renderLogTimer) renderLogTimer = setTimeout(flushRenderLog, 200);
       // 内存计数超阈值即截断，避免每次写日志都 stat 文件
       if (renderLogBytes > 2 * 1024 * 1024) {
         const tail = fs.readFileSync(renderLog).slice(-200 * 1024).toString('utf8');
@@ -214,14 +269,8 @@ function createWindow() {
   mainWindow.webContents.on('render-process-gone', (e, details) => {
     dialog.showErrorBox('页面进程异常', `渲染进程已退出（原因：${details.reason}）。\n\n请把日志文件发我排查：\n${renderLog}`);
   });
-  mainWindow.webContents.on('did-finish-load', () => {
-    setTimeout(async () => {
-      try {
-        const img = await mainWindow.webContents.capturePage();
-        fs.writeFileSync(path.join(app.getPath('userData'), 'screen.png'), img.toPNG());
-      } catch {}
-    }, 3000);
-  });
+  // v1.5.10：did-finish-load 3 秒后 capturePage 全屏截图写 PNG 的诊断遗留已移除——
+  // 每次页面加载都同步编码整屏 PNG 并写盘，是启动/切换卡顿源之一
   mainWindow.webContents.on('did-fail-load', (e, code, desc, validatedURL) => {
     if (code === -3) return; // ERR_ABORTED：导航被新请求替代，属正常
     const page = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>加载失败</title></head>
@@ -269,4 +318,6 @@ app.on('will-quit', () => {
     serverProc.kill();
     serverProc = null;
   }
+  // v1.5.10：退出前把渲染日志缓冲同步刷盘（批量写改异步后防丢最后一批）
+  try { if (renderLogBuf && renderLogBuf.length) fs.appendFileSync(renderLog, renderLogBuf.join('')); } catch {}
 });

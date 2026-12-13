@@ -70,11 +70,16 @@ test('v121: 确定性预扫正则定义且行为正确', () => {
 });
 
 test('v121: 预扫在 LLM 评审之前且不受 0.6 预算跳过限制', () => {
-  const m = routesSrc.match(/const reviewAndRewrite = async \(list\) => \{[\s\S]*?if \(elapsedMs\(\) > IDEAS_TIME_BUDGET_MS\) return list;[\s\S]*?const weakIdx = \[\];[\s\S]*?预扫一：牺牲型代价金手指/);
-  assert.ok(m, '预扫应在评审函数开头、整体预算检查之后执行');
+  // v1.4.145：确定性预扫抽成 deterministicWeakScan（供重写产物复核复用），
+  // reviewAndRewrite 先跑确定性扫描再进 LLM 评审，重写产物必须复核一轮
+  const m = routesSrc.match(/const deterministicWeakScan = \(list\) => \{[\s\S]*?预扫一：牺牲型代价金手指/);
+  assert.ok(m, '确定性预扫应在独立函数中、先于 LLM 评审执行');
+  const r = routesSrc.match(/const reviewAndRewrite = async \(list, depth = 0\) => \{[\s\S]*?deterministicWeakScan\(list\)[\s\S]*?预扫二：LLM 评审兜底/);
+  assert.ok(r, '评审函数应先跑确定性预扫再做 LLM 评审');
   assert.ok(routesSrc.includes('seedAllowsCost'), '用户灵感要求代价时应放行');
   assert.ok(routesSrc.includes('if (elapsedMs() <= IDEAS_TIME_BUDGET_MS * 0.6) {'), 'LLM 评审应受 0.6 预算闸（预扫不受）');
   assert.ok(routesSrc.includes('预扫二：LLM 评审兜底'), '评审降级为兜底');
+  assert.ok(routesSrc.includes('return reviewAndRewrite(merged, depth + 1)'), '重写产物须复核（确定性扫描再跑一轮）');
 });
 
 test('v121: 评审 payload 包含 golden_finger 字段', () => {

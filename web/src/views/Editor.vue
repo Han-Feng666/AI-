@@ -9,7 +9,6 @@ import { useSettingsStore } from '../stores/settings';
 import NavBar from '../components/NavBar.vue';
 import ChapterList from '../components/ChapterList.vue';
 import ChapterArea from '../components/ChapterArea.vue';
-import ChatPanel from '../components/ChatPanel.vue';
 import ThinkingPanel from '../components/ThinkingPanel.vue';
 import SetupPanel from '../components/SetupPanel.vue';
 import CharacterPanel from '../components/CharacterPanel.vue';
@@ -30,7 +29,6 @@ const route = useRoute();
 const router = useRouter();
 const store = useEditorStore();
 const settings = useSettingsStore();
-const chatCollapsed = ref(false);
 const thinkCollapsed = ref(false);
 const leftCollapsed = ref(false);
 // v1.4.114：全局搜索弹窗（Ctrl+Shift+F 或章节列表按钮触发）。
@@ -540,13 +538,6 @@ async function deleteNovel() {
             <el-icon><DArrowRight v-if="!thinkCollapsed" /><DArrowLeft v-else /></el-icon>
           </button>
           <ThinkingPanel v-if="!thinkCollapsed" />
-        </aside>
-
-        <aside class="right-col" :class="{ collapsed: chatCollapsed }">
-          <button class="collapse-btn right" @click="chatCollapsed = !chatCollapsed">
-            <el-icon><DArrowRight v-if="!chatCollapsed" /><DArrowLeft v-else /></el-icon>
-          </button>
-          <ChatPanel v-if="!chatCollapsed" />
         </aside>
       </div>
 

@@ -102,9 +102,12 @@ function main() {
   let version = readPkgVer(DESKTOP_PKG);
   if (doBump) {
     version = bumpPatch(version);
+    // v1.4.160（审查 #21）：三处 package.json 必须同步——web 缺 bump 会造成
+    // 三端版本漂移，补丁工具与测试断言依赖三处一致
     writePkgVer(DESKTOP_PKG, version);
     writePkgVer(SERVER_PKG, version);
-    console.log(`[1/4] 版本递增: ${readPkgVer(DESKTOP_PKG)} → ${version}`);
+    writePkgVer(path.join(ROOT, 'web', 'package.json'), version);
+    console.log(`[1/4] 版本递增: → ${version}（desktop/server/web 三处已同步）`);
   } else {
     console.log(`[1/4] 当前版本: ${version}（未递增，加 --bump 递增）`);
   }

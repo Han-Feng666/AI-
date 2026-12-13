@@ -1,6 +1,6 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { ElMessage, ElMessageBox, ElNotification } from 'element-plus';
 import { useRouter } from 'vue-router';
 import { useEditorStore } from '../stores/editor';
 import api from '../api';
@@ -43,7 +43,12 @@ watch(
   },
   { immediate: true }
 );
-onUnmounted(() => { if (_planPreviewTimer) { clearTimeout(_planPreviewTimer); _planPreviewTimer = null; } });
+onUnmounted(() => {
+  if (_planPreviewTimer) { clearTimeout(_planPreviewTimer); _planPreviewTimer = null; }
+  // v1.4.160（审查 #12 跨书污染路径二）：saveTimer 未清理——卸载后防抖回调仍会拿
+  // 旧表单值 PUT 进已切换的新书
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+});
 
 // diff 计算：逐字段比 current novel 和 pending snapshot
 const diffs = computed(() => {
@@ -305,7 +310,32 @@ function goKnowledge() {
 onMounted(() => {
   store.loadStyles();
   loadKnowledgeList();
+  // v1.4.151 聊天→生成闭环：总管授权建书后自动开始方案生成（作者在聊天里同意过一次，
+  // 这里直接开跑不再二次确认）。等 novel→表单同步 watcher 先跑一轮（nextTick），
+  // startPlan 内部开跑前还会强制保存草稿，双保险拿到刚建书的全部字段
+  if (store.autoPlanPending) {
+    store.autoPlanPending = false;
+    nextTick(() => { startPlan(); });
+  }
 });
+
+// v1.4.152（用户实报"点了确认没生成"第二根因）：总管建书时若用户已停留在 setup 工作区，
+// SetupPanel 不会重新 mount（onMounted 不再跑）——autoPlanPending 只能靠 onMounted 消费，
+// 标记永远挂着。加 watch 兜底：组件已挂载时标记置位同样触发开跑。
+// 同时监听 workspace：ChatPanel 置位时用户可能停在别的标签（此时条件不满足不消费），
+// 随后 setWorkspace('setup') 才满足——单监听 pending 会错过这个时机
+// v1.4.160（审查 #11）：busy/planGenerating 时不消费标记（静默消费后 startPlan 会
+// 因 busy 直接 return，粘性待办被吞、方案永不生成）——保持挂起，busy 解除后本
+// watch 再次触发（busy 加入监听数组）
+watch(
+  [() => store.autoPlanPending, () => store.workspace, () => store.busy, planGenerating],
+  ([pending, ws, busy, generating]) => {
+    if (!pending || ws !== 'setup') return;
+    if (busy || generating) return;
+    store.autoPlanPending = false;
+    nextTick(() => { startPlan(); });
+  }
+);
 
 async function loadKnowledgeList() {
   try {
@@ -318,8 +348,11 @@ async function loadKnowledgeList() {
 let nameDirty = false;
 watch(
   () => store.novel,
-  (n) => {
+  (n, oldN) => {
     if (!n) return;
+    // v1.4.160（审查 #1 跨书污染）：切书时重置 nameDirty——旧书的 dirty 保护不适用新书，
+    // 否则新书的表单名永不同步、autosave 把旧书主角名写进新书
+    if (oldN && String(oldN.id) !== String(n.id)) nameDirty = false;
     syncing = true;
     planForm.value.concept = n.concept || '';
     planForm.value.genre = n.genre ? splitGenres(n.genre) : ['玄幻'];
@@ -338,9 +371,20 @@ watch(
   { immediate: true }
 );
 
-// 用户手动输入名字时标记 dirty，防止 watch 覆盖
-watch(() => planForm.value.protagonistName, () => { if (planForm.value.protagonistName) nameDirty = true; });
-watch(() => planForm.value.heroineName, () => { if (planForm.value.heroineName) nameDirty = true; });
+// 用户手动输入名字时标记 dirty，防止 watch 覆盖。
+// v1.4.160（审查 #1 跨书污染）：程序化同步（novel watcher 写入表单）也走这两个
+// watcher——值与 novel 字段一致时是程序化同步，不算用户输入；仅当值偏离 novel
+// 当前值才算真正的手动编辑
+watch(() => planForm.value.protagonistName, (v) => {
+  if (!v) return;
+  if (String(v) === String(store.novel?.protagonist_name || '')) return;
+  nameDirty = true;
+});
+watch(() => planForm.value.heroineName, (v) => {
+  if (!v) return;
+  if (String(v) === String(store.novel?.heroine_name || '')) return;
+  nameDirty = true;
+});
 
 // 草稿自动保存：任一字段变化且与已保存值不同就写回后端
 // v1.4.115 修复"知识库勾选点生成方案后被自动取消"：watch 数组此前漏掉 knowledgeIds 与 lengthClass，
@@ -406,24 +450,62 @@ async function startPlan() {
     ? refSearchResults.value.map((r) => `《${r.title}》：${r.snippet || ''}`).join('\n')
     : '';
   planGenerating.value = true;
+  // v1.4.150 断点续跑：上次生成中断且进度仍在（200+ 章长任务 20-50 分钟，
+  // 中断全部白跑的根因修复）——先问用户"继续 or 重来"，再带 resume 标志生成
+  let resumeFlag = false;
+  try {
+    const prog = await api.getPlanProgress(store.novelId);
+    if (prog && prog.planned && prog.target && prog.planned < prog.target) {
+      // v1.4.152：作者已改目标章数（与上次中断时的目标不一致）时，"从中断处继续"
+      // 在后端也走不了 resume（进度按旧目标存档）——弹窗直接告知按新章数从头生成，防误选
+      const newTarget = Number(planForm.value.targetChapters) || 20;
+      if (Number(prog.target) !== newTarget) {
+        ElMessage.info(`目标章数已从 ${prog.target} 改为 ${newTarget}，将按新章数从头生成完整方案`);
+      } else {
+        try {
+          await ElMessageBox.confirm(
+            `上次方案生成到 ${prog.planned}/${prog.target} 章（${Math.round((prog.planned / prog.target) * 100)}%）中断了。选择"继续"将从中断的那一批接着往下生成；选择"重新生成"则丢弃进度、从头再来。`,
+            '继续上次的方案生成？',
+            { type: 'info', confirmButtonText: '从中断处继续', cancelButtonText: '放弃进度，重新生成' }
+          );
+          resumeFlag = true;
+        } catch { resumeFlag = false; }
+      }
+    }
+  } catch { /* 进度查询失败不阻塞正常生成 */ }
   try {
     await store.saveStyles(styleIds.value);
-    // 知识库勾选与篇幅档在生成前强制落库：方案生成的知识库注入读的是数据库里的 knowledge_corpus_ids，
-    // 若只靠自动保存（600ms 防抖）可能还没写完就开跑，首版方案拿不到勾选的知识库
-    await store.saveNovelSettings({ knowledge_corpus_ids: knowledgeIds.value, length_class: lengthClass.value });
+    // 知识库勾选、篇幅档与目标章数在生成前强制落库：方案生成的知识库注入读的是数据库里的
+    // knowledge_corpus_ids，若只靠自动保存（600ms 防抖）可能还没写完就开跑；target_chapters
+    // 一并强制保存（v1.4.152 用户实报"改了章数重新生成只出一小截"——防表单值与库值分裂，
+    // 断点续跑/进度记录读的都是库里的目标章数）
+    await store.saveNovelSettings({ knowledge_corpus_ids: knowledgeIds.value, length_class: lengthClass.value, target_chapters: Number(planForm.value.targetChapters) || 20 });
     const data = await store.generatePlan({
       ...planForm.value,
       genre: planForm.value.genre.join(','),
       stylePresets: stylePresets.value,
       lengthClass: lengthClass.value,
       referenceNotes,
+      resume: resumeFlag,
       existingChapters: existingContent ? [{ index: 1, content: existingContent }] : []
     });
     if (!data) return;
     planDialog.value = true;
-    ElMessage.success('创作方案已生成，可以查看方案或提出修改意见');
+    // v1.4.152：占位章强提示——数量对了但概要是降级占位时必须说清（用户实报"以为没生成"）
+    const ph = Number(data.placeholderCount) || 0;
+    if (ph > 0) {
+      ElNotification({
+        title: '创作方案已生成（含占位章）',
+        message: `本次共 ${Number(data.totalChapters) || planForm.value.targetChapters} 章，其中 ${ph} 章概要为自动占位（该批次 AI 生成失败降级）。占位章不影响大纲结构，但建议用「修改方案」让 AI 重新规划这些章节的剧情概要。`,
+        type: 'warning', duration: 10000
+      });
+    } else {
+      ElMessage.success('创作方案已生成，可以查看方案或提出修改意见');
+    }
   } catch (e) {
-    ElMessage.error(e.message);
+    // v1.4.150：方案生成失败改用持续 8 秒的通知框（用户实报：失败提示 3 秒消失，
+    // 长任务 20 分钟后回来只看到按钮复位，以为"无声停止"）——失败原因必须停留够久
+    ElNotification({ title: '方案生成失败', message: String(e.message || '未知错误'), type: 'error', duration: 8000 });
   } finally {
     planGenerating.value = false;
   }

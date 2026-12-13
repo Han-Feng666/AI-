@@ -4,14 +4,16 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { useEditorStore } from '../stores/editor';
 import { useManagerStore } from '../stores/manager';
 import { useSettingsStore } from '../stores/settings';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import api from '../api';
 import workspaceEventBus from '../utils/workspaceEventBus';
+import { extractChapterTarget } from '../utils/chapterTarget';
 
 const editor = useEditorStore();
 const manager = useManagerStore();
 const settings = useSettingsStore();
 const route = useRoute();
+const router = useRouter();
 const input = ref('');
 const listEl = ref(null);
 
@@ -36,6 +38,10 @@ function novelLabel(id) {
 
 const ready = computed(() => settings.isConfigured);
 const novelId = computed(() => Number(editor.novelId) || Number(route.params.id) || null);
+const currentSessionTitle = computed(() => {
+  const s = manager.sessions.find((x) => x.id === manager.sessionId);
+  return s ? s.title : '默认任务';
+});
 const expandedTools = ref(new Set());
 
 function isToolExpanded(idx) { return expandedTools.value.has(idx); }
@@ -67,13 +73,29 @@ async function scrollBottom() {
   if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
 }
 
-watch(novelId, (id) => { if (id != null) manager.load(id); refreshNovelTitles(); }, { immediate: true });
+// v1.4.160（审查 #9）：流式滚动节流——每 delta 触发 scrollBottom（读 scrollHeight
+// 强制同步布局），长回复 O(n²) 卡顿。100ms 合并一次
+let _scrollTimer = null;
+function scrollBottomThrottled() {
+  if (_scrollTimer) return;
+  _scrollTimer = setTimeout(() => {
+    _scrollTimer = null;
+    scrollBottom();
+  }, 100);
+}
+
+// v1.4.151 全局总管：没进书时（编辑页外/新书架）聊天走全局流（novel_id=null，
+// 后端 manager_messages 查询 novel_id IS NULL）——先聊想法再生成灵感/方案的闭环
+// 第一步不依赖已有书籍
+watch(novelId, (id) => { manager.load(id ?? null); refreshNovelTitles(); }, { immediate: true });
+// v1.4.160（审查 #17）：切书/切会话清空工具展开状态（数组下标复用导致展开错位）
+watch(novelId, () => { expandedTools.value = new Set(); });
 watch(
   () => manager.messages.length + ':' + (manager.replyStream.length || 0) + ':' + manager.pendingToolCalls.length,
-  () => { scrollBottom(); }
+  () => { scrollBottomThrottled(); }
 );
 
-onMounted(() => { scrollBottom(); refreshNovelTitles(); });
+onMounted(() => { scrollBottom(); refreshNovelTitles(); manager.loadSessions(); });
 
 // Phase 10：监听联动总线——Manager 工具授权完成后刷新 editor 对应 novel
 const unsub = workspaceEventBus.on('novel:outlineUpdated', ({ novelId }) => {
@@ -167,7 +189,63 @@ const unsubReviseChapter = workspaceEventBus.on('novel:reviseChapterRequested', 
     ElMessage.error('修改失败：' + (e.message || ''));
   }
 });
-onBeforeUnmount(() => { unsub?.(); unsubChar?.(); unsubRevise?.(); unsubGen?.(); unsubReviseChapter?.(); });
+onBeforeUnmount(() => { unsub?.(); unsubChar?.(); unsubRevise?.(); unsubGen?.(); unsubReviseChapter?.(); unsubIdeas?.(); unsubPlan?.(); });
+
+// v1.4.151 聊天→生成闭环：授权 request_generate_ideas / request_generate_plan 后，
+// 跳转灵感页自动生成 / 建书后自动生成方案——总管询问、作者授权、生成落地一条线
+const unsubIdeas = workspaceEventBus.on('inspiration:ideasRequested', async ({ seed, genres }) => {
+  try {
+    await ElMessageBox.confirm(
+      'AI 管家已把聊天中完善好的想法整理完毕，是否前往灵感生成页开始生成一批灵感想法？',
+      '生成灵感想法',
+      { confirmButtonText: '前往生成', cancelButtonText: '取消', type: 'info' }
+    );
+  } catch { return; }
+  await router.push('/ideas');
+});
+const unsubPlan = workspaceEventBus.on('inspiration:planRequested', async ({ seed, title, genres, targetChapters }) => {
+  // v1.4.152（用户实报"灵感想法框是空的"）：总管工具调用（尤其 XML 模式）解析长 seed
+  // 失败时 args 里 seed 会缺失——空 seed 建书会得到灵感框为空的书，方案层拿不到任何
+  // 聊天结论。空 seed 直接拦下，引导回聊天让总管重新整理，不建空书
+  const seedText = String(seed || '').trim();
+  if (!seedText) {
+    ElMessage.error('总管未能整理出完整的想法（种子为空），请回到聊天让总管重新整理一遍再生成');
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `AI 管家准备创建《${title || '新书'}》并按聊天中完善好的想法生成创作方案，是否执行？`,
+      '生成创作方案',
+      { confirmButtonText: '创建并生成方案', cancelButtonText: '取消', type: 'info' }
+    );
+  } catch { return; }
+  try {
+    const genreList = Array.isArray(genres) && genres.length ? genres : [];
+    const novel = await api.createNovel({
+      title: String(title || '').trim() || '未命名作品',
+      genre: genreList[0] || '玄幻',
+      checkedGenres: genreList,
+      // 种子全文进 concept：方案层的约束注入（buildConceptFidelityRule）能看到聊天结论
+      concept: seedText,
+      chapterWordCount: 2000,
+      // v1.4.152（用户实报"聊一两千章固定成20章"）：章数从聊天结论来——
+      // 总管工具 target_chapters（作者聊定的目标章节数），不再硬编码 20；
+      // 总管没传时从种子原文里提取（"写两千章"），仍提不到才回落 20
+      targetChapters: Math.max(1, Math.min(2000, Number(targetChapters) || extractChapterTarget(seed) || 20))
+    });
+    // v1.4.152（用户实报"总管生成不了方案"）：全局抽屉场景下用户可能在书架/灵感页等
+    // 非编辑路由——switchTo 只改 store 状态不跳路由，编辑页 SetupPanel 不挂载，
+    // autoPlanPending 永远无人消费，整条链静默断掉。必须显式跳到编辑路由
+    editor.autoPlanPending = true;
+    await editor.switchTo(novel.id);
+    await router.push(`/novel/${novel.id}`);
+    editor.setWorkspace('setup');
+    ElMessage.success(`已创建《${novel.title || title}》，正在自动生成创作方案…`);
+  } catch (e) {
+    editor.autoPlanPending = false;
+    ElMessage.error('创建失败：' + (e.message || ''));
+  }
+});
 
 function send(text) {
   if (!ready.value) {
@@ -189,7 +267,7 @@ function send(text) {
 
 async function clear() {
   try {
-    await ElMessageBox.confirm('清空后丢失全部总管对话历史，确定吗？', '清空对话', { type: 'warning' });
+    await ElMessageBox.confirm('清空后丢失当前任务的全部对话历史，确定吗？', '清空对话', { type: 'warning' });
   } catch { return; }
   try {
     await manager.clear(novelId.value);
@@ -200,6 +278,47 @@ async function clear() {
   }
 }
 
+// v1.4.152 多任务会话：新任务开全新语境（历史互不污染），可切回其它任务继续聊
+async function newTask() {
+  if (manager.busy) { ElMessage.warning('总管正在处理中，请稍候'); return; }
+  try {
+    await manager.newSession();
+    ElMessage.success('已开启新任务');
+  } catch (e) {
+    ElMessage.error(e.message || '新建任务失败');
+  }
+}
+
+async function switchTask(id) {
+  if (manager.busy) { ElMessage.warning('总管正在处理中，请稍候'); return; }
+  try {
+    await manager.switchSession(id);
+    // v1.4.160（审查 #17）：切会话清工具展开状态（数组下标 key 复用导致展开错位）
+    expandedTools.value = new Set();
+  } catch (e) {
+    ElMessage.error(e.message || '切换失败');
+  }
+}
+
+async function renameTask(s) {
+  try {
+    const { value } = await ElMessageBox.prompt('任务名称', '重命名任务', { inputValue: s.title });
+    await manager.renameSession(s.id, value);
+  } catch { /* ignore cancel */ }
+}
+
+async function deleteTask(s) {
+  try {
+    await ElMessageBox.confirm(`删除任务「${s.title}」及其全部对话历史？`, '删除任务', { type: 'warning' });
+  } catch { return; }
+  try {
+    await manager.deleteSession(s.id);
+    ElMessage.success('已删除');
+  } catch (e) {
+    ElMessage.error(e.message || '删除失败');
+  }
+}
+
 function toolDescription(name, args) {
   const a = args || {};
   const map = {
@@ -207,10 +326,14 @@ function toolDescription(name, args) {
     list_shared_characters: '列出共享角色池',
     introduce_shared_character: `把共享角色 ${a.shared_id || ''} 引入 ${novelLabel(a.novel_id)}`,
     update_outline: `修改 ${novelLabel(a.novel_id)} 剧情大纲：${(a.new_outline || '').slice(0, 24)}…`,
+    update_concept: `更新 ${novelLabel(a.novel_id)} 灵感想法：${(a.new_concept || '').slice(0, 24)}…`,
     update_character: `修改 ${novelLabel(a.novel_id)} 角色「${a.name || ''}」`,
     request_revise: `让 ${novelLabel(a.novel_id)} AI 按"${(a.feedback || '').slice(0, 30)}…"修订方案`,
     request_generate_chapter: `让 ${novelLabel(a.novel_id)} 生成下一章`,
     request_revise_chapter: `让 ${novelLabel(a.novel_id)} 修改第 ${a.chapter_index} 章：${(a.instructions || '').slice(0, 30)}…`,
+    request_generate_ideas: `用聊天完善好的想法生成一批灵感`,
+    request_generate_plan: `创建《${a.title || '新书'}》并生成创作方案`,
+    update_target_chapters: `把 ${novelLabel(a.novel_id)} 的目标章数改为 ${a.target_chapters} 章`,
     list_chapters: `查看 ${novelLabel(a.novel_id)} 的章节目录`,
     read_chapter: `阅读 ${novelLabel(a.novel_id)} 第 ${a.chapter_index} 章正文`,
     web_search: `联网搜索：${a.query || ''}`
@@ -219,7 +342,13 @@ function toolDescription(name, args) {
 }
 
 async function authorize(callId) {
-  try { await manager.authorize(callId); ElMessage.success('已授权执行'); }
+  try {
+    const r = await manager.authorize(callId);
+    // v1.5.3：执行失败（executor 返回 error，如删除验证拒绝）不再弹"已授权执行"
+    // ——此前 HTTP 200+成功提示但设定实际没改，完全静默失败
+    if (r && r.ok === false) ElMessage.error(r.error || '执行失败，详情见对话消息');
+    else ElMessage.success('已授权执行');
+  }
   catch (e) { ElMessage.error(e.message); }
 }
 
@@ -254,6 +383,31 @@ function onKeydown(e) {
       </el-button>
     </div>
 
+    <div class="chat-sessions">
+      <el-button size="small" type="primary" plain class="new-task-btn" @click="newTask">
+        <el-icon><Plus /></el-icon>&nbsp;新任务
+      </el-button>
+      <el-dropdown trigger="click" @command="switchTask">
+        <span class="session-current">
+          {{ currentSessionTitle }}<el class="session-arrow"><el-icon><ArrowDown /></el-icon></el>
+        </span>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item v-for="s in manager.sessions" :key="s.id" :command="s.id"
+              :class="{ 'session-active': s.id === manager.sessionId }">
+              <div class="session-item">
+                <span class="session-item-title">{{ s.title }}<em v-if="s.id === manager.sessionId">（当前）</em></span>
+                <span class="session-item-ops">
+                  <el-icon class="op-icon" @click.stop="renameTask(s)"><Edit /></el-icon>
+                  <el-icon v-if="s.id !== 'default'" class="op-icon danger" @click.stop="deleteTask(s)"><Delete /></el-icon>
+                </span>
+              </div>
+            </el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
+    </div>
+
     <div ref="listEl" class="chat-list">
       <template v-for="(m, i) in manager.messages" :key="i">
         <div v-if="m.role === 'user'" class="msg user">
@@ -276,15 +430,23 @@ function onKeydown(e) {
         <div class="ai-avatar"><el-icon :size="13"><MagicStick /></el-icon></div>
         <div class="bubble ai-bubble">
           <div class="manager-progress">
-            <el-progress 
-              :percentage="manager.progress" 
-              :stroke-width="6" 
+            <el-progress
+              :percentage="manager.progress"
+              :stroke-width="6"
               :show-text="false"
               class="progress-bar"
             />
             <span class="progress-text">{{ manager.statusText || '正在处理...' }}</span>
             <span v-if="manager.currentTool" class="progress-tool">正在执行: {{ manager.currentTool }}</span>
           </div>
+        </div>
+      </div>
+      <!-- v1.4.156：r2 回复流式渲染——逐字蹦字+打字光标，长回复不再死等 -->
+      <div v-else-if="manager.busy && manager.replyStream" class="msg ai">
+        <div class="ai-avatar"><el-icon :size="13"><MagicStick /></el-icon></div>
+        <div class="bubble ai-bubble">
+          <div class="stream-text">{{ manager.replyStream }}<span class="stream-cursor">▊</span></div>
+          <div class="stream-status">{{ manager.statusText || '正在回复…' }}</div>
         </div>
       </div>
 
@@ -298,7 +460,7 @@ function onKeydown(e) {
             <code v-for="(v, k) in tc.args" :key="k">{{ k }}: {{ String(v).slice(0, 40) }}</code>
           </div>
           <div class="pending-actions">
-            <el-button size="small" type="primary" @click="authorize(tc.id)">授权执行</el-button>
+            <el-button size="small" type="primary" :loading="manager.authBusy" @click="authorize(tc.id)">授权执行</el-button>
             <el-button size="small" @click="reject(tc.id)">拒绝</el-button>
           </div>
         </div>
@@ -364,6 +526,55 @@ function onKeydown(e) {
   padding: 12px 16px;
   border-bottom: 1px solid #eef0f6;
 }
+.chat-sessions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #eef0f6;
+  background: #fafbfd;
+}
+.new-task-btn {
+  flex-shrink: 0;
+}
+.session-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 220px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  color: #5a5f72;
+  cursor: pointer;
+  outline: none;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid #e4e7f0;
+  background: #fff;
+}
+.session-current:hover { color: #3b82f6; border-color: #c5dbff; }
+.session-arrow { display: inline-flex; align-items: center; }
+.session-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 180px;
+  max-width: 260px;
+}
+.session-item-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.session-item-title em { font-style: normal; color: #3b82f6; font-size: 12px; }
+.session-item-ops { display: inline-flex; gap: 8px; flex-shrink: 0; }
+.op-icon { color: #9aa0b4; cursor: pointer; }
+.op-icon:hover { color: #3b82f6; }
+.op-icon.danger:hover { color: #f56c6c; }
+.session-active { background: #f0f6ff; }
 .chat-title { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; color: #1e1b4b; }
 .chat-sub { font-size: 11px; color: #9ca3af; font-weight: 400; margin-left: 4px; }
 .chat-list {
@@ -439,6 +650,20 @@ function onKeydown(e) {
 .progress-bar { width: 100%; }
 .progress-text { font-size: 13px; color: #6b7280; }
 .progress-tool { font-size: 12.5px; color: #9ca3af; font-style: italic; }
+/* v1.4.156 流式回复气泡 */
+.stream-text {
+  font-size: 14px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.stream-cursor {
+  animation: stream-blink 0.9s step-start infinite;
+  color: #8b5cf6;
+  font-weight: bold;
+}
+@keyframes stream-blink { 50% { opacity: 0; } }
+.stream-status { font-size: 12.5px; color: #9ca3af; margin-top: 6px; }
 .pending-card {
   margin: 10px 0;
 }

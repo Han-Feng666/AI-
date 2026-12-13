@@ -2,11 +2,15 @@
 import { ref, onMounted } from 'vue';
 import { useRoute } from 'vue-router';
 import { useSettingsStore } from './stores/settings';
+import ChatPanel from './components/ChatPanel.vue';
 
 const route = useRoute();
 const settings = useSettingsStore();
 
 const isDark = ref(false);
+// v1.4.151 全局总管：聊天从编辑页右栏迁出为全局抽屉——书架/灵感页/设置页都能直接
+// 和总管聊（先聊想法完善、再生成灵感/方案的闭环第一步不再依赖已有书籍）
+const managerOpen = ref(false);
 
 function applyDark(dark) {
   isDark.value = dark;
@@ -56,8 +60,20 @@ onMounted(() => {
             <el-icon><Lightning /></el-icon>
             <span>技能库</span>
           </el-menu-item>
+          <el-menu-item index="/market">
+            <el-icon><Goods /></el-icon>
+            <span>插件市场</span>
+          </el-menu-item>
+          <el-menu-item index="/poison-rules">
+            <el-icon><CircleCloseFilled /></el-icon>
+            <span>毒点规则</span>
+          </el-menu-item>
         </el-menu>
         <div class="sidebar-footer">
+          <el-button class="manager-btn" @click="managerOpen = true">
+            <el-icon><ChatDotRound /></el-icon>
+            <span>AI 总管</span>
+          </el-button>
           <el-button link class="theme-toggle" @click="toggleTheme">
             <el-icon><Moon v-if="!isDark" /><Sunny v-else /></el-icon>
             <span>{{ isDark ? '浅色模式' : '深色模式' }}</span>
@@ -74,6 +90,11 @@ onMounted(() => {
           </keep-alive>
         </router-view>
       </main>
+
+      <!-- v1.4.151 全局总管抽屉：所有页面可聊（没书时走全局消息流，进书后带书上下文） -->
+      <el-drawer v-model="managerOpen" title="AI 总管" direction="rtl" size="440px" :with-header="false" :z-index="2000" class="manager-drawer">
+        <ChatPanel />
+      </el-drawer>
     </div>
   </el-config-provider>
 </template>
@@ -123,6 +144,31 @@ onMounted(() => {
   flex-direction: column;
   gap: 10px;
   align-items: flex-start;
+}
+.manager-btn {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  background: rgba(255,255,255,0.12);
+  border: 1px solid rgba(255,255,255,0.18);
+  color: #e0e7ff;
+  border-radius: 8px;
+  height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+.manager-btn:hover {
+  background: rgba(255,255,255,0.2);
+  color: #fff;
+}
+:global(.manager-drawer .el-drawer__body) {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+:global(.manager-drawer .chat-panel) {
+  flex: 1;
+  min-height: 0;
 }
 .theme-toggle {
   color: #c7d2fe;

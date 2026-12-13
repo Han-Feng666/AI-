@@ -55,7 +55,10 @@ test('v1.4.142 世界观舞台形态轴', () => {
 test('v1.4.142 金手指成长线与钩子爽点要求', () => {
   assert.ok(routesSrc.includes('金手指必须自带可反复使用的成长线（收集什么/升级什么/解锁什么'), 'axisBlock 须有成长线要求');
   assert.ok(routesSrc.includes('无升级路径的"死能力"不算完整金手指'), '须排除死能力');
-  assert.ok(routesSrc.includes('每条创意的 hook 里要能看见一个具体的预期爽点/反转点'), 'axisBlock 须有爽点可见性要求');
+  // v1.4.149：爽点要求从"预期可见"升级为"当场兑现 + 主角获胜"（用户实报
+  // 三条 hook 全是被动挨打零爽点：被反咬/被催债/被烧棚子）
+  assert.ok(routesSrc.includes('每条创意的 hook 里要能看见一个"当场兑现"的爽点时刻'), 'axisBlock 须有爽点当场兑现要求');
+  assert.ok(routesSrc.includes('主角必须是主动出手方与获胜方'), '爽点兑现必须主角获胜');
   const hookM = promptsSrc.match(/- hook_power 看点强度：[^\n]+/);
   assert.ok(hookM, 'hook_power 维存在');
   assert.ok(hookM[0].includes('预期爽点/反转点'), '评审 hook_power 须含爽点可见性');

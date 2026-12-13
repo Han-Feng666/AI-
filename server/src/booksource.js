@@ -149,7 +149,9 @@ function collectByKey(node, key, out) {
 
 /** JSON 路径求值：$.a.b[*].c / $..key -> 数组（单值也在数组中） */
 export function evalJsonPath(root, path) {
-  const norm = String(path || '').trim().replace(/^\$\.?/, '');
+  // v1.4.146：Legado 规则允许 @json: 前缀显式声明 JSON 求值（如 @json:$.data.books[*]），
+  // 原实现不剥前缀导致整条路径解析为空
+  const norm = String(path || '').trim().replace(/^@json:\s*/i, '').replace(/^\$\.?/, '');
   if (!norm) return [root];
   const tokens = [];
   let pendingRecursive = false;
@@ -401,9 +403,11 @@ export function buildExploreRequest(tpl, page) {
 /** 按分类抓一页书单：ruleExplore 字段结构与 ruleSearch 同构，解析核心复用 */
 export async function exploreList(source, exploreUrl, page = 1, fetchImpl) {
   const { url, init, charset } = buildExploreRequest(exploreUrl, page);
+  // v1.4.146：分类地址同样允许相对路径（按书源主页解析）
+  const reqUrl = resolveUrl(url, source.sourceUrl);
   init.headers = { ...(source.headers || {}), ...init.headers };
-  await throttleHost(url);
-  const text = await requestPage(url, init, charset, fetchImpl);
+  await throttleHost(reqUrl);
+  const text = await requestPage(reqUrl, init, charset, fetchImpl);
   const parsed = parseResponse(text);
   const re = source.rules.ruleExplore || {};
   const list = evalList(re.bookList, parsed);
@@ -422,8 +426,8 @@ export async function exploreList(source, exploreUrl, page = 1, fetchImpl) {
       kind: evalField(re.kind || '', ctx).trim(),
       latest: evalField(re.latestChapter || '', ctx).trim(),
       wordCount: evalField(re.wordCount || '', ctx).trim(),
-      intro: evalField(re.intro, ctx).trim(),
-      bookUrl: resolveUrl(bookUrl, url)
+      intro: evalField(re.intro || '', ctx).trim(),
+      bookUrl: resolveUrl(bookUrl, reqUrl)
     });
   }
   if (!books.length) {
@@ -552,16 +556,20 @@ function evalList(listRule, parsed) {
   const ctx = rootCtx(parsed);
   const branches = String(listRule || '').split('||').map((b) => b.trim()).filter(Boolean);
   for (const branch of branches) {
-    const main = splitPurify(branch.split('&&')[0].trim()).main;
-    if (ctx.kind === 'json') {
-      // 列表元素保持对象形态（evalRuleParts 会字符串化，列表不适用）
-      const vals = evalJsonPath(ctx.json, main).flat();
-      const objs = vals.filter((v) => v != null && typeof v === 'object');
-      if (objs.length) return objs;
-    } else {
-      const items = evalHtmlList(ctx.$, ctx.nodes, main);
-      if (items.length) return items;
+    // v1.4.146：列表规则 && 为 Legado 拼接语义（两段列表合并），
+    // 原实现只取第一段，class.hot&&class.new 这类双列表源丢一半结果
+    const items = [];
+    for (const part of branch.split('&&').map((p) => p.trim()).filter(Boolean)) {
+      const main = splitPurify(part).main;
+      if (ctx.kind === 'json') {
+        // 列表元素保持对象形态（evalRuleParts 会字符串化，列表不适用）
+        const vals = evalJsonPath(ctx.json, main).flat();
+        items.push(...vals.filter((v) => v != null && typeof v === 'object'));
+      } else {
+        items.push(...evalHtmlList(ctx.$, ctx.nodes, main));
+      }
     }
+    if (items.length) return items;
   }
   return [];
 }
@@ -581,8 +589,11 @@ function resolveUrl(u, base) {
 /** 按书源搜索，返回 { name, author, latest, intro, bookUrl } 列表 */
 export async function searchBook(source, keyword, fetchImpl) {
   const { url, init, charset } = buildSearchRequest(source.searchUrl, keyword);
+  // v1.4.146：searchUrl 允许相对路径（Legado 按书源主页解析，如 /search.php?q={{key}}），
+  // 原实现直接把相对路径喂给 fetch 报 "Failed to parse URL from /search.php..."
+  const reqUrl = resolveUrl(url, source.sourceUrl);
   init.headers = { ...(source.headers || {}), ...init.headers };
-  const text = await requestPage(url, init, charset, fetchImpl);
+  const text = await requestPage(reqUrl, init, charset, fetchImpl);
   const parsed = parseResponse(text);
   const rs = source.rules.ruleSearch;
   const list = evalList(rs.bookList, parsed);
@@ -600,7 +611,7 @@ export async function searchBook(source, keyword, fetchImpl) {
       author: evalField(rs.author, ctx).trim(),
       latest: evalField(rs.latestChapter || rs.kind || '', ctx).trim(),
       intro: evalField(rs.intro, ctx).trim(),
-      bookUrl: resolveUrl(bookUrl, url)
+      bookUrl: resolveUrl(bookUrl, reqUrl)
     });
   }
   if (!results.length) {

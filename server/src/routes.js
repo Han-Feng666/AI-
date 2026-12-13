@@ -30,6 +30,7 @@ import {
   scanBodySensoryTemplate, scanSuddenAdverb, scanNegationParallel, scanDeParticleMisuse,
   normalizeLLMConfig, estimateTokens,
   parseTxtChapters,
+  detectGarbledText,
   estimateBriefHealth, validateBriefContinuity, buildContinuityBlock, summarizeContextParts,
   buildHistorySummariesAnchored
 } from './lib.js';
@@ -48,6 +49,8 @@ import {
 import {
   NOVEL_PLAN_SYSTEM, PLAN_SKELETON_SYSTEM, PLAN_CHAPTERS_SYSTEM, PLAN_REVISE_SYSTEM,
   buildConceptFidelityRule, detectConceptViolations, analyzeConceptConstraints, formatIdeaAsConcept,
+  REBIRTH_TROPE_RE, CUCKOLD_TROPE_RE, buildPoisonBanBlock,
+  FEMALE_INTIMATE_TROPE_RE, PROTAG_EXEMPT_SRC, buildEmotionPoisonBlock, PROTAG_FORM_TROPE_RE,
   CONCEPT_FAMILY_CHECK_SYSTEM, ADVANCE_CHECK_SYSTEM, CHARACTER_STATE_SYSTEM, OPENING_JUDGE_SYSTEM, KIN_RE, detectKinMentions,
   PLAN_COHERENCE_CHECK_SYSTEM,
   CHAPTER_SYSTEM, CHAPTER_TITLE_SYSTEM,
@@ -74,6 +77,8 @@ getGenreGuide, getGenreGuides, buildPlanGenreConformity,
   YOUTH_CONTEST_RE, ROMANCE_SPINE_RE,
   IDEAS_INVESTIGATION_RE, IDEAS_REALISTIC_TOKENS,
   bannedDefiningKeywords, buildXuanhuanCanonBlock, isXuanhuanGenre, XUAN_CANON_RE, buildGenreCoverageBlock,
+  HORROR_FAMILY_RE, scanHorrorDrift, detectPlanGenreDrift, buildFantasyGenreAnchor, conformPlanGenre,
+  GF_DEBT_RE, scanGfSelfMaim, GF_OBJECT_VOICE_RE,
   buildHorrorEraBlock, HORROR_ANCIENT_ERA_RE, HORROR_BODY_COUNTER_RE,
   buildYouthEngineBlock, YOUTH_ADULT_RE, YOUTH_OK_RE, YOUTH_CREEP_RE,
   YOUTH_STUDENT_RE, YOUTH_OFFICE_RE,
@@ -92,10 +97,10 @@ import { thinkingStreamHandler, registerTranslator } from './thinkingBus.js';
 import {
   saveVersion, listVersions, getVersion, getLatestPending,
   acceptVersion as acceptVersionRow, appendChangeLog,
-  saveDraft, getDraft, buildSnapshot
+  saveDraft, getDraft, buildSnapshot, savePlanProgress, getPlanProgress, deletePlanProgress, backupPlanProgress, restorePlanProgressFromBackup, deletePlanProgressBackup
 } from './planVersions.js';
 import { startIdeaRun, finishIdeaRun, getIdeaRun, pruneIdeaRuns, touchIdeaRun, expireStaleIdeaRuns } from './ideaRuns.js';
-import { toolRegistry, getToolSchemas } from './tools.js';
+import { toolRegistry, getToolSchemas, schemasFor } from './tools.js';
 import { applyPatch, getCurrentVersion } from './updater.js';
 import { randomUUID } from 'node:crypto';
 import { relationshipRouter, sharedCharactersRouter } from './routes/relationshipAndShared.js';
@@ -117,11 +122,11 @@ import {
   createCorpus, getCorpus, listCorpora, deleteCorpus,
   updateCorpusStatus, saveSamples, clearSamples, getSamples, getCorpusAnalysis,
   updateSampleTags, setCorpusTagStatus, getCorpusTagStats,
-  getKnowledgeByGenres, formatKnowledgeBlock, getSampleSnippets, getUnlearnedCorporaTitles,
+  getKnowledgeByGenres, getKnowledgeByIds, formatKnowledgeBlock, getSampleSnippets, getUnlearnedCorporaTitles,
   saveChunkCraftRows, getChunkCraftBlock,
-  getNovelKnowledgeIds, getCorpusBorrowedNames
+  getNovelKnowledgeIds, getCorpusBorrowedNames, getPlotArcSamples
 } from './knowledge_store.js';
-import { getNovelSkillIds, getSkills, formatSkillsBlock, parseSkillFile, recommendSkillsForGenre } from './skill_store.js';
+import { getNovelSkillIds, getSkills, formatSkillsBlock, parseSkillFile, recommendSkillsForGenre, getGlobalSkillIds, setGlobalSkillIds, mergeSkillIds } from './skill_store.js';
 import { KNOWLEDGE_LEARN_SYSTEM, KNOWLEDGE_SAMPLE_INTRO, PER_CHUNK_ANALYSIS_SYSTEM, FINAL_SYNTHESIS_SYSTEM, SCENE_TAG_SYSTEM, DNA_POLISH_HINT } from './prompts.js';
 import { computeStyleDNA, mergeDNA, compareDNA, formatDNABlock, buildDNAPolishInstructions } from './style_dna.js';
 import {
@@ -147,7 +152,7 @@ import {
   startAutoLearn, stopAutoLearn, getAutoLearnStatus,
   triggerPendingTasks, enqueueAutoLearnTask
 } from './auto_learn.js';
-import { detectWriteIntent } from './writeIntent.js';
+import { detectWriteIntent, detectTopicSwitch, detectCurrentBookRefocus } from './writeIntent.js';
 import {
   buildNovelKnowledgeGraph, buildKnowledgeGraph, formatKnowledgeGraphBlock
 } from './knowledge_graph.js';
@@ -156,6 +161,13 @@ import { installOllama, isOllamaInstalled, getInstallStatus, pullModel, getRecom
 import { localGenerateChapterSmart, installTransformersModel, getTransformersStatus, getBuiltinModels } from './local_llm.js';
 import { generateName, generatePlaceName, generateTechniqueName, generateForceName, generateNames, normalizeGenre, getGenreTemplates, generatePersonalityDialog } from './genre_engine.js';
 import { webSearch, formatSearchResults, SEARCH_SYSTEM_PROMPT } from './web_search.js';
+import { toSimplified } from './t2s.js';
+// v1.5.0 插件市场 + 毒点规则数据化
+import {
+  listSources, addSource, updateSource, removeSource, refreshIndex,
+  aggregatePlugins, pluginDetail, installPlugin, updatePlugin, uninstallPlugin, listInstalled
+} from './plugin_store.js';
+import { getEnabledPluginPoisonRules, listPoisonRules, validatePoisonRule } from './poison_store.js';
 
 const router = express.Router();
 
@@ -598,7 +610,7 @@ async function iteratePolish(config, novel, text, { onStatus, maxRounds = AI_MAX
           novel.style_samples,
           round === 0
             ? (opts.extraIssues || [])
-            : [...(lastDetect.issues || []), ...carryIssues],
+            : [...carryIssues, ...(lastDetect.issues || [])],
           flagWords,
           parseStylePresets(novel),
           opts
@@ -621,21 +633,38 @@ async function iteratePolish(config, novel, text, { onStatus, maxRounds = AI_MAX
     // 形容词专项：把修饰过载类命中转成定向问题清单，下一轮润色逐条处理
     const adjIssues = hitsAfter
       .filter((h) => /形容词密度|定语链|套版修饰|"是……的"|"地"字状语|"X而Y"|"又X又Y"|"感到\+修饰"|"地"字状语|三连"而"/.test(String(h.word)))
-      .slice(0, 4)
+      .slice(0, 3)
       .map((h) => ({ category: '形容词过载', quote: '', problem: String(h.word), suggestion: '按提示删减修饰词，改用动作/细节/后果' }));
     // v1.4.110 剧情/场景/对话逻辑专项：逻辑类命中转定向修复清单（与形容词同机制），
     // 让"纯对话长跑/信息倾倒/场景瞬移/时刻倒流"等问题进入下一轮逐条处理
     const logicIssues = hitsAfter
       .filter((h) => /^(纯对话长跑|对话信息倾倒|对话长度均匀|场景瞬移链|时刻倒流|裸对话开场|指代连跑|情绪名词直报)/.test(String(h.word)))
-      .slice(0, 4)
+      .slice(0, 3)
       .map((h) => {
         const w = String(h.word);
         const cat = w.startsWith('纯对话') || w.startsWith('对话') || w.startsWith('指代') ? '对话逻辑'
           : w.startsWith('场景') || w.startsWith('裸对话') ? '场景逻辑' : '剧情逻辑';
         return { category: cat, quote: '', problem: w, suggestion: cat === '对话逻辑' ? '按军规 8-9 条修复：插动作/拆独白，信息与剧情不变' : '按军规 10-11 条修复：补位移过渡/锚定场景/修正时刻' };
       });
-    rounds.push({ round: round + 1, detectScore: det.score, blacklistPenalty: blacklistPenalty(hitsAfter, current.length), score: total, blacklist, adjIssues: adjIssues.length, logicIssues: logicIssues.length });
-    carryIssues = [...adjIssues, ...logicIssues];
+    // v1.5.4（用户实报"继续去 AI 味"）：句式/节奏/明喻类命中此前从不进重写清单——
+    // 形容词与逻辑类有专属白名单正则，其余 50+ 个检测器（句式模板/段落节奏/明喻/
+    // 黑名单词密度）的命中只参与罚分，模型重写时不知道具体问题在哪。全部转入
+    // 下一轮逐条处理清单（buildPolishWithIssues 上限 8 条：形容词 3+逻辑 3+句式 4
+    // 由 detect.issues 让位——机械检测定位比 AI 判分更精准，优先传机械命中）
+    const consumed = new Set([...adjIssues, ...logicIssues]);
+    const seenStyle = new Set();
+    const styleIssues = hitsAfter
+      .filter((h) => h && h.template && String(h.word || '').length > 12 && !consumed.has(h))
+      .filter((h) => {
+        const w = String(h.word).slice(0, 20);
+        if (seenStyle.has(w)) return false;
+        seenStyle.add(w);
+        return true;
+      })
+      .slice(0, 4)
+      .map((h) => ({ category: '句式与节奏', quote: '', problem: String(h.word), suggestion: '按问题描述改写对应句子，改后不得与原文同构' }));
+    rounds.push({ round: round + 1, detectScore: det.score, blacklistPenalty: blacklistPenalty(hitsAfter, current.length), score: total, blacklist, adjIssues: adjIssues.length, logicIssues: logicIssues.length, styleIssues: styleIssues.length });
+    carryIssues = [...adjIssues, ...logicIssues, ...styleIssues];
 
     // 收敛保护：与上一轮比较，无改善即停（保留更好的上一版）
     if (prevScore != null && total >= prevScore) {
@@ -1249,7 +1278,7 @@ async function runStyleAnalysisPipeline({ config, ctrl, name, notes = '', text, 
   }
 
   const info = db.prepare('INSERT INTO styles (name, notes, analysis, source_text, style_samples, style_dna) VALUES (?,?,?,?,?,?)')
-    .run(trimmedName, notes || '', JSON.stringify(analysis), sampleText, examples, styleDNA ? JSON.stringify(styleDNA) : '');
+    .run(trimmedName, notes || '', JSON.stringify(analysis), toSimplified(sampleText), examples, styleDNA ? JSON.stringify(styleDNA) : '');
   const styleId = info.lastInsertRowid;
   if (slices.length) {
     try { saveStyleSlices(styleId, slices); } catch { /* 切片入库失败不影响风格保存 */ }
@@ -2176,6 +2205,12 @@ const ideaUserAborted = new Set();
 router.post('/ideas', async (req, res) => {
   const { genres = [], stylePresets = [], styleIds = [], count = 3, excludeIdeas = [] } = req.body || {};
   const seed = String((req.body || {}).seed || '').trim().slice(0, 500);
+  // v1.4.150 用户实报：知识库导入并勾选后灵感质量依旧低——灵感链路从未接收勾选参数，
+  // 知识库注入只按题材 LIKE 自动匹配，用户点名导入的仿写对象匹配不上就静默丢弃。
+  // 修复：勾选的知识库直通注入（点名优先），题材自动匹配仅作补充。
+  const knowledgeIdsParam = (req.body || {}).knowledgeCorpusIds;
+  const knowledgeIdsArr = (Array.isArray(knowledgeIdsParam) ? knowledgeIdsParam : [])
+    .map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0).slice(0, 5);
   const { config, error } = requireLLM();
   if (error) return res.status(400).json({ error: error.message });
 
@@ -2266,7 +2301,11 @@ ${parts.join('\n\n')}${dnaBlock ? '\n\n' + dnaBlock : ''}
 
   // v1.4.53：按题材自动匹配知识学习库——注入已学作品的写作经验摘要
   // （剧情套路/场景模式/人物手法等），让创意参考同类优秀作品的经验
-  const knowledgeCorpora = getKnowledgeByGenres(genreList, 3);
+  // v1.4.150：用户勾选的知识库直通优先（点名优先于自动匹配——仿写对象必须进来）
+  const checkedKnowledge = knowledgeIdsArr.length ? getKnowledgeByIds(knowledgeIdsArr) : [];
+  const autoKnowledge = getKnowledgeByGenres(genreList, 3)
+    .filter((r) => !checkedKnowledge.some((c) => c.id === r.id));
+  const knowledgeCorpora = [...checkedKnowledge, ...autoKnowledge].slice(0, 5);
   let knowledgeBlock = '';
   if (knowledgeCorpora.length) {
     const blocks = knowledgeCorpora.map((r, i) => {
@@ -2284,7 +2323,7 @@ ${parts.join('\n\n')}${dnaBlock ? '\n\n' + dnaBlock : ''}
       } catch { /* analysis 本身就是纯文本 */ }
       return `参考${i + 1}《${r.title}》（${r.genre}，${r.total_words}字）\n${analysis}`;
     });
-    knowledgeBlock = `\n\n【同类优秀作品写作经验参考（借鉴其套路与技法，禁止照搬人物/情节）】
+    knowledgeBlock = `\n\n【同类优秀作品写作经验参考（借鉴其套路与技法；剧情可借鉴但须改编融合，人名严禁照搬，地名/势力名可沿用）】
 题材失配警示：下列参考若与用户所选题材主线类型不符，只借技法（节奏/人物手法/场景密度），严禁借其剧情结构（尤其悬疑调查、灵异超凡、系统打卡）。
 ${blocks.join('\n\n')}`;
   }
@@ -2325,8 +2364,22 @@ ${blocks.join('\n\n')}`;
   // 穿越分支：勾穿越/重生但无系统无玄幻——金手指=现代知识/心智（现实型），
   // 身份必须是"穿越后自己谋生的处境"。曾因走现实池（现代身份槽位）把穿越挤掉，
   // 生成"跑十年腿的都市人回县城"这种根本没穿越的创意
-  const hasTrans = genreList.some((g) => /穿越|重生/.test(g));
-  const isTransmigration = !isSystem && !isFantasy && hasTrans;
+  const hasTrans = genreList.some((g) => /穿越|重生|穿书/.test(g));
+  // v1.4.150 用户实报：仿写《穷鬼的上下两千年》（长生流）勾"穿越/架空/历史"——
+  // 想法框明确写长生不死，却被本分支硬锁"现代知识信息差/复式记账/卫生常识"池，
+  // 模型夹在用户要求与池子之间必然跑题。两类放行：
+  // ① 勾了"架空"——架空世界本就允许超凡设定，不该硬锁现实型池；
+  // ② 想法框明确要超凡金手指（长生/不死/修炼/见证历史等）——用户点名的元素优先于池子
+  const seedWantsSuperpower = /长生|不死|不老|永生|见证|活上?(百年|千年|万年)|时间(流速|尺度|回溯|循环)|修仙|修炼|灵气|异能|超凡|神明|仙人|妖魔/.test(seed);
+  // v1.4.150 穿书反派流（用户点名新增题材）：现代人穿进看过的小说成为反派。
+  // 金手指=全本剧情记忆（元信息，与超自然"预知未来"是两回事）；
+  // 勾选"穿书反派"或想法框提及"穿成反派/穿书"即触发专属引擎块
+  const isVillainTrans = genreList.some((g) => /穿书|穿成反派|反派穿越/.test(g))
+    || /穿书|穿(成|越成|进).{0,10}(反派|恶毒|炮灰|恶人|大魔头)|书中(反派|恶毒女配)/.test(seed);
+  const isTransmigration = !isSystem && !isFantasy && hasTrans && !seedWantsSuperpower && !isVillainTrans && !genreList.some((g) => g.includes('架空'));
+  // v1.4.150 历史文分轨（白起实报）：历史/架空历史/权谋题材非穿越非系统时走历史优势池
+  // ——天赋+苦练+实战磨砺，能力皆有出处，杜绝现代现实池逼出的"无师自通"式全能
+  const isHistory = !isSystem && !isFantasy && !hasTrans && genreList.some((g) => /历史|架空|王朝|权谋|军师|帝王|庙堂|种田|穿越历史/.test(g));
   let GF_POOL, ID_POOL, gfLabel;
   if (isSystem) {
     // 用户明确勾了"系统"：金手指必须是系统化的，严禁血脉/传承/法宝等玄幻绑定型设定。
@@ -2366,12 +2419,40 @@ ${blocks.join('\n\n')}`;
       ? ['高三学生', '大学新生', '转学生', '才艺特长生', '刚毕业的打工人', '合租青年/毕业生', '夜市摆摊的年轻店主', '实习生', '裸辞后搞副业的青年', '小工作室主理人']
       : ['高三学生', '大学新生', '转学生', '社恐学生', '才艺特长生', '学霸/尖子生', '问题少年', '留学生', '复读生', '校园风云人物'];
     gfLabel = '核心优势类型';
+  } else if (isHistory && !isTransmigration) {
+    // v1.4.150 用户实报：白起案例勾历史题材——历史文走了现代现实池
+    // （信息差/内幕/人脉/商业直觉），模型不服池子自由发挥成"无师自通全知全能"。
+    // 历史文的优势池必须长在历史生态上：天赋+苦练+实战磨砺，能力皆有出处
+    GF_POOL = ['兵法天赋与实战磨砺（读过的兵书+见过的大小战阵，推演成自己的打法）', '过人武勇与杀伐决断（阵前武艺+一军军功积累）', '识人之明与用人之能（看人准，聚拢豪杰效死力）', '庙算先机（粮道/地形/敌情的算度，算无遗策靠情报与推演）', '纵横捭阖之才（伐谋伐交，一张嘴抵十万兵）', '工造改良之能（军械/筑城/农桑的手艺改良落地）', '治军之才与坚韧心性（军纪严明，练出强军）', '民望与聚人心（施恩于民，民心所向成大势）'];
+    ID_POOL = ['行伍小卒', '没落士子', '将门旁支', '门客/舍人', '边地农家子', '商贾之子', '游侠儿', '落魄贵族子弟', '军中司马/幕僚', '边郡小吏'];
+    gfLabel = '核心优势类型';
   } else {
     GF_POOL = ['信息差/内幕优势', '被埋没但可训练的手艺', '关键人脉关系网', '读人细节的观察习惯（非超感）', '商业直觉/创业经验', '突出体能/竞技特长（训练所得）', '家传手艺/特殊技艺', '人格魅力/社交天赋', '逆境反弹韧性', '细节记忆习惯/观察力'];
     ID_POOL = ['刚毕业的大学生', '职场新人', '转行新人', '校园学生', '退役运动员', '回乡的都市人', '社恐青年', '才艺特长生', '自由职业者', '打工攒钱者'];
     gfLabel = '核心优势类型';
   }
+  // v1.4.150 穿书反派流池变换（用户点名新增题材）：不论搭配什么背景池，
+  // 身份池换反派生态（穿成谁是这类题材的第一差异化轴——炮灰/大反派/恶毒女配命运剧本完全不同）。
+  // v1.4.151 用户定型：此类反派文标配系统——金手指池换系统×剧情记忆双核池
+  // （系统任务线与改命目标的拧巴是核心看点：按剧本作死得奖励 vs 自己想活命）
+  if (isVillainTrans) {
+    GF_POOL = [
+      '反派系统+全本剧情记忆（系统任务按原书剧本发布：扮演反派作死得奖励、偏离剧本遭惩罚——与改命目标天然拧巴，惩罚线就是压迫感；看过原书全本，知道主角崛起路线、机缘点位与自己的死亡章节，提前布局）',
+      '气运掠夺系统+全本剧情记忆（系统任务=截胡主角机缘、掠夺气运值兑换实力——知道剧情=知道全部机缘点位，剧情先知与系统目标完全同向，掠夺名单就是剧情地图）',
+      '反派签到系统+全本剧情记忆（每日签到领保命资源，剧情节点触发特殊签到点——知道剧情的人才知道该去哪签到，签到点位本身就在改剧本）',
+      '投资主角系统+全本剧情记忆（系统强制任务：投资气运之子、入股主角崛起线拿分成回报，背叛任务线遭反噬——从对手变股东，反派名声与股东身份的反差就是看点）',
+      ...GF_POOL
+    ];
+    ID_POOL = ['书里的炮灰反派', '中期大反派', '宗门叛徒长老', '恶毒女配', '被原主角踩翻的世家子', '反派师尊', '反派他爹', '反派的替身傀儡'];
+    gfLabel = '金手指类型';
+  }
   const shuffle = (arr) => arr.map((v) => [Math.random(), v]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+  // v1.4.150 用户仿写《穷鬼的上下两千年》实报：想法框点名的长生流金手指不在任何池子里
+  // （fantasy 池没有"时间尺度"型轴）——想法框明确要长生/见证历史时，长生轴注入池首，
+  // 保证至少一条创意走用户点名的方向，其余槽位仍走池子保差异化
+  if (seedWantsSuperpower && !isSystem && /长生|不死|不老|永生|见证/.test(seed)) {
+    GF_POOL = ['长生不死（时间尺度优势：不死不老，见证朝代更替，用千年阅历与辈分碾压眼前局，对手谋划一生他等得起）', '时间流速差（自身时间与外界流速错位，一步千年，成长按自己的时间轴走）', ...GF_POOL];
+  }
   const gfSlots = shuffle(GF_POOL).slice(0, ideaCount);
   const idSlots = shuffle(ID_POOL).slice(0, ideaCount);
   // isSystem 时槽位行内联载体锁定：功能名在槽位里，模型最易在"怎么实现"上偷换载体——
@@ -2437,7 +2518,7 @@ ${blocks.join('\n\n')}`;
   // 每池 8-10 项展开句骨架，覆盖该题材平台在售的主线结构；未命中题材走 CONFLICT_GENERAL。
   const CONFLICT_URBAN = [
     '隐藏身份的暴露危机（扮猪吃虎的真实身份被熟人看错，每次暴露危机都是一次当众翻盘的机会）',
-    '重生/回归者的先机争夺（带着已知信息回归，抢先一步布局，被旧势力当成威胁围剿）',
+    '离家多年的回归者的先机争夺（在关键时点带着积累回归，抢先一步布局，被旧势力当成威胁围剿；v1.5.15 作者禁令：回归指离家多年后回来，严禁写成死亡后重生/回到过去重来）',
     '职业巅峰之路（医生/律师/厨师/技师从小人物凭真手艺一层层打穿行业鄙视链，每层都有把门的）',
     '家族企业的夺权与保卫（内部人夺权或外部资本收购，主角是关键位置上的守门人）',
     '一纸拆迁令引发的邻里博弈（老街/城中村的补偿款与去留，人情与利益的算计摆在明面）',
@@ -2515,7 +2596,10 @@ ${blocks.join('\n\n')}`;
   ];
   // v1.4.121 玄幻/修仙专用冲突池：冲突来自修炼世界的资源/排位/势力博弈，
   // 严禁"灭门惨案→查案追凶"骨架套进超凡题材（用户实报：玄幻查案没看点）
-  const CONFLICT_FANTASY = ['宗门资源争夺（灵脉/丹药/名额的归属之争）', '大比与排位之争（名次背后是资源与话语权）', '同代天骄压顶（强敌挡在前进路上，绕不开）', '师门/道统之争（新旧路线水火不容）', '势力扩张与卫戍（宗门/家族的地盘攻防）', '功法丹方失传与争夺（残页/配方引各方抢夺）', '宗门倾轧与站队（内斗漩涡把主角卷进去）', '异族/妖兽压境（外患倒逼内合，主角在防线上崛起）', '身世与传承之秘（有人不想让它公开，博弈而非查案）', '规则漏洞（用修炼体系允许的方式钻空子翻盘）'];
+  // v1.4.149 补爽文主轴三轴：用户实报"灵感没看点、剧情路线一点看点都没有"——
+  // 原池 10 条全是宗门体制内权谋向（资源/道统/倾轧），番茄/七猫/起点玄幻大盘的
+  // 除名翻盘/天骄对决/夺宝机缘三大爽点主轴一条没有。补入后按序硬分配自然轮转。
+  const CONFLICT_FANTASY = ['宗门资源争夺（灵脉/丹药/名额的归属之争）', '大比与排位之争（名次背后是资源与话语权）', '除名翻盘（被退婚/被除名/被夺天赋当众受辱开局，携至宝重修碾压，回到羞辱现场当众撕碎旧判词）', '天骄对决（大比/天骄榜/生死斗的排位战场，主角以低阶碾压高阶、用"不可能"打脸预言者扬名）', '夺宝机缘（异宝/神物/上古传承现世，各方哄抢，主角凭金手指截胡独吞）', '同代天骄压顶（强敌挡在前进路上，绕不开）', '师门/道统之争（新旧路线水火不容）', '势力扩张与卫戍（宗门/家族的地盘攻防）', '功法丹方失传与争夺（残页/配方引各方抢夺）', '宗门倾轧与站队（内斗漩涡把主角卷进去）', '异族/妖兽压境（外患倒逼内合，主角在防线上崛起）', '身世与传承之秘（有人不想让它公开，博弈而非查案）', '规则漏洞（用修炼体系允许的方式钻空子翻盘）'];
   // v1.4.143/144 全题材骨架池路由：按主题材关键词路由到平台在售骨架池（番茄/七猫/起点
   // 参照），未命中走通用池。顺序敏感：古言先于言情（宫廷/宅斗优先），青春先于历史，
   // 年代先于历史（年代文是现代背景），"争霸"不进历史正则（星际争霸/玄幻争霸须走各自池）。
@@ -2543,21 +2627,32 @@ ${blocks.join('\n\n')}`;
   // v1.4.136 金手指成长模式轴（按序硬分配）。用户实报三条创意金手指全是
   // "积累蓄势型"（吞兵上限随境界翻倍/剑意日日自蓄/晨昏余音可再生）——具体能力
   // 不同但成长模式同构，批内换皮的又一形态。模式层按序钉死，能力具体化自由。
+  // v1.4.149 措辞去压抑化：用户实报"还债、翻案式低质量，不符合网文市场"——
+  // 交易对价型曾被写成"欠债分期被催收"、共生反噬型被写成"反噬本命"、推演复盘型
+  // 被写成"耗灵极巨处处读不了"的残废版。低爽点模式全部改造为"占便宜"方向，
+  // 并补两条市场主轴的高爽点模式（至宝养成/面板数值）。
   const GF_PATTERNS = [
     '万法熔铸型（把多个不同来源的功法/技艺/见闻熔铸贯通成独属于自己的手段，成长来自学习与创造，能力来源是"合"与"悟"）',
     '规则洞察型（主角看穿或操纵某个体系的规则漏洞/隐藏条文，规则本身就是力量，赢在玩法而非蛮力）',
     '赋予承诺型（能力来自一次性的奇遇/绑定/契约，能力本身固定，成长在于开发出别人想不到的用法）',
-    '交易对价型（每次动用能力都要当场付出可再生对价——人情/资源/时间/把柄，算计成本成为玩法核心；严禁寿命/记忆/情感等牺牲型代价）',
-    '推演复盘型（能力核心是信息优势——复盘已知的过去与当下，找出对手的习惯/破绽/规律，用信息差在局里占先，赢在算不在打；推演对象只能是已发生的事与在场的信息，严禁写成预知未来/预见/预言/窥探因果）',
-    '共生反噬型（能力与一个有自主意志的存在绑定共存，彼此借力也互相牵制，成长在于驯服与磨合关系）',
+    '至宝养成型（白得一件会自我升级/自我成长的至宝/传承/血脉，随主角境界同步变强，爽点在"滚雪球"——参考市场主轴的签到/面板/随身老爷爷系的白得式成长）',
+    '面板数值型（修炼/行为可量化结算成熟练度/属性点/进度条，直接加点无视瓶颈，成长可视化，爽点在数值暴涨与越级碾压）',
+    '交易套利型（每次动用能力都是主角赚差价——小代价换大收益，算计怎么赚是他的玩法，读者爽在"他又赚了"；严禁写成欠债/分期/被催收/逐期涨价——还债是被债务追着走的负资产故事，废稿）',
+    '推演复盘型（能力核心是信息优势——复盘已知的过去与当下，找出对手的习惯/破绽/规律，用信息差在局里占先；信息必须够他当场赢下眼前这一局、读出对手底牌后反杀占先是爽点场景，严禁写成"耗灵极巨/读不了这看不见那"的残废自限版，严禁写成预知未来/预见/预言/窥探因果）',
+    '共生增幅型（能力与一个有自主意志的存在绑定共生，伙伴是主角的战力放大器——彼此借力互相放大，磨合与驯服是成长线；"牵制"只能是博弈筹码（伙伴有脾气/条件），严禁写成反噬本命/闲置噬灵/损及主角自身的负资产）',
     '场域主宰型（能力展开一片自己的场域，场内规则由主角临时定、场外无效，博弈在于把对手引进场）'
   ];
   // v1.4.136 主角身份档位轴（按序硬分配）。用户实报三条创意主角全是"底层边缘
   // 蛰伏者"（器库看守/符铺学徒/守夜杂役）——具体职业不同但社会位置档位全同。
   // 档位按序钉死，具体职业处境由题材自由落地。
+  // v1.4.149 补两档高位开局：用户实报"主角不一定是废柴，玄幻很多主角也是天才"——
+  // 番茄/七猫在售大盘一半是高位主角（世家神子/天骄妖孽，冲突来自位置本身的火坑），
+  // 池子全挤底层档会把整批按在最底层打工。
   const ID_TIERS = [
     '底层蛰伏者（被轻视的位置上藏着真本事——具体身份严禁写成杂役/奴仆/奴隶/婢女/下人这类已写滥的方向，要落地成有独立手艺/技能/信息面的具体位置）',
     '陨落重起者（曾经的天才/掌权者跌落谷底，带着旧日资本与旧怨从低谷重新爬起）',
+    '天骄妖孽（天赋/出身远超同侪的尖子开局——真传弟子/世家神子/将门虎子，冲突来自更高的天骄、被觊觎的天赋与位置本身的火坑，起点在山顶也要往上打）',
+    '世家贵子（生在有权位有资源的大族/豪门，开局就有身份牌面，但家族把他当筹码——夺嫡/联姻/站队的漩涡从出生就绕不开）',
     '伪装潜伏者（真实身份或实力必须藏住，表面是另一副面孔，身份暴露是悬在头上的最大危机）',
     '体制内新人（刚进入组织/门派/机构的新成员，在正式框架内晋升，规则内博弈）',
     '在野散人（无门无派的独立者，靠手艺/名声/人脉立足，不受体制约束也不受其保护）',
@@ -2566,6 +2661,23 @@ ${blocks.join('\n\n')}`;
   ];
   const patternSlots = shuffle(GF_PATTERNS).slice(0, ideaCount);
   const tierSlots = shuffle(ID_TIERS).slice(0, ideaCount);
+  // v1.4.150 主角行当轴（按序硬分配）。用户实报"主角身份基本一模一样"——档位轴
+  // 管社会位置高低，但具体身份仍收敛在同一圈层（守夜/守墓/摆摊手艺人）。市场里
+  // 每本书的主角行当五花八门（军旅/庙堂/商路/医道/工造/江湖/学府……），把"行当
+  // 圈层"也钉死分散，档位×行当两轴都不同，身份体验才真正拉开。
+  const ID_VOCATIONS = [
+    '军旅边关（主角身处或出身军伍体系——戍卒/斥候/军中匠作/将门亲卫/边军夜不收）',
+    '庙堂官署（主角身在官署权枢——官吏/刑名师爷/诏狱看守/仪制官/钦差随员）',
+    '商路市井（主角在商道讨生活——行商/牙行掌柜/漕运船家/镖行镖师/酒肆掌柜）',
+    '医道药行（主角悬壶济世或以毒谋生——医馆坐堂/游方郎中/药园管事/兽医/毒师）',
+    '工造百艺（主角靠手艺立身——锻造师/营造匠/机关师/织造/墨匠）',
+    '江湖游侠（主角行走江湖——游侠/猎妖人/赏金客/护院教头/马匪出身的独行客）',
+    '学府文脉（主角身在书香体系——书院学生/藏书楼管事/史官/礼乐学子）',
+    '宗门体系（主角身在门派编制——执事堂属官/戒律巡哨/客卿供奉/峰主亲传）',
+    '山野民间（主角来自闾巷山泽——猎户/药农/矿工/渔家/山民）',
+    '方士术业（主角操持神秘行当——卜筮/堪舆/炼丹/符师/星官）'
+  ];
+  const vocationSlots = shuffle(ID_VOCATIONS).slice(0, ideaCount);
   // v1.4.142 世界观舞台形态轴：用户主诉"题材多样性不够"——选了玄幻三条全是宗门、
   // 选了校园三条全是教室，舞台没有分配轴是批内收敛的最后一个无约束大项。
   // 抽象形态按题材换皮落地（体制内晋升→宗门/官署/书院/班委，探索未知→秘境/禁城/深山）。
@@ -2586,7 +2698,7 @@ ${blocks.join('\n\n')}`;
   // 玄幻/真超凡题材用修炼世界内味的驱动池（v1.4.83：通用措辞"契约交易/立足求生"曾被
   // 弱模型带出现代契约剧味，跑题轴的措辞必须落在题材世界观内）
   const OPENING_DRIVES_FANTASY = [
-    '当场利害：开局撞进一场正在进行的修炼界冲突（灵脉被夺/丹炉被砸/被追杀夺宝/替人顶罪），主角当场出手',
+    '当场利害：开局撞进一场正在进行的修炼界冲突（灵脉被夺/丹炉被砸/被追杀夺宝/替人顶罪），主角当场出手并占得上风（惊退/反杀/截胡得手其一）——开局第一胜必须属于主角，出手即被反咬是废稿',
     '意外卷入：开局捡到或撞见一件烫手的灵物或一桩修真界的秘密，被动卷入宗门纷争',
     '野心求取：主角主动去争一个修炼资源/名额/排名（灵脉/丹药/入宗资格/大比名次），开局即出手',
     '关系守护：开局为护住一个活着的同门/亲人/一面之缘者，当众硬撼强者',
@@ -2625,20 +2737,26 @@ ${blocks.join('\n\n')}`;
 - 核心冲突机制按序分配：第 1 条创意用候选清单第 1 个机制作主线冲突骨架，第 2 条用第 2 个，依此类推——机制措辞可以改写得更有画面感，但骨架机制本身不得替换成清单之外的套路。以"比赛/竞赛/名次"为主线的创意全批至多一条。
 - 金手指成长模式按序分配：第 1 条创意的金手指用候选成长模式清单第 1 个模式，第 2 条用第 2 个，依此类推——具体能力表现贴合题材自由发挥，但成长模式骨架不得替换（v1.4.136 用户实报：三条创意金手指全是"资源随时间积累、用掉清零重蓄"式积累蓄势型，具体能力不同照样算同构换皮）。
 - 主角身份档位按序分配：第 1 条创意的主角用候选身份档清单第 1 档，第 2 条用第 2 档，依此类推——具体职业/处境贴合题材自由落地，但社会位置档位不得替换（v1.4.136 用户实报：三条创意主角全是"底层边缘蛰伏者"，器库看守/符铺学徒/守夜杂役只是换皮）。
+- 主角行当圈层按序分配（v1.4.150）：第 1 条创意的主角行当落在候选行当清单第 1 个圈层内，第 2 条用第 2 个，依此类推——圈层内具体身份自选，但同批各创意的行当圈层不得重复。档位管社会位置高低、行当管社会圈层，两轴都不同，主角身份才真正不同（用户实报：主角身份基本一模一样——市场每本书的主角身份行当都不同，严禁整批挤在"守夜/守墓/摆摊"这类边缘行当）。
 - 核心优势、主角身份的具体职业、开场形态保持自由：候选方向是首选基线，可以在贴合题材的前提下自创更强的方向，但自创后同批各条彼此必须不同（例如严禁整批都收敛成"底层身份+隐藏实力被高层忽视"或"偷养神兽/宝物瞒过所有人"这一类同构形态）。
 - 每个创意的 core_contrast（反常识内核）机制互不相同；每条创意都要有一个"只有这个故事才有"的钩子，不要为贴合候选而写平庸。
 - 【用户排除要求最高优先级】用户想法框里明确写出"不要/禁止/避免"的内容，任何创意不得出现——用户点名排除的设定再写就是废稿，这比任何候选方向都优先。
+- 【用户点名元素优先于槽位分配】用户想法框明确点名的金手指/主角设定/主线方向（如点名"长生不死""仿写某部作品的流派"），槽位分配必须为其让路：点名元素原样保留，被点名维度的候选清单只在未点名维度上生效（v1.4.150 用户实报：想法框写"仿写长生流"，金手指却被槽位硬塞"现代知识信息差/复式记账"——池子是差异化兜底，用户点名才是出发点）。
 - 【吞噬掠夺流禁令】严禁"杀死/击败他人后吞噬、掠夺、炼化、吸收对方的修为/记忆/神魂/灵魂/血脉/气运/功力"类能力设定（吞噬流）——该设定在玄幻分类已高度泛滥，毫无新意，全批任何创意的金手指都不得是"从他人身上夺取能力"。吞噬/炼化类动作的对象只能是无主之物（兵器残片/材料/灵气/妖兽内丹），严禁以活人、死者为源。
-- 【写滥身份禁令】主角具体身份严禁写成杂役/奴仆/奴隶/婢女/下人/仆役/苦力（用户实报：生成的创意主角不是杂役就是奴隶，毫无看点）——所有档位的主角都要有独立的手艺/技能/信息面/资源接触面，身份本身就要能带来一个别人拿不到的东西。
-- 【预知流禁令】金手指严禁是预知未来/预见/预言/未卜先知/占卜/窥探天机/梦见未来类预知流设定（写滥且直接摧毁悬念：知道未来就没有博弈）——信息优势类金手指的推演对象只能是已发生的过去与在场可得的当下信息，靠解读与分析占先，靠"看见未来"占先就是废稿。
+- 【写滥身份禁令】主角具体身份严禁写成杂役/奴仆/奴隶/婢女/下人/仆役/苦力（用户实报：生成的创意主角不是杂役就是奴隶，毫无看点）——所有档位的主角都要有独立的手艺/技能/信息面/资源接触面，身份本身就要能带来一个别人拿不到的东西。同时严禁整批全挤在社会最底层给人打工（用户实报：全是杂役/仆人/摆摊手艺人）——玄幻大盘一半主角是高位开局（天骄/真传/世家神子），高位身份的火坑（夺嫡/联姻/被觊觎天赋）是更锋利的冲突源，档位分配到高位档时必须写出位置本身的压力与代价。
+- 【预知流禁令】金手指严禁是预知未来/预见/预言/未卜先知/占卜/窥探天机/梦见未来类预知流设定（写滥且直接摧毁悬念：知道未来就没有博弈）——信息优势类金手指的推演对象只能是已发生的过去与在场可得的当下信息，靠解读与分析占先，靠"看见未来"占先就是废稿。${isVillainTrans ? '\n- 【穿书反派豁免】上面的预知流禁令不适用于"看过原书"的剧情记忆——那是"读过"的记忆型元信息（读者视角），不是"神通"型预知；本批金手指"全本剧情记忆"是合法且是题材核心，先知失效（剧本被改）正是中段悬念引擎。' : ''}
+- 【负债型/自损型金手指禁令】金手指是爽点发动机，每一次动用必须让主角变强、赚到或占先（用户实报：还债/翻案式金手指低质量、不符合网文市场）。严禁负债型——欠债分期/被催收/逐期涨价/过期锁技艺，靠金手指"借力还债"是被债务追着走的负资产故事，读者看"赚"不看"还"；严禁自损残废型——反噬本命/闲置噬灵/耗灵极巨/读不了这看不见那的自我阉割式限制，限制只走成长线（等级/次数/冷却/解锁条件）且写成策略空间；严禁考古式翻旧案当主线——被反咬的旧案/冤屈只能作复仇雪耻的引子，主线是当下碾压翻盘，查案翻案是悬疑骨架不是玄幻。
+- 【弱点透视流禁令】金手指严禁是"直接看见/看穿/看破/透视敌人或万物的弱点/命门/死穴/罩门/软肋/要害"式即时视觉能力（用户实报：金手指全都能直接看到敌人的弱点，零成本的弱点全知直接摧毁博弈，毫无看点）——信息优势必须通过观察、复盘、打听、试错渐进获得，允许误判与信息过期，靠分析和赌判断占先才算看点。
+- 【金手指合理性与弱起步铁律】（用户实报：白起 16 岁没读过书没学过，却对带兵打仗无师自通、一眼看穿所有阵型破绽——违反常识；超凡题材金手指更是变态）三条底线：①能力必须有来源——会打仗是读过兵书+行伍实战磨出来的，会经商是跟过账房的，能力靠学/练/师承/家传/金手指明确赋予，天才也要写出天才的来路（学得快、一点就透，仍有学与练的过程），严禁"无师自通/天生就会"；②超凡能力面必须写清边界——金手指赋予什么就只会什么（只写能力面内的事，能力面外的技能照常学），严禁金手指一给就全知全能；③弱起步——开局能力只够赢下眼前第一个小局（险胜/小胜/局部翻盘），面对本卷大敌仍需周旋与成长，严禁开局碾压大敌/无敌开局（用户明确点名无敌流除外）。金手指越早兑现越要小——第一钩子里的兑现必须是"小试锋芒"级别的爽，不是"当场无敌"级别的爽。
 - 每条创意的 world_stage 必须落在分配的舞台形态上，按题材换具体名词落地（体制内晋升→宗门/官署/书院/班委体系，探索未知→秘境/禁城/深山，行业竞争→商帮/行会/门店，贴合所选题材），同一批创意的舞台互不相同——三条创意全发生在同一个组织/同一类场景就是舞台收敛。
 - 金手指必须自带可反复使用的成长线（收集什么/升级什么/解锁什么，写进 golden_finger 字段）——一次性奇遇、纯被动属性、无升级路径的"死能力"不算完整金手指，成长线就是剧情引擎，每一次动用它都该有新的消耗与新的收获。
-- 每条创意的 hook 里要能看见一个具体的预期爽点/反转点（当众扬眉吐气/反杀/翻盘/意外翻身的可见时刻），读者看完钩子就能预期"什么时候爽、怎么爽"——只摆设定不带爽点的钩子算未完成。
+- 每条创意的 hook 里要能看见一个"当场兑现"的爽点时刻（当众打脸/越级反杀/宝物到手/身份曝光镇全场至少占其一），主角必须是主动出手方与获胜方，开局第一战就占上风——读者看完钩子就能预期"他什么时候赢、怎么赢"；只摆设定不带爽点的钩子、主角全程被动挨打、结尾停在"被围/被烧/被架住"的钩子都算未完成。
 - 本批任何两条创意遮住主角名与题材词后不得是同一个故事——主角身份档位、金手指成长模式、主线骨架、优势/金手指具体机制、冲突形态、开局行动路径六项中有两项相同即视为换皮雷同，必须推倒重想其中一条（金手指具体能力不同但成长模式相同也计一项相同）。
 - 本批各创意的世界观专有设定彼此独立：王朝/宗门/机构/门派/地理/体系等专有名词严禁跨创意沿用（后面的创意不得借用前面创意已出现的专有设定名）。
 候选核心优势方向（首选基线，可升级）：${gfSlots.join(' ／ ')}
 候选金手指成长模式（按序分配，模式不得替换）：${patternSlots.join(' ／ ')}
 候选主角身份档位（按序分配，档位不得替换）：${tierSlots.join(' ／ ')}
+候选主角行当圈层（按序分配，圈层不得替换）：${vocationSlots.join(' ／ ')}
 候选世界观舞台形态（按序分配，形态不得替换）：${stageSlots.join(' ／ ')}
 候选主角身份方向（首选基线，可升级）：${idSlots.join(' ／ ')}
 候选核心冲突机制（按序分配，机制不得替换）：${conflictSlots.join(' ／ ')}
@@ -2697,6 +2815,7 @@ ${blocks.join('\n\n')}`;
   const genreConformityBlock = `\n\n【题材贴合硬约束】
 - 所有创意必须严格属于用户选择的题材范围（${genreList.join('、')}），genre 字段必须从所选题材中选取或组合（如"历史+穿越+系统"），严禁输出用户未选择的题材。
 ${bannedKws.length ? `- 用户未选择以下题材元素，严禁作为主题材或核心设定出现在任何创意中：${bannedKws.join('、')}。` : ''}
+${!HORROR_FAMILY_RE.test(genreList.join(' ')) ? `- 用户未勾选灵异/恐怖/惊悚/克苏鲁/规则怪谈类题材：严禁任何创意把阴司、阴差、鬼差、城隍、地府、阎罗、判官、黄泉、通灵、灵媒、驱鬼、捉鬼、冥婚、阴婚、闹鬼、凶宅、纸人、头七、诈尸、民俗禁忌等灵异恐怖元素用作金手指、主角身份、主线冲突或世界观基调——鬼物只能作为超凡/现实世界内可被正面应对的普通敌对存在，不得成为不可知的恐怖存在，创意不得带恐怖惊悚氛围（用户实报：只勾玄幻却生成通灵阴差类灵异创意）。` : ''}
 - 主角的"${gfLabel}"必须与所选题材兼容（现实类题材用现实优势，严禁超自然设定；所选题材含系统/穿越/重生时按该设定展开）。${isYouth ? '\n- 主角必须是学生或年轻人（高中生/大学生/刚踏入社会的青年），严禁出现中年失业、单亲家长、职场老手等与青春校园题材不符的身份设定。' : ''}
 ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM_KEYWORDS.some((k) => g.includes(k))).join('、')}"但未勾选玄幻/修仙/奇幻等玄修题材：金手指必须是纯系统载体（面板/任务/兑换/签到/模拟等），严禁出现"血脉/血脉觉醒/灵根/传承记忆/法宝/契约召唤"等玄幻绑定型设定——历史/架空背景里的金手指只能是系统的，不能靠血统。
 - 世界观本底声明（白名单）：本作的世界是纯现实世界（历史/架空古代），唯一的超凡元素就是主角的系统——除此之外的世界与真实历史一模一样：没有鬼神、没有修仙、没有异能、没有灵异事件，所有人都过着符合物理规律的生活。系统之外出现任何超凡存在（鬼神/阴差/城隍/仙家/精怪/风水秘术/命格天命/神秘老者）都视为跑偏废稿。
@@ -2716,7 +2835,7 @@ ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM
   // 还二十年前恩人的人情）——主角成了原主遗留任务的执行者，穿越者的主动性全无；
   // 以及现代职业直译成古代同类营生（运动员→纤夫、体育生→相扑手、鉴定师→当铺朝奉），
   // 一一对应毫无错位趣味，还把主角摁在最底层打工位上
-  const transmigrationBlock = (isTransmigration || (isSystem && hasTrans))
+  const transmigrationBlock = (isTransmigration || (isSystem && hasTrans)) && !isVillainTrans
     ? `\n\n【穿越形态与开局处境锁定】
 - 穿越方式锁定为身穿：主角以本人肉身与完整记忆穿越——他的身体就是他自己的现代身体（现代练出的体能/技能随身体带过去），原主、原主的家人、原主的债务、原主的技能记忆全部不存在。严禁魂穿、附身、夺舍、穿越成原主、"身体是原主的"——出现任何一种即废稿。
 - 每个创意的主角都必须是穿越者：严禁写成目标世界的本地人（"跑十年腿回乡的都市人""本地匠人"这类没穿越的设定一律废稿）。
@@ -2726,6 +2845,20 @@ ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM
 - 身份地位是故事发展的结果：开局不预设身份——可以完全白手起家（无身份无名分无家业），身份与地位因某个契机或随剧情推进逐步获得，从无到有的成长弧本身就是看点。两个硬边界：开局严禁处于给别人打工受人使唤的状态（纤夫/伙计/杂役/学徒）；开局严禁坐拥现成权位（王侯将相的嫡子/继承人——那是原主身份的魂穿变体）。
 - 严禁现代职业直译成古代同类营生：运动员→船夫力士、体育生→相扑手、鉴定师→当铺朝奉、厨师→酒楼厨子这种一一对应缺乏错位趣味（违反即废稿）。现代优势必须在"表面不相关"的古代场景里发挥错位价值：会计思维破账目迷局、医学常识识破投毒、水利常识改良漕运、谈判能力搅动商战——错位越大，看点越大。
 - 原生的现代人际关系（想念现代亲友）可以写，但只能是乡愁底色，严禁转化为古代世界的任务链。`
+    : '';
+
+  // v1.4.150 穿书反派流专属引擎块（用户点名新增题材）：类型核心张力注入。
+  // 用户形态约束：必须身穿（严禁魂穿/附身/穿成原主）；两种开局（娘胎起穿/成年直穿+记忆灌入）；
+  // 此类反派文标配系统——金手指=剧情记忆+系统双核
+  const villainBlock = isVillainTrans
+    ? `\n\n【穿书反派流专属引擎（用户勾选/点名此题材）】
+- 形态锁定（身穿铁律）：主角以现代人自己的肉身与完整记忆穿进书中世界——严禁魂穿、附身、夺舍、穿成原主（"继承原主的身份/仇家/烂摊子"式设定全部废稿）。两种合法开局，本批各创意任选其一：①娘胎/幼年身穿流——从娘胎或幼年穿起，身体是自己的，在书中世界长大成人、身份与家业是自己挣来的，开篇定在"成年后第一次踏入原书剧情"的时点（原书第一幕现场，他知道从这一刻起剧本开演）；②成年直穿+记忆灌入流——成年人肉身直接穿到剧情开始前（数月到数年），穿越瞬间原书全本剧情记忆+世界常识如潮水灌入脑中（记忆是穿越时获得的，不是原主遗留），开局已就位但剧本未开演。
+- 系统标配（本题材硬规则）：穿书反派文都带系统——金手指=剧情记忆+系统双核（系统形态见金手指分配表），系统任务线与改命目标的拧巴（按剧本作死得奖励 vs 自己想活命）是核心看点之一，系统不能只当面板发资源用。
+- 金手指锁定：看过原书=全本剧情记忆（记忆型元信息，与"预知未来"的超自然占卜是两回事——先知来自"读过"，不来自"神通"）：知道主角崛起路线、机缘点位、自己的死亡章节。用法只有三种：提前截胡机缘、避开死亡剧情、预判对手行动。
+- 三条主线本批各创意互不撞（每条创意任选其一，写进 story_engine）：①苟住避祸改命流——不按剧本作死，远离主角崛起路线；②投资主角流——提前抱大腿/入股气运之子，从对手变股东；③截胡反杀流——抢在主角前拿走机缘，硬改剧本。
+- 气运之子硬底线：原书主角（气运之子）严禁被开局直接杀死——杀主角遭天道/气运/系统反噬是本类通用规则，与主角的对抗只能走博弈、利用、截胡，开局碾压杀主角即废稿。
+- 剧情偏离是引擎不是漏洞：蝴蝶效应让先知逐渐失效——中段必须安排"剧本已改，先知作废"的失控节点，靠新未知续供悬念（原书隐藏真相、更深的幕后设定层层揭开）。
+- 反差是核心风味：外人眼中的反派定位 vs 实际的避祸/截胡/投资操作——反派名声的社会性代价（正道敌视/旧敌寻仇/名声败坏）必须持续在场并持续产生麻烦。`
     : '';
 
   const engineBlock = buildIdeasEngineBlock(genreList, { isSystem, hasTrans });
@@ -2747,7 +2880,7 @@ ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM
 注意：用户想法是种子而非枷锁——围绕它做 3 个不同角度的展开（如不同主角立场/不同金手指载体/不同世界切入），仍须满足彼此差异化铁律。`
     : '';
 
-  const userPrompt = `用户选择的题材：${genreList.join('、')}${dualBlock}${channelBlock}${styleBlock}${knowledgeBlock}${presetBlock}${trendBlock}${funEngineBlock}${excludeBlock}${genreConformityBlock}${transmigrationBlock}${engineBlock}${youthEngineBlock}${xuanhuanCanonBlock}${genreSpineBlock}${horrorEraBlock}${coverageBlock}${lockedBlock}${seedBlock}${examplesBlock}
+  const userPrompt = `用户选择的题材：${genreList.join('、')}${dualBlock}${channelBlock}${styleBlock}${knowledgeBlock}${presetBlock}${trendBlock}${funEngineBlock}${excludeBlock}${genreConformityBlock}${transmigrationBlock}${villainBlock}${engineBlock}${youthEngineBlock}${xuanhuanCanonBlock}${genreSpineBlock}${horrorEraBlock}${coverageBlock}${lockedBlock}${seedBlock}${examplesBlock}
 
 【差异化执行（防雷同下限，不是创意上限——好创意优先于填满候选方向；已锁定的维度按硬约束执行，其余维度仍须彼此不同）】
 ${axisBlock}
@@ -2898,6 +3031,30 @@ ${axisBlock}
           if (tag.contentRe.test(text)) return true;
           send({ type: 'status', message: `已剔除跑题的创意「${it.title}」（勾选了「${tag.label}」题材，但这条创意正文没有该题材的核心内容），可点击重新生成补齐` });
           return false;
+        });
+      }
+
+      // v1.4.148 灵异内容漂移门禁：用户实报"只勾玄幻，生成的方案却是灵异题材"。
+      // genre 字段门禁只拦标签——正文写满通灵阴差而标签自报玄幻的创意照样放行，
+      // 灵感种子随后被方案层原样锁定展开，灵异内容一路穿透到全书方案。
+      // 此处按内容扫描：金手指/主角身份出现任一强特征词（题材身份级），或
+      // 钩子/简介/前五章出现 >=2 个强特征词，判灵异跑题剔除；勾了灵异/恐怖家族则跳过
+      if (!HORROR_FAMILY_RE.test(genreList.join(' '))) {
+        list = list.filter((it) => {
+          const coreText = [it.protagonist?.golden_finger, it.protagonist?.identity]
+            .filter(Boolean).join('\n');
+          const blobText = [
+            it.title, it.hook, it.logline, it.world_stage, it.core_contrast,
+            ...(Array.isArray(it.outline_H5) ? it.outline_H5 : [])
+          ].filter(Boolean).join('\n');
+          const coreHits = scanHorrorDrift(coreText);
+          const blobHits = scanHorrorDrift(blobText);
+          if (coreHits.length >= 1 || blobHits.length >= 2) {
+            const hit = coreHits[0] || blobHits[0];
+            send({ type: 'status', message: `已剔除灵异跑题的创意「${it.title}」（勾选题材不含灵异/恐怖，创意核心却写成「${hit}」类灵异设定），可点击重新生成补齐` });
+            return false;
+          }
+          return true;
         });
       }
 
@@ -3376,14 +3533,31 @@ ${axisBlock}
     // 或重写任一步失败都静默回退原列表交付；弱创意只定向重写（不整批重造）。
     // v1.4.121：确定性反模板预扫（正则零 LLM 成本必跑）——牺牲型代价金手指与
     // "惨案→查案"骨架靠提示词拉不住（v1.4.120 实证），检测侧硬拦并入弱创意重写。
-    const seedAllowsCost = /代价|寿命|记忆|献祭|折损|牺牲/.test(String((req.body || {}).seed || '') + String(locked.goldenFinger || ''));
+    // v1.4.145 否定语义感知：seed/锁定字段里出现"不要X/禁止X/避免X"是对 X 的排除要求。
+    // 旧实现直接 .test(seed)，用户写"不要预知未来"时 seed 含"预知"二字反而把预知流
+    // 门禁放行了（用户实报：灵感里说了不要这些设定，结果换了个方向又是这些类型）。
+    // 按标点分句逐句判定：句子含目标关键词且不含否定词，才视为用户主动要求而放行。
+    const seedAllowsByMention = (seedText, kwRe) => {
+      const s = String(seedText || '');
+      if (!s) return false;
+      const NEG_RE = /不要|不想|不能|不得|不准|不许|严禁|禁止|避免|别用|别写|别是|别搞|勿|忌|莫用|莫要|拒绝|排除|去掉|删掉|换掉|反对|没有|无[所谓需此]/;
+      return s.split(/[，。；！？、,;!?\n\r]+/).some((clause) => kwRe.test(clause) && !NEG_RE.test(clause));
+    };
+    const seedTextRaw = String((req.body || {}).seed || '');
+    const seedAndGf = seedTextRaw + ' ' + String(locked.goldenFinger || '');
+    const seedAllowsCost = seedAllowsByMention(seedAndGf, /代价|寿命|寿元|献祭|折损|牺牲/);
     const COST_ABUSE_RE = new RegExp(['寿元', '阳寿', '燃烧(生命|寿|血|修为)', '折损寿', '以(命|寿)换', '失去(记忆|神智|一段记忆)', '抹去(一段)?记忆', '献祭(情感|灵魂|爱人|寿)', '折损(心智|根基|情感|寿)', '透支(生命|寿)', '减寿|折寿', '(每次|每用|每施展一次)[^。]{0,12}(失忆|忘掉|忘记|折寿|减寿)'].join('|'));
     const gfBlobOf = (it) => [it?.protagonist?.golden_finger, it?.protagonist2?.golden_finger, it?.core_contrast, ...(Array.isArray(it?.selling_point) ? it.selling_point : [])].join(' ');
+    // v1.4.150 负债/自损措辞常写进 hook/logline 而金手指字段换隐喻词规避（实报：
+    // "利息逐期翻倍"藏在钩子、"债运"替"欠债"）——负债与自损两门扩扫 hook+logline
+    const gfFullBlobOf = (it) => [gfBlobOf(it), it?.hook, it?.logline].join(' ');
   // v1.4.125 扩容：除"查案/追凶"外，补"追查旧事"的非查案措辞变体——遗愿执行/
   // 未说出口的话/多年前旧事/尘封往事/翻旧账，用户实报这类骨架在非悬疑题材泛滥
   // v1.4.128 补漏：用户原话"把多少年前没说完的话说出来"含"没说完的话"——
   // 旧正则只匹配"没说出口的话/未说完的话"，两个分支各漏一半，合并为 (没|未)(说出口|说完)
-  const CASE_MAIN_RE = /查案|破案|查明(真相|内幕|真凶)|查清(真相|内幕)|追查(真相|凶手|幕后|旧事|当年)|调查(旧案|陈年|当年|往事)|翻(旧案|旧账)|寻找(真凶|凶手)|灭门|灭族|满门(被灭|被杀|被屠)|血案|(没|未)(说出口|说完)的话|(完成|执行|兑现)[^，。；]{0,4}遗愿|遗(愿|言)托付|替[^，。；]{0,6}(带话|传话|完成遗愿)|多年前(的)?(恩怨|旧事|悬案|秘密|真相|约定)|尘封(多年|已久)?的(秘密|往事|真相)|旧案重启|把[^，。；]{0,12}年的?(话|真相|秘密|冤情|委屈)[^，。；]{0,6}(说|讲|揭|亮|公之)|(憋|藏|忍|瞒|埋|窝|压)了?[^，。；]{0,8}年[^，。；]{0,14}(说出|说出口|揭开|曝光|爆发|摊牌|亮出|吐出|宣之于口|公之于众)|年的?(话|真相|秘密|冤情|委屈)[^，。；]{0,10}(终于|今天|今日|如今|此刻)/;
+  // v1.4.149 补漏：用户实报"翻案"式主线（"把被反咬的叛宗旧案整本掀翻"）——
+  // "翻旧案"三连字被拆开写成"旧案掀翻"躲过正则，补"翻案/旧案/沉冤/洗冤/昭雪"
+  const CASE_MAIN_RE = /查案|破案|查明(真相|内幕|真凶)|查清(真相|内幕)|追查(真相|凶手|幕后|旧事|当年)|调查(旧案|陈年|当年|往事)|翻(旧案|旧账)|翻案|(叛宗|蒙冤|被咬|被诬|沉寂)[^，。；]{0,6}旧案|旧案(掀翻|重启|翻)|沉冤|洗冤|昭雪|寻找(真凶|凶手)|灭门|灭族|满门(被灭|被杀|被屠)|血案|(没|未)(说出口|说完)的话|(完成|执行|兑现)[^，。；]{0,4}遗愿|遗(愿|言)托付|替[^，。；]{0,6}(带话|传话|完成遗愿)|多年前(的)?(恩怨|旧事|悬案|秘密|真相|约定)|尘封(多年|已久)?的(秘密|往事|真相)|旧案重启|把[^，。；]{0,12}年的?(话|真相|秘密|冤情|委屈)[^，。；]{0,6}(说|讲|揭|亮|公之)|(憋|藏|忍|瞒|埋|窝|压)了?[^，。；]{0,8}年[^，。；]{0,14}(说出|说出口|揭开|曝光|爆发|摊牌|亮出|吐出|宣之于口|公之于众)|年的?(话|真相|秘密|冤情|委屈)[^，。；]{0,10}(终于|今天|今日|如今|此刻)/;
   const mainBlobOf = (it) => [it?.logline, it?.hook, it?.story_engine?.central_question, it?.story_engine?.antagonist, ...(Array.isArray(it?.outline_H5) ? it.outline_H5 : [])].join(' ');
   const idBlobOf = (it) => [it?.protagonist?.identity, it?.protagonist2?.identity].filter(Boolean).join(' ');
   const isMysteryGenre = genreList.some((g) => /悬疑|推理|刑侦|侦探|探案/.test(g));
@@ -3396,20 +3570,60 @@ ${axisBlock}
   // v1.4.141 预知流门（用户实报：生成的创意全都有预知未来的能力，写滥且摧毁悬念）
   // 与杂役身份门（用户实报：主角不是杂役就是奴隶）——推演复盘轴的"预演/窥探因果"
   // 措辞与底层蛰伏档的"杂役/学徒"判例都在引导模型收敛到这两个方向，措辞已改，
-  // 确定性拦截兜底。用户 seed 明确要求预知/杂役类设定时放行（seedAllows 同款模式）。
-  const seedAllowsPrecog = /预知|预见|预言|先知|占卜|未卜先知|推演/.test(String((req.body || {}).seed || '') + String(locked.goldenFinger || ''));
-  const seedAllowsServile = /杂役|奴隶|奴仆|婢女|仆役|苦力|下人/.test(String((req.body || {}).seed || '') + String(locked.protagonist?.identity || '') + String(locked.protagonist2?.identity || ''));
+  // 确定性拦截兜底。用户 seed 明确要求（非否定句提及）预知/杂役类设定时放行
+  // （v1.4.145 起走 seedAllowsByMention 否定感知判定，"不要预知"不再误放行）。
+  const seedAllowsPrecog = seedAllowsByMention(seedAndGf, /预知|预见|预言|先知|占卜|未卜先知|推演/);
+  const seedAllowsServile = seedAllowsByMention(seedTextRaw + ' ' + String(locked.protagonist?.identity || '') + ' ' + String(locked.protagonist2?.identity || ''), /杂役|奴隶|奴仆|婢女|仆役|苦力|下人/);
+  const seedAllowsDevour = seedAllowsByMention(seedAndGf, /吞噬|吞纳|掠夺|炼化/);
+  const seedAllowsWeakness = seedAllowsByMention(seedAndGf, /弱点|破绽|命门|死穴|罩门|软肋|要害/);
+  // v1.4.150 无师自通门放行：用户想法框明确要"天才人设/无师自通"时用户原意优先
+  const seedAllowsUntaught = seedAllowsByMention(seedAndGf, /无师自通|天才|天赋异禀|天生|全知/);
+  // v1.4.149 负债型/自损型金手指门的放行开关：用户想法框明确要"还债/反噬"类
+  // 题材（如"写一个负债翻身的反派故事"）时用户原意优先，门禁让路
+  const seedAllowsDebt = seedAllowsByMention(seedAndGf, /欠债|还债|偿债|讨债|催债|分期|赊|负债|债/);
+  const seedAllowsBacklash = seedAllowsByMention(seedAndGf, /反噬|噬灵|寄生|以债|代价/);
+  // v1.4.150 万物通灵门放行开关：用户想法框明确要"听物/通灵万物"类设定时放行
+  const seedAllowsObjectVoice = seedAllowsByMention(seedAndGf, /听见.{0,4}(物品|器物|遗物)|物品.{0,4}(声音|记忆)|万物通灵|通灵|听物/);
   const PRECOG_RE = /预知(未来|明天|明日|危险|祸事|危局|成败|胜负|凶吉)|预见(未来|明天|明日)|预言|先知|未卜先知|梦见(未来|明天|明日)|梦(到|见)[^。；]{0,6}(即将|将要|未来|明日)|看见[^。；]{0,4}未来|看到[^。；]{0,4}未来|窥探(因果|天机)|窥见(未来|天机)|预演(未来|明日)|占卜|卜卦|掐指一算|洞悉(未来|天机)|知晓(未来|天机)/;
+  // v1.4.150 穿书反派流：PRECOG_RE 的"先知"裸词会误拦"剧情先知"——那是"读过原书"的
+  // 记忆型元信息，与超自然预知是两回事。穿书反派题材下先把合法元信息片段剔除再测门
+  const VILLAIN_META_RE = /(剧情|原书|原著|原作|全书)先知|看过(原书|原著|这本书|全书)|(记得|知道|知晓|熟记)(了)?(原书|原著|书中|全书|这本)(的)?(全部)?(剧情|走向|结局|内容|大纲|剧情走向)|熟读(原书|原著|全书)/;
   const SERVILE_ID_RE = /杂役|奴仆|奴隶|婢女|仆役|苦力|下人/;
+  // v1.4.145 吞噬掠夺流门（v1.4.139 的正则在独立块里定义后从未被应用——死代码，
+  // 吞噬流创意从这道门畅通无阻地通过，用户实报"加了不要这种设定又加上了"）。
+  // 四类分支只命中"以人（敌人/对手/死者等）为源"的夺取形态，"炼化妖丹/吸收灵气/
+  // 吸收古籍记忆"等以物为源的合法设定不误伤。
+  const DEVOUR_RE = new RegExp([
+    '(吞噬|吞纳|吞掉|掠夺|夺取|夺走|炼化|吸收|汲取)[^。！？\\n]{0,10}(他人|别人|敌人|对手|对方|死者|亡者|尸体|活人|众生|万敌|目标|长老|师尊|师父|师傅|前辈|宗主|掌门|武者|修士|强者|大能|仙人|他|她|其)[^。！？\\n]{0,8}(修为|记忆|神魂|灵魂|血脉|气运|功力|境界|实力|能力|天赋|寿元)',
+    '(他人|别人|敌人|对手|对方|死者|亡者|活人)[^。！？\\n]{0,4}(的)?[^。！？\\n]{0,4}(修为|记忆|神魂|灵魂|血脉|气运|功力|境界|实力)[^。！？\\n]{0,6}(吞噬|吞纳|掠夺|夺取|夺走|炼化|吸收|汲取)',
+    '(杀死|击败|斩杀|击杀|杀掉|灭杀|宰)[^。！？\\n]{0,12}(吞噬|吞纳|掠夺|夺取|炼化|吸收|汲取)',
+    '(修为|记忆|神魂|灵魂|血脉|气运|功力|境界|实力)[^。！？\\n]{0,4}(被|遭|给)[^。！？\\n]{0,8}(吞噬|吞纳|掠夺|夺走|炼化|吸收|汲取)'
+  ].join('|'));
+  // v1.4.145 弱点透视流门（用户实报：金手指全都能直接看到敌人的弱点）。即时视觉型
+  // 弱点获取（看穿/看破/透视/看见 + 弱点/命门/死穴/罩门/软肋/要害）与复盘分析型
+  // （"复盘找出对手破绽"）区分开：前者零成本全知摧毁博弈，后者才留有博弈空间。
+  const WEAKNESS_RE = new RegExp([
+    '(透视|看穿|看破|看透|洞穿)[^。！？\\n]{0,10}(弱点|破绽|命门|死穴|罩门|软肋|要害)',
+    '(看见|看到|看出|直视|洞察)[^。！？\\n]{0,10}(弱点|命门|死穴|罩门|软肋|要害)',
+    '(弱点|命门|死穴|罩门|软肋|要害)[^。！？\\n]{0,3}(透视|可视化|高亮|自动显形|一览无余)',
+    '(眼睛|双目|目光|瞳|视觉|视界|眼中)[^。！？\\n]{0,8}(弱点|命门|死穴|罩门|软肋|要害)',
+    // v1.4.150 无前缀动词形态（实报回归："规则漏洞在他面前无所遁形"/"弱点统计"）
+    '弱点(统计|面板|清单|图鉴|库|排行)',
+    '(规则漏洞|破绽|弱点|要害|丹方真伪)[^。！？\\n]{0,8}(无所遁形|纤毫毕现|尽收眼底|无处可藏|无所隐藏)'
+  ].join('|'));
+  // v1.4.150 无师自通门（用户实报：白起 16 岁没读过书没学过，却对带兵打仗/操练阵型
+  // 无师自通、一眼看穿阵型破绽——能力无来源违反常识因果）。拦"无师自通/天生全知"式
+  // 无出处的全能；用户想法框明确要天赋流（如点名"天才人设"）时放行
+  const UNTAUGHT_RE = /无师自通|天生(全知|就会|精通|通晓)|不学(自通|而会|自会)|(没|未曾|未经|从未|不经)(读过|学过|拜师|受过|传授|学习)[^。！？\n]{0,12}(却|竟|就能|便能|自然|无师)/;
   // v1.4.142 校园比赛门（用户再次实报"校园言情生成的全是比赛"——v1.4.87 实报过
   // 一次，提示词禁令与冲突池换池都挡不住模型把校园语境具象化成竞赛）。
   // 勾竞技/体育/电竞题材或 seed 点名比赛时放行。
-  const seedAllowsContest = /比赛|竞赛|大赛|竞技|体育|电竞|球赛|赛道/.test(String((req.body || {}).seed || '') + String(locked.goldenFinger || ''));
+  const seedAllowsContest = seedAllowsByMention(String((req.body || {}).seed || '') + ' ' + String(locked.goldenFinger || ''), /比赛|竞赛|大赛|竞技|体育|电竞|球赛|赛道/);
   const isSportsGenre = genreList.some((g) => /竞技|体育|电竞|球类|赛车/.test(g));
   const CONTEST_RE = /比赛|竞赛|大赛|锦标赛|选拔赛|比武大会|擂台赛|排位赛|争夺赛|挑战赛|竞技赛|夺冠|冲击名次|名次就是|决赛/;
-    const reviewAndRewrite = async (list) => {
-      if (!Array.isArray(list) || !list.length) return list;
-      if (elapsedMs() > IDEAS_TIME_BUDGET_MS) return list; // 整体预算耗尽才全跳过（预扫是正则，成本为零）
+    // v1.4.145 确定性预扫抽成独立函数：定向重写可能再次产出吞噬/预知/弱点透视型
+    // 金手指（写滥模板的训练偏置极强），重写产物需要用同一把尺复核。
+    const deterministicWeakScan = (list) => {
       const weakIdx = [];
       const reasons = [];
       // 预扫一：牺牲型代价金手指（用户灵感自己要求代价的放行）
@@ -3418,9 +3632,27 @@ ${axisBlock}
         if (!seedAllowsCost && COST_ABUSE_RE.test(gfBlobOf(it))) {
           weakIdx.push(i);
           reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指写成了"每次使用要付出寿命/记忆/根基"式牺牲型代价——主流网文无此设计，限制必须走成长线（等级/次数/冷却/解锁条件/可再生资源消耗），金手指的每一次使用都不让主角变弱`);
-        } else if (!seedAllowsPrecog && PRECOG_RE.test(gfBlobOf(it))) {
+        } else if (!seedAllowsDebt && GF_DEBT_RE.test(gfFullBlobOf(it))) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指写成了"欠债分期/被催收/逐期涨价"负债型（用户实报：还债式金手指毫无看点，不符合网文市场）——主角靠金手指借力还债是被债务追着走的负资产故事，读者要看的是"赚"不是"还"。重写金手指为净收益方向：每次动用都让主角变强、赚到或占先（白得至宝/面板结算/资源滚雪球），限制走成长线，债务最多作开局处境的背景引子，不得成为金手指的运作机制`);
+        } else if (!seedAllowsBacklash && scanGfSelfMaim(gfFullBlobOf(it)).length >= 2) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指写成了"反噬本命/噬灵/耗灵极巨/处处读不了"自损残废型（用户实报：这类自我阉割式金手指毫无看点）——金手指是爽点发动机，把主角的负担当设计是文人化废稿。重写限制为成长线（等级/次数/冷却/解锁条件）与策略空间：信息与力量必须够主角赢下眼前这一局，能力的每一次升级都要带来新的爽点兑现方式`);
+        } else if (!seedAllowsObjectVoice && GF_OBJECT_VOICE_RE.test(gfBlobOf(it))) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指写成了"听见物品声音/读取物品记忆/万物通灵"式万能信息外挂（用户实报：玄幻/灵异全是这类，泛滥且零博弈）——任何物品都能开口说话等于零成本全知，没有博弈就没有看点。重写金手指的信息来源：信息优势必须有获取成本与边界（靠观察/分析/打听/推演渐进获得，允许误判与信息过期），或者干脆换掉信息流方向（至宝养成/面板数值/资源滚雪球式白得型）；与一个特定的共生伙伴（一柄剑灵/一只契约兽）磨合协作是合法的共生增幅形态，与"万物皆可对话"的通灵外挂是两回事`);
+        } else if (!seedAllowsPrecog && PRECOG_RE.test(isVillainTrans ? String(gfBlobOf(it)).replace(VILLAIN_META_RE, '【元信息已剔除】') : gfBlobOf(it))) {
           weakIdx.push(i);
           reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指撞"预知未来/预见/预言/占卜/窥探天机"预知流模板——写滥且直接摧毁悬念：知道未来就没有博弈（用户实报：全都有预知未来的能力，毫无看点）。重写必须换掉信息来源：信息优势的推演对象只能是已发生的过去与在场可得的当下信息（对手的习惯/账目的破绽/现场的痕迹/规则的漏洞），靠解读与分析占先，严禁"看见未来"式能力`);
+        } else if (!seedAllowsDevour && DEVOUR_RE.test(gfBlobOf(it))) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指撞"从他人身上吞噬/掠夺/炼化修为记忆"吞噬流模板（用户实报：生成的玄幻全是杀死别人吞噬掠夺修为和记忆，加了不要这种设定又加上了）——重写金手指：吞噬/炼化类动作只能以无主之物（兵器残片/材料/灵气/妖兽内丹）为对象，严禁以活人、死者为源，或者干脆换一条与夺取他人能力完全不同的能力路线`);
+        } else if (!seedAllowsWeakness && WEAKNESS_RE.test(gfFullBlobOf(it))) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：金手指是"直接看见/看穿/看破敌人弱点/命门"的弱点透视流模板（用户实报：金手指全都能直接看到敌人的弱点，零成本全知摧毁博弈，毫无看点）——重写信息类金手指：对手的破绽只能通过观察、复盘、打听渐进缩小范围（允许误判与信息过期，靠分析和赌判断占先），严禁任何"一眼看穿真实弱点/弱点自动高亮"式即时视觉能力`);
+        } else if (!seedAllowsUntaught && UNTAUGHT_RE.test(gfFullBlobOf(it))) {
+          weakIdx.push(i);
+          reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：主角能力写成"没读过书/没学过却无师自通"（用户实报：白起 16 岁没读过书没学过，却对带兵打仗、操练阵型无师自通还能一眼看穿阵型破绽——违反常识因果）——能力必须有来源：会打仗是读过兵书+行伍实战磨出来的，会经商是跟过账房/跑过商路的，会武艺是练出来的。天才也要写出天才的来路（学得快、记得牢、一点就透，仍然要有学与练的过程）；"天生就会/无师自通"是文人偷懒废稿。重写主角设定：写出能力的来源（家传/师承/苦学/实战磨砺/金手指明确赋予的能力面），历史/现实题材尤其严禁任何无出处的全能`);
         } else if (!seedAllowsServile && SERVILE_ID_RE.test(idBlobOf(it))) {
           weakIdx.push(i);
           reasons.push(`创意${i + 1}《${String(it.title || '').slice(0, 20)}》：主角身份写成杂役/奴仆/奴隶/婢女/下人类写滥底层身份（用户实报：不是杂役就是奴隶，毫无看点）——重写主角身份：档位可以保留，具体身份必须换成有独立手艺/技能/信息面/资源接触面的位置（身份本身要能带来一个别人拿不到的东西，比如暗桩消息贩子的线人网络、镖局趟子手的押镖路线、当铺朝奉的鉴宝眼力）`);
@@ -3496,14 +3728,15 @@ ${axisBlock}
           }
         }
       }
-      // 预扫 1.7：吞噬掠夺流硬伤（v1.4.139，确定性）。用户实报"生成的玄幻都是
-      // 杀死别人吞噬掠夺修为和记忆，加了不要这种设定又加上了"——吞噬流在玄幻
-      // 分类高度泛滥，提示词禁令挡不住训练偏置，必须确定性拦截。双词共现判定：
-      // （吞噬/吞纳/掠夺/炼化/吸收/汲取）+（修为/记忆/神魂/灵魂/血脉/气运/功力/境界/实力）
-      // 同句出现才命中——"吞兵器/炼化妖丹/吸收灵气"等以物为源的合法设定不误伤。
-      {
-        const DEVOUR_RE = /(吞噬|吞纳|吞掉|掠夺|夺取|夺走|炼化|吸收|汲取)[^。！？\n]{0,14}(修为|记忆|神魂|灵魂|血脉|气运|功力|境界|实力)|(修为|记忆|神魂|灵魂|血脉|气运|功力)[^。！？\n]{0,8}(吞噬|吞纳|掠夺|夺取|夺走|炼化|吸收|汲取)/;
-      }
+      return { weakIdx, reasons };
+    };
+    // v1.4.145：吞噬流/预知流/弱点透视流正则（DEVOUR_RE/PRECOG_RE/WEAKNESS_RE）定义在
+    // 上方常量区、在 deterministicWeakScan 的逐条判定链里应用。v1.4.139 曾把 DEVOUR_RE
+    // 定义在独立块里从未执行（死代码），吞噬流创意从这道门畅通无阻，本次修正。
+    const reviewAndRewrite = async (list, depth = 0) => {
+      if (!Array.isArray(list) || !list.length) return list;
+      if (elapsedMs() > IDEAS_TIME_BUDGET_MS) return list; // 整体预算耗尽才全跳过（预扫是正则，成本为零）
+      const { weakIdx, reasons } = deterministicWeakScan(list);
       // 预扫二：LLM 评审兜底（时间预算允许时），与预扫一并集
       if (elapsedMs() <= IDEAS_TIME_BUDGET_MS * 0.6) {
         // v1.4.129：评审是非流式静默调用（30-90 秒无任何反馈），必须显式告知用户
@@ -3540,7 +3773,7 @@ ${axisBlock}
       if (!weakIdx.length) return list;
       send({ type: 'status', message: `质量评审发现 ${weakIdx.length} 个创意不达标，正在定向重写…` });
       const weakList = weakIdx.map((i) => list[i]);
-      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；严禁吞噬流——金手指不得是"杀死/击败他人后吞噬、掠夺、炼化、吸收对方修为/记忆/神魂/灵魂/血脉/气运/功力"类设定，吞噬/炼化类动作只能以无主之物（兵器残片/材料/灵气/妖兽内丹）为对象，严禁以活人、死者为源；严禁"憋了X年/藏了X年的话（秘密/真相）今天终于说出来/爆发"式回望钩子——隐忍与旧事只能作主角背景，钩子必须改写成当下正在发生的对抗事件（谁在眼前、争夺什么、退一步立刻失去什么）；严禁预知流金手指——不得是"预知未来/预见/预言/未卜先知/占卜/窥探天机/梦见未来"类设定（知道未来就没有博弈），信息优势的推演对象只能是已发生的过去与在场可得的当下信息；主角身份严禁写成杂役/奴仆/奴隶/婢女/下人类写滥底层身份——具体身份必须有独立手艺/技能/信息面/资源接触面（身份本身要能带来一个别人拿不到的东西）；金手指必须自带可反复使用的成长线（收集什么/升级什么/解锁什么），一次性奇遇或纯被动属性不算完整金手指；校园青春题材严禁把"比赛/竞赛/夺冠"当主线（比赛只能当一个场景事件，主线从关系拉扯/家庭阻力/梦想撕扯/成长同盟类骨架里选）；每条创意的钩子要能看见一个具体的预期爽点/反转点，世界观舞台按分配形态落地且批内互不相同；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比/宗门博弈/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）；重写后的每条创意必须与本批其他创意及用户已生成过的创意明显不同——主角身份档位/金手指成长模式/主线骨架/优势机制/冲突形态/开局行动路径至少两项换新（身份档位指社会位置形态如底层蛰伏/陨落重起/伪装潜伏/体制内新人，金手指成长模式指积累蓄势/万法熔铸/规则洞察/赋予承诺/交易对价/推演复盘这类能力成长骨架——具体能力不同但模式相同不算换新），世界观专有设定（王朝/宗门/机构/地名）严禁与本批其他创意重名，严禁只换名字换皮。用户想法框里明确写出"不要/禁止/避免"的要求，重写结果同样不得违反。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
+      const rewritePrompt = `${userPrompt}\n\n【定向重写任务——质量评审未通过】\n以下 ${weakList.length} 个创意未通过质量评审，请逐条重写（只输出重写后的完整创意 JSON 数组，数组长度必须等于 ${weakList.length}，不要输出其他文字）。重写必须同时满足：hook 让人立刻想追问"然后呢"，且严禁灭门/灭族/满门被杀惨案开局；金手指限制用成长线表达（等级/次数/冷却/解锁条件/可再生资源消耗），每一次使用都不让主角付出自身损耗；严禁负债型金手指——"欠债分期/被催收/逐期涨价/过期锁技艺"是被债务追着走的负资产故事（用户实报还债式金手指毫无看点），金手指必须净收益（每次动用都让主角变强/赚到/占先），债务最多作开局背景引子；严禁自损残废型金手指——"反噬本命/噬灵/耗灵极巨/读不了这看不见那"的自我阉割是文人化废稿，限制只写等级/次数/冷却/解锁条件且是策略空间；严禁万物通灵型金手指——"听见物品声音/读取物品记忆/万物皆可对话"是零成本全知的万能信息外挂（用户实报：玄幻/灵异全是这类），信息优势必须有获取成本与边界（观察/分析/推演渐进获得），或换掉信息流方向（至宝养成/面板数值/资源滚雪球），与特定共生伙伴（剑灵/契约兽）磨合协作不算通灵；hook 必须含"当场兑现"的爽点时刻（当众打脸/越级反杀/宝物到手/身份曝光镇全场至少其一），主角是主动出手方与获胜方，开局第一战占上风——出手即被反咬、结尾停在"被围/被烧/被架住"的钩子是废稿；严禁把"翻旧案/查冤屈/考古式昭雪"当玄幻主线（用户实报翻案式低质量）——旧冤只能作复仇雪耻的引子，主线是当下碾压翻盘；严禁吞噬流——金手指不得是"杀死/击败他人后吞噬、掠夺、炼化、吸收对方修为/记忆/神魂/灵魂/血脉/气运/功力"类设定，吞噬/炼化类动作只能以无主之物（兵器残片/材料/灵气/妖兽内丹）为对象，严禁以活人、死者为源；严禁"憋了X年/藏了X年的话（秘密/真相）今天终于说出来/爆发"式回望钩子——隐忍与旧事只能作主角背景，钩子必须改写成当下正在发生的对抗事件（谁在眼前、争夺什么、退一步立刻失去什么）；严禁预知流金手指——不得是"预知未来/预见/预言/未卜先知/占卜/窥探天机/梦见未来"类设定（知道未来就没有博弈），信息优势的推演对象只能是已发生的过去与在场可得的当下信息；严禁弱点透视流金手指——不得是"直接看见/看穿/看破/透视敌人或万物的弱点/命门/死穴/罩门"式即时视觉能力（用户实报：金手指全都能直接看到敌人的弱点，零成本全知摧毁博弈），对手的破绽只能通过观察/复盘/打听渐进缩小范围，允许误判与信息过期；主角身份严禁写成杂役/奴仆/奴隶/婢女/下人类写滥底层身份——具体身份必须有独立手艺/技能/信息面/资源接触面（身份本身要能带来一个别人拿不到的东西）；主角身份不必挤在底层——世家神子/宗门真传/天骄妖孽/将门虎子等高位开局同样有市场，高位身份的火坑（夺嫡/联姻/被觊觎天赋/被家族当筹码）是更锋利的冲突源，严禁整批全是底层打工手艺人；金手指必须自带可反复使用的成长线（收集什么/升级什么/解锁什么），一次性奇遇或纯被动属性不算完整金手指；校园青春题材严禁把"比赛/竞赛/夺冠"当主线（比赛只能当一个场景事件，主线从关系拉扯/家庭阻力/梦想撕扯/成长同盟类骨架里选——番茄/七猫校园大盘主线是欢喜冤家/双向暗恋/青梅竹马/误会拉扯）；每条创意的钩子要能看见一个具体的预期爽点/反转点，世界观舞台按分配形态落地且批内互不相同；主线用对抗/争夺/博弈推进（非悬疑题材严禁查案/追凶/追查旧事/遗愿执行骨架，冲突发生在正在进行的利害上），玄幻题材冲突从资源争夺/大比争锋/天骄对决/夺宝机缘/除名翻盘/势力攻防里选；主角能调动的资源与权限必须和身份地位匹配（新人只有新人够得着的资源，行业级资源必须有具体来路）；主角目标/赌注是"改变命运"级且有具体升阶里程碑；世界观有 2-3 个制衡势力与体系能力上限（起点与天花板差距明显）；因果与常理成立（为什么是主角/为什么是现在/机构按常理运转）；重写后的每条创意必须与本批其他创意及用户已生成过的创意明显不同——主角身份档位/金手指成长模式/主线骨架/优势机制/冲突形态/开局行动路径至少两项换新（身份档位指社会位置形态如底层蛰伏/陨落重起/天骄妖孽/世家贵子/伪装潜伏/体制内新人，金手指成长模式指积累蓄势/万法熔铸/规则洞察/赋予承诺/至宝养成/面板数值/交易套利/推演复盘/共生增幅这类能力成长骨架——具体能力不同但模式相同不算换新），世界观专有设定（王朝/宗门/机构/地名）严禁与本批其他创意重名，严禁只换名字换皮。用户想法框里明确写出"不要/禁止/避免"的要求，重写结果同样不得违反。其余字段结构与格式要求不变。\n\n【待重写创意】\n${JSON.stringify(weakList.map((it, i) => ({ index: i, ...it })))}\n\n【评审原因】\n${reasons.map((r2, i2) => `${i2 + 1}. ${r2}`).join('\n')}`;
       try {
         const out = await runIdeaGen(rewritePrompt, '正在定向重写不达标创意');
         const rewritten = extractArray(out);
@@ -3550,6 +3783,15 @@ ${axisBlock}
         const merged = list.slice();
         for (let k = 0; k < weakIdx.length && k < gatedRewritten.length; k++) {
           merged[weakIdx[k]] = { ...gatedRewritten[k], id: list[weakIdx[k]].id }; // 保留原 id，前端选中态不丢
+        }
+        // v1.4.145 重写产物复核：定向重写可能再次产出吞噬/预知/弱点透视型金手指
+        // （写滥模板的训练偏置极强），对合并结果再跑一次确定性扫描，仍有命中且
+        // 预算允许时再修一轮（深度限制 1，最多两轮重写防死循环）。
+        if (depth < 1) {
+          const reDet = deterministicWeakScan(merged);
+          if (reDet.weakIdx.length && elapsedMs() <= IDEAS_TIME_BUDGET_MS) {
+            return reviewAndRewrite(merged, depth + 1);
+          }
         }
         return merged;
       } catch { return list; }
@@ -3986,7 +4228,14 @@ async function applyPlan(novel, plan, opts = {}) {
   const target = opts.target || novel.target_chapters || 20;
   const concept = opts.concept || novel.concept || '';
   const title = String(plan.title || novel.title || '未命名').trim();
-  const genreV = String(plan.genre || novel.genre || '').trim();
+  // v1.4.148 题材回写守卫：plan.genre 每个题材词都必须能在勾选题材全集/原题材标签中
+  // 找到出处才允许覆写 novel.genre，否则保留原标签——漂移的方案（如勾玄幻出灵异）
+  // 不再把整本书的题材标签一起带偏，下游章节生成/题材指南注入也不会跟着错题材走
+  const genreV = conformPlanGenre(
+    String(plan.genre || '').trim(),
+    String(novel.genre || '').trim(),
+    String(novel.checked_genres || '').trim()
+  ).trim();
   const worldView = String(plan.world_view || '').trim();
   const outline = String(plan.outline || '').trim();
   // novel.story_arcs 已被 getNovel 解析为数组，直接绑定会抛
@@ -4260,6 +4509,41 @@ ${chars}
 ${rels}`;
 }
 
+// v1.5.17 Token 瘦身（用户实报"生成创作方案太耗 Token"）：细纲批的骨架上下文精简版。
+// 完整 brief（世界观全文+大纲全文+角色全设定，~2.5K tokens）在每个细纲批全量重发，
+// 200 章书 40 个细纲批 ≈ 100K+ tokens 纯重复开销。细纲是场景级展开，需要的上下文
+// 是：本批所属卷目标 + 主要人物名册 + 一句话世界观，完整设定留给分章批。
+// 瘦身后单批 ~1K tokens，整书细纲阶段省 50-70% 输入。
+function buildSkeletonBriefLite(s, fromCh, toCh) {
+  const chars = Array.isArray(s.characters)
+    ? s.characters.slice(0, 20).map((c) => `- ${c.name}（${c.role_type || '配角'}）`).join('\n')
+    : '';
+  const rels = Array.isArray(s.relationships)
+    ? s.relationships.slice(0, 20).map((r) => `- ${r.a} —${r.relation_type || '关系'}→ ${r.b}`).join('\n')
+    : '';
+  // 本批覆盖的卷（chapter_range 解析出起止并与批区间求交）
+  let volBlock = '';
+  const vols = Array.isArray(s.volumes)
+    ? s.volumes
+      .map((v) => {
+        const m = String(v?.chapter_range || '').match(/(\d+)\s*[-—~至到]\s*(\d+)/);
+        return m ? { v, start: Number(m[1]), end: Number(m[2]) } : null;
+      })
+      .filter(Boolean)
+    : [];
+  const hit = vols.find((x) => x.start <= toCh && x.end >= fromCh);
+  if (hit) {
+    volBlock = `\n本批所属卷：「${String(hit.v.name || '').slice(0, 30)}」\n本卷目标：${String(hit.v.goal || '').slice(0, 80)}\n本卷卷末钩子：${String(hit.v.end_hook || '').slice(0, 60)}`;
+  }
+  return `书名：${s.title || '未命名'}（类型：${s.genre || ''}）
+世界观要点：${String(s.world_view || '').slice(0, 200)}
+主线概要：${String(s.outline || '').slice(0, 300)}${volBlock}
+主要角色：
+${chars || '（无）'}
+人物关系：
+${rels || '（无）'}`;
+}
+
 // 把当前方案组装成文本快照（供修订时作为上下文）
 function buildPlanSnapshot(novel) {
   const chars = getCharacters(novel.id);
@@ -4302,6 +4586,9 @@ router.post('/novels/:id/plan', async (req, res) => {
   const novel = getNovel(req.params.id);
   if (!novel) return res.status(404).json({ error: '小说不存在' });
   const { concept, genre, chapterWordCount, targetChapters, stylePresets, lengthClass, protagonistName, heroineName, referenceNotes } = req.body || {};
+  // v1.4.150 断点续跑：上次生成中断（断网/超时/余额耗尽）时，前端确认后续传 resume——
+  // 骨架与已规划章节从 plan_progress 恢复，从断点批次继续，20-50 分钟长任务不再整体白跑
+  const resume = !!(req.body || {}).resume;
   const { config, error } = requireLLM();
   if (error) return res.status(400).json({ error: error.message });
 
@@ -4403,9 +4690,15 @@ const conceptRule = buildConceptFidelityRule(conceptText);
 const mainGenre = String(genre || novel.genre || '').trim();
 const checkedList = String(novel.checked_genres || '').split(',').map((s) => s.trim()).filter(Boolean);
 const extraChecked = mainGenre ? checkedList.filter((g) => !mainGenre.includes(g)) : checkedList;
+// v1.4.148：单题材勾选此前不注入任何边界块（extraChecked 为空 → 块为空），
+// "只勾玄幻"的书在方案层没有任何题材约束兜底——LLM 漂到灵异也无人拦
 const checkedGenresBlock = extraChecked.length
   ? `\n【勾选题材全集】用户为本书勾选的题材：${checkedList.join('、')}。本书主题材为：${mainGenre}。主题材决定全书基调与主线，其余勾选题材必须以副线、舞台或关系线的形式自然融入方案（在 world_view/outline/人物中可见），严禁只写主题材而丢掉其余勾选题材，也严禁引入勾选范围之外的题材元素。`
-  : '';
+  : checkedList.length
+    ? `\n【题材边界】用户为本书勾选的题材只有「${mainGenre || checkedList.join('、')}」。全书全部设定——金手指、力量体系、主角身份、主线冲突、世界观生态——必须落在该题材的类型范围内；勾选范围之外的题材元素（尤其灵异/恐怖/惊悚/克苏鲁/规则怪谈/民俗恐怖）未经勾选严禁作为金手指、主线冲突或全书基调出现。`
+    : '';
+// v1.4.148 超凡题材正面锚：玄幻书必须有"修炼生态"的正向定义 + 未勾选灵异的负面禁令
+const fantasyAnchorBlock = buildFantasyGenreAnchor(mainGenre);
 const userPrompt = `${conceptRule}
 ${existingBlock ? `\n${existingBlock}\n` : ''}
 【方案参数】
@@ -4420,6 +4713,7 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
 
 【题材边界强调】所选类型为：${genre || novel.genre || '未指定'}。若其中不含玄幻/仙侠/修真/修仙/灵异/异能/科幻/西幻等超凡标签，则本书为现实向，力量体系只能是武功谋略，严禁把"学习/修炼"写成玄幻修仙境界（灵气、金丹、元婴、御剑等等一概禁止），严禁掺入血脉觉醒、灵根、传承记忆等玄幻绑定型设定；意外死亡穿越也不是获得超凡能力的理由。${/系统|金手指|数据流/.test(genre || novel.genre || '') ? '用户已勾选系统题材：系统/面板/任务等金手指机制按所选设定展开（纯系统载体，严禁掺血脉/灵根/法宝等玄幻元素）。' : /穿越|重生/.test(genre || novel.genre || '') ? '用户勾选了穿越/重生但未勾选系统与玄幻题材：主角的全部优势必须落在现代人知识/技能/记忆/信息差上，且知识边界要写实（懂什么、不懂什么、为什么懂）。穿越主角开局必须举目无亲：没有亲人朋友家人、没有任何恩情仇恨等既有关系，穿越是身穿而非魂穿/夺舍/附身（孤家寡人是穿越文硬底线，违反即废稿）。严禁出现神秘人物/神秘老人/残魂/器物有灵/神秘力量交换等超自然载体——"神秘老商人帮主角、每帮一次老去一岁"这类设定就是超自然载体，属于废稿。' : ''}
   ${buildPlanGenreConformity(genre || novel.genre || '')}
+  ${fantasyAnchorBlock}
   ${checkedGenresBlock}
   
   【灵感种子锁定】
@@ -4442,7 +4736,11 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
   const skeletonMaxOut = Math.min(Math.max(maxOut, 12288), 16384);
   // 章节规划批次输出上限按批大小估算：30 章 × 5 字段中文 JSON ≈ 400 token/章（约 9k-12k tokens），
   // 旧的固定 min(maxOut,4096) 必然截断——截断的 JSON 无法解析，是"格式错误→重试 5 次→整批占位降级"的主根因
-  const PLAN_BATCH = target >= 200 ? 30 : 20;
+  // v1.4.152（用户实报"两千章方案连续中途中断"）：超长篇批次减负——30 章/批的输出
+  // （5-8k tokens）对慢/限流网关单批耗时过长，批次间失败重试叠加上 30 分钟停滞检测
+  // 易被判停滞而占位收尾（用户视角"生成的途中突然中断"）。超大目标减为 20 章/批
+  // （单批输出小、成功率高、重试快），停滞阈值同步放宽
+  const PLAN_BATCH = target >= 800 ? 20 : (target >= 200 ? 30 : 20);
   const chapterMaxOut = Math.min(Math.max(maxOut, PLAN_BATCH * 420), 16384);
   // 流式生成并把内容透传给前端（进度可见），返回完整文本
   // 单批次 idle 超时：3 分钟无数据则判定超时
@@ -4490,7 +4788,10 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
   // 让"慢但在动"的批次不会误触发停滞）。初值 0 表示停滞检测未启用
   let planLastProgressAt = 0;
   const jsonFrom = async (messages, label, mt = maxOut, opts = {}) => {
-    const maxAttempts = Number(opts.maxAttempts) > 0 ? opts.maxAttempts : 5;
+    // v1.5.17 Token 瘦身（用户实报"生成创作方案太耗 Token"）：默认重试 5→3。
+    // 每次重试都全量重发大请求（骨架 ~10-15K tokens），第 4、5 次重试成功率极低、
+    // 纯烧 token；显式传 maxAttempts 的调用（细纲批 3 次、修正 2 次）不受影响
+    const maxAttempts = Number(opts.maxAttempts) > 0 ? opts.maxAttempts : 3;
     const cap = Number(opts.cap) > 0 ? opts.cap : maxOut;
     let lastText = '';
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -4618,15 +4919,19 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
     // 基线 120 分钟 + 超出 200 章的部分每章追加 0.5 分钟，上限 10 小时；另有 30 分钟无进展停滞检测（网关挂死场景），
     // 健康的慢生成不会误杀，只有真挂死才提前占位收尾。
     const PLAN_DEADLINE_MS = Math.min(120 * 60 * 1000 + Math.max(0, target - 200) * 30 * 1000, 600 * 60 * 1000);
-    const PLAN_STALL_MS = 30 * 60 * 1000;
+    // v1.4.152：超长篇（≥500 章）停滞阈值放宽到 60 分钟——大输出批次在慢/限流网关
+    // 上单批重试极耗时，30 分钟易误杀（用户实报"生成的途中突然中断"即被停滞检测占位收尾）
+    const PLAN_STALL_MS = target >= 500 ? 60 * 60 * 1000 : 30 * 60 * 1000;
     const planDeadline = Date.now() + PLAN_DEADLINE_MS;
     planLastProgressAt = Date.now();
     const isPlanOverdue = () => Date.now() > planDeadline;
     const isPlanStalled = () => planLastProgressAt > 0 && Date.now() - planLastProgressAt > PLAN_STALL_MS;
     planDeadlineTs = planDeadline;
     planHeartbeatFn = () => heartbeatJob(job.id);
-    const estimatedBatches = Math.ceil(target / 30);
-    send({ type: 'status', message: `开始生成方案（目标 ${target} 章，预计 ${estimatedBatches} 批，逐批完成）…` });
+    const estimatedBatches = Math.ceil(target / PLAN_BATCH);
+    // v1.4.152 按卷分段并发：卷划分有效时段间并行（最多 3 路），段内串行保连贯——
+    // 用户实报 1000+ 章串行 50+ 批 5 小时未完，并发后总耗时约除以并发路数
+    send({ type: 'status', message: `开始生成方案（目标 ${target} 章，预计 ${estimatedBatches} 批，骨架卷划分有效时多路并行完成）…` });
     send({ type: 'progress', progress: 8, message: '正在构思世界观、角色与剧情大纲…' });
 
     // 注入知识学习库分析（手动关联 + 按题材自动匹配）
@@ -4643,23 +4948,32 @@ ${existingBlock ? `\n${existingBlock}\n` : ''}
     }
     const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
     let planSamples = '';
-    if (knowledgeIds.length) {
-      planSamples = knowledgeIds.map((id) => {
+      if (knowledgeIds.length) {
+        planSamples = knowledgeIds.map((id) => {
+          // v1.4.153（用户实报"导入了小说但 AI 不知道剧情"）：每本注入开头/中段/近结尾
+          // 剧情脉络片段（人名清洗），方案阶段对整本书剧情走向有可感知
+          // 骨架，参考借鉴有真材实料；文风/章法参考仍走原有采样通道
+          // v1.5.17 Token 瘦身：每点 500→300 字（骨架只需要走向感知，细节由分章/正文阶段自己读库）
+          const arc = getPlotArcSamples(id, { points: 3, perPoint: 300 });
         const s = getSampleSnippets(id, 2000);
         // v1.4.111 片段中的原作人名/称谓清洗为泛称，输入侧断掉人名泄漏
-        return s ? `【片段】${scrubNames(s.slice(0, 500), getCorpusBorrowedNames([id]))}` : null;
+        const parts = [];
+        if (arc) parts.push(scrubNames(arc, getCorpusBorrowedNames([id])));
+        if (s) parts.push(`【片段】${scrubNames(s.slice(0, 500), getCorpusBorrowedNames([id]))}`);
+        return parts.length ? parts.join('\n') : null;
       }).filter(Boolean).join('\n');
     }
     // v1.4.132 一手章法示范：方案阶段无具体场景，用均匀采样呈现全书章法
     // （过渡怎么接/伏笔怎么埋/节奏怎么张弛的块级拆解，非全书平均概括）
-    const planCraftBlock = knowledgeIds.length ? getChunkCraftBlock(knowledgeIds, { maxChars: 2000 }) : '';
-    const planKnowledgeBlock = knowledgeBlock + (planSamples ? `\n\n【已导入小说剧情参考（可借鉴其节奏与冲突设置，但情节要素须改编——换场景载体/换因果链/换人物关系组合，事件序列不得原样照搬；人物名/称谓严禁使用，地名可复用）】\n${planSamples}` : '') + planCraftBlock;
+    // v1.5.17 Token 瘦身：2000→1200 字（章法块是辅助参考，正文阶段另有 2400 字全量版）
+    const planCraftBlock = knowledgeIds.length ? getChunkCraftBlock(knowledgeIds, { maxChars: 1200 }) : '';
+    const planKnowledgeBlock = knowledgeBlock + (planSamples ? `\n\n【已导入小说剧情参考（可借鉴其节奏与冲突设置，但情节要素须改编——换场景载体/换因果链/换人物关系组合，事件序列不得原样照搬；人物名/称谓严禁使用，地名/势力名可复用）】\n${planSamples}` : '') + planCraftBlock;
     if (planKnowledgeBlock) {
       send({ type: 'status', message: '已加载知识学习库参考，正在生成方案…' });
     }
 
     // 注入技能库（题材联动：tags 匹配题材的技能自动带入选）
-    const planSkillIds = [...getNovelSkillIds(novel), ...recommendSkillsForGenre(novel.genre)];
+    const planSkillIds = [...mergeSkillIds(novel), ...recommendSkillsForGenre(novel.genre)];
     const planSkillsBlock = formatSkillsBlock(planSkillIds);
 
     // 注入风格库分析：方案骨架里的角色设定、情节节奏、叙述基调应贴合所选文风
@@ -4691,6 +5005,22 @@ ${parts.join('\n\n')}
       send({ type: 'status', message: `已加载参考人物隔离名单（${planBorrowedNames.length} 个原作人名/称谓，严禁用于本书）` });
     }
 
+    // v1.4.152（用户需求）：章纲/细纲阶段也参考风格库与知识学习库书籍——剧情可借鉴
+    // 但须改编融合，地名/势力名可直接沿用，人名严禁照搬（与骨架层同一套规则）。
+    // 精简为书单+规则（完整写作经验分析只注入骨架一次，避免逐批 prompt 重复膨胀）
+    const planRefTitles = [
+      ...getKnowledgeByIds(knowledgeIds).map((k) => (k && k.title ? `《${String(k.title).slice(0, 30)}》` : '')),
+      ...planStyles.map((s) => `《${String(s.name || '').slice(0, 30)}》`)
+    ].filter(Boolean);
+    const planChapterRefBlock = planRefTitles.length
+      ? `\n\n【参考作品借鉴规则（风格库与知识学习库）】
+可参考作品：${planRefTitles.join('、')}。
+1. 剧情与桥段可借鉴，但必须改编融合——换场景载体/换因果链/换人物关系组合，事件序列不得原样照搬；
+2. 地名、势力名可直接沿用；
+3. 人名/尊号/称谓严禁照搬${planBorrowedNames.length ? '（见上方人物隔离铁律）' : ''}，本书角色一律原创命名；
+4. 优先学习参考作品的节奏、冲突设置与场景组织方式，而非复述其情节。`
+      : '';
+
     // v1.4.111 世界观规模量化：按目标章节数分档给出势力/角色/境界/分卷硬下限，
     // 灵感写明的位面/世界结构逐一展开（解决长篇方案规模塌缩）
     const planScaleBlock = buildPlanScaleBlock(target, conceptText || concept || '');
@@ -4706,7 +5036,28 @@ ${parts.join('\n\n')}
     const trimmedSys = sysTokens > budget - estimateTokens(userPrompt) - 1024
       ? safeTruncateUtf8(sysContent, Math.max(2000, Math.floor((budget - estimateTokens(userPrompt) - 1024) * 1.5)))
       : sysContent;
-    let skeleton = await jsonFrom(
+    // v1.4.150 断点续跑：resume 且进度草稿有效（同目标章数、未完成、骨架已规范化）时
+    // 跳过骨架生成与校验重试（上次已拿到），直接从断点批次继续规划章节
+    let resumedChapters = null;
+    let progSkeleton = null;
+    if (resume) {
+      const prog = getPlanProgress(novel.id);
+      // v1.4.152 稀疏存档兼容：v1.4.152 起落盘为稀疏数组（null 洞=未规划），planned
+      // 按实际章数算；旧稠密存档语义等同（对象占位章 truthy，计为已规划）
+      const progPlanned = (prog && Array.isArray(prog.chapters)) ? prog.chapters.filter((c) => c && c.title).length : 0;
+      if (prog && prog.target === target && Array.isArray(prog.chapters) && progPlanned < target && progPlanned > 0 && prog.skeleton) {
+        resumedChapters = prog.chapters;
+        progSkeleton = prog.skeleton;
+        send({ type: 'status', message: `检测到上次进度（已规划 ${progPlanned}/${target} 章），跳过骨架，从中断处继续…` });
+      } else {
+        send({ type: 'status', message: '上次进度不存在或已过期，将从头生成完整方案…' });
+      }
+    }
+    let skeleton = null;
+    if (resumedChapters) {
+      skeleton = progSkeleton;
+    } else {
+    let skeletonGenerated = await jsonFrom(
       [
         { role: 'system', content: trimmedSys },
         { role: 'user', content: userPrompt }
@@ -4715,20 +5066,28 @@ ${parts.join('\n\n')}
       skeletonMaxOut,
       { cap: skeletonMaxOut }
     );
+    skeleton = skeletonGenerated;
     // 概念忠实度校验：骨架若违反灵感（身穿写成魂穿 / 没家人写成家族废物），重试一次
     // 逻辑自洽复核：设定与行为硬矛盾（高学历却不懂学问/工程师不会本行）一并进重试链路
     if (skeleton) {
-      const violations = detectConceptViolations(conceptText, skeleton);
+      const violations = detectConceptViolations(conceptText, skeleton, getEnabledPluginPoisonRules());
+      // v1.4.148 题材漂移校验：勾选题材不含灵异家族时，主角设定/方案整体
+      // 出现阴差通灵类强特征词即判漂移（用户实报：勾玄幻生成灵异方案）
+      const genreIssues = detectPlanGenreDrift(skeleton, [mainGenre, novel.checked_genres || ''].join(' '));
       const coherenceIssues = await checkPlanCoherence(skeleton, send, config);
       // v1.4.111 骨架人物名挪用校验：黑名单人名出现在角色表/关系网/世界观中即重试
       const skeletonStr = JSON.stringify(skeleton);
       const borrowedIssues = scanBorrowedNames(skeletonStr, planBorrowedNames)
         .slice(0, 6)
         .map((h) => `挪用参考作品人物名「${String(h.word).replace(/^挪用参考人物「|」$/g, '')}」——学习库人物严禁进入本书`);
-      const allIssues = [...violations, ...coherenceIssues, ...borrowedIssues];
-      if (allIssues.length) {
+      const allIssues = [...genreIssues, ...violations, ...coherenceIssues, ...borrowedIssues];
+      // v1.5.17 Token 瘦身（用户实报"生成创作方案太耗 Token"）：硬违规（灵感违反/题材漂移/
+      // 人名挪用）才触发整骨架重生成（一次 ~18K tokens）；逻辑自洽类软问题单独出现时
+      // 只提示不重生成——用户可在方案生成后用「修改方案」修正
+      const hardIssues = [...genreIssues, ...violations, ...borrowedIssues];
+      if (hardIssues.length) {
         send({ type: `status`, message: `骨架问题：${allIssues.join('；')}，正在按灵感重生成…` });
-        const retryPrompt = userPrompt + `\n\n【强制修正】上一次骨架存在以下问题：${allIssues.join('；')}。请严格按灵感重写方案，灵感中写明的主角身份、金手指、开篇钩子、卖点、前五章方向必须原样保留。方案负责把种子展开成全书，不得另换金手指或开局身份。角色设定与剧情行为必须自洽：角色的学识/技能/职业背景与其展现的能力必须匹配，穿越者的知识边界要写实（懂什么、不懂什么、为什么懂）。`;
+        const retryPrompt = userPrompt + `\n\n【强制修正】上一次骨架存在以下问题：${allIssues.join('；')}。请严格按灵感重写方案，灵感中写明的主角身份、金手指、开篇钩子、卖点、前五章方向必须原样保留。方案负责把种子展开成全书，不得另换金手指或开局身份。角色设定与剧情行为必须自洽：角色的学识/技能/职业背景与其展现的能力必须匹配，穿越者的知识边界要写实（懂什么、不懂什么、为什么懂）。题材边界必须遵守：用户勾选的题材之外的元素（尤其未勾选的灵异/恐怖类设定）严禁进入金手指、主角身份与主线。`;
         const retry = await jsonFrom(
           [
             { role: 'system', content: trimmedSys },
@@ -4739,20 +5098,29 @@ ${parts.join('\n\n')}
           { cap: skeletonMaxOut }
         );
         if (retry) {
-          const retryViolations = detectConceptViolations(conceptText, retry);
-          const retryCoherence = await checkPlanCoherence(retry, send, config);
+          const retryViolations = detectConceptViolations(conceptText, retry, getEnabledPluginPoisonRules());
+          const retryGenre = detectPlanGenreDrift(retry, [mainGenre, novel.checked_genres || ''].join(' '));
+          // v1.5.17：采纳判定聚焦硬违规，retry 不再跑 coherence 校验（省一次 LLM 调用）
           const retryBorrowed = scanBorrowedNames(JSON.stringify(retry), planBorrowedNames).length;
-          if (retryViolations.length + retryCoherence.length + retryBorrowed < allIssues.length) {
+          if (retryViolations.length + retryGenre.length + retryBorrowed < hardIssues.length) {
             skeleton = retry;
             send({ type: 'status', message: '骨架已按灵感修正。' });
-          } else if (borrowedIssues.length && !retryBorrowed && retryViolations.length + retryCoherence.length === 0) {
+          } else if (borrowedIssues.length && !retryBorrowed && retryViolations.length + retryGenre.length === 0) {
             // 重试骨架清零了人物名挪用：即使其他问题数持平也采纳（人名隔离是硬性要求）
             skeleton = retry;
             send({ type: 'status', message: '骨架已按灵感修正（参考人物名已清除）。' });
+          } else if (genreIssues.length && !retryGenre.length && retryViolations.length + retryBorrowed <= violations.length + borrowedIssues.length) {
+            // v1.4.148 题材漂移清零：灵异元素已清除，其余问题未恶化即采纳（题材贴合是硬性要求）
+            skeleton = retry;
+            send({ type: 'status', message: '骨架已修正题材漂移（未勾选的灵异元素已清除）。' });
           }
         }
+      } else if (coherenceIssues.length) {
+        // v1.5.17：软问题单独出现——不触发 ~18K tokens 的整骨架重生成，仅提示
+        send({ type: `status`, message: `骨架存在 ${coherenceIssues.length} 处逻辑自洽瑕疵（${String(coherenceIssues[0]).slice(0, 60)}…），已保留；生成后可用「修改方案」修正` });
       }
     }
+    } // 断点续跑：resumedChapters 分支跳过骨架生成与校验，直接用进度草稿的骨架
     if (!skeleton) {
       // 骨架降级：基于用户输入生成基础骨架（临时书名，供占位，后续可用「修改方案」完善）
       send({ type: 'status', message: '骨架多次解析失败，已生成基础骨架（临时书名）…' });
@@ -4771,36 +5139,89 @@ ${parts.join('\n\n')}
     send({ type: 'progress', progress: 30, message: '骨架已生成，正在规划章节…' });
     updateJob(job.id, { progress: 30, stream_cursor: '骨架已生成，正在规划章节…' });
 
-    // 阶段 2：章节规划（分批，超长篇 200+ 章用 30 章/批，其余用 20 章/批；批大小 PLAN_BATCH 同时决定单批输出上限）
+    // 阶段 2：章节规划（v1.4.152 按卷分段并发：段内串行保剧情连贯——前情/上批钩子兑现链
+    // 完整；段间并行提速——用户实报 1000+ 章串行 50+ 批 5 小时未完。骨架卷划分连续
+    // 覆盖 [1..target] 时按卷分段并发（最多 3 路），否则退单段串行（等价旧行为）
+    const normPlanCh = (c) => {
+      const n = Number(c?.intensity);
+      return { title: String(c?.title || `第?章`), summary: String(c?.summary || ''), emotion: String(c?.emotion || ''), arc_hint: String(c?.arc_hint || ''), hook: String(c?.hook || ''), intensity: Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : 3 };
+    };
     const skeletonChapters = Array.isArray(skeleton.chapters)
-      ? skeleton.chapters.filter((c) => c && c.title).map((c) => {
-          const n = Number(c.intensity);
-          return { title: String(c.title), summary: String(c.summary || ''), emotion: String(c.emotion || ''), arc_hint: String(c.arc_hint || ''), hook: String(c.hook || ''), intensity: Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : 3 };
-        })
+      ? skeleton.chapters.filter((c) => c && c.title).map(normPlanCh)
       : [];
-    const allChapters = skeletonChapters.slice(0, target);
+    // 全局稀疏数组按章号定位写入（并发段各写各区间互不干扰；null 洞收尾统一占位补齐保编号连续）
+    const allChapters = new Array(target).fill(null);
+    skeletonChapters.slice(0, target).forEach((c, i) => { allChapters[i] = c; });
+    // v1.4.150 断点续跑：resume 时已规划章节从进度草稿恢复（骨架自带章节也在草稿里），
+    // 从断点批次继续。稀疏存档（v1.4.152 起）按编号恢复；旧稠密存档同编号语义兼容
+    (resumedChapters || []).forEach((c, i) => { if (i < target && c && c.title) allChapters[i] = normPlanCh(c); });
+    const plannedCount = () => allChapters.filter(Boolean).length;
     const brief = buildSkeletonBrief(skeleton);
+    // v1.5.17 Token 瘦身：细纲批用精简版骨架上下文（完整 brief 只留给分章批）
+    const briefLite = (fromCh, toCh) => buildSkeletonBriefLite(skeleton, fromCh, toCh);
+    if (resumedChapters) {
+      const pct = 30 + Math.round((plannedCount() / target) * 65);
+      send({ type: 'progress', progress: pct, message: `已恢复 ${plannedCount()}/${target} 章，继续规划…` });
+    }
 
-    if (allChapters.length < target) {
-      let start = allChapters.length + 1;
+    if (plannedCount() < target) {
+      // 全新生成（非断点续跑）时旧进度作废；断点续跑时进度就是本轮的来源，保留由每批更新
+      // v1.5.16：作废前先备份——本轮若中途失败（402/断网），catch 里把更完整的旧进度
+      // 还原回来（旧版前端无确认弹窗直接从头时，50 章进度被立即销毁的丢钱事故不再重演）
+      if (!resumedChapters) { try { backupPlanProgress(novel.id); } catch { /* ignore */ } deletePlanProgress(novel.id); }
       let consecutiveFallbacks = 0;
       const MAX_CONSECUTIVE_FALLBACKS = 3;
 
       // 规划一个编号区间：输出覆盖率 ≥80% 即接受（尾部缺号补占位保持编号对齐）；
       // 覆盖不足且区间较大时拆成两半各重试一次（批越小输出越短，截断/漏号概率大幅下降），仍失败返回 null 由调用方占位降级
-      const planRange = async (s, e, depth = 0) => {
+      // v1.4.152 并发中止标志：停滞/时限/连续降级时任一段置位，其余段剩余占位收尾
+      let abortAll = false;
+      // 切段：骨架卷划分连续覆盖 [1..target] 才按卷分段（段=卷，段间天然边界），
+      // 覆盖有洞/重叠/超界/无卷信息一律退单段（等价旧串行行为，安全兜底）
+      const planVolItems = Array.isArray(skeleton.volumes) ? skeleton.volumes : [];
+      const planSegments = (() => {
+        const single = [{ start: 1, end: target, vol: null, prevVol: null }];
+        const rs = planVolItems
+          .map((v) => ({ v, r: String(v?.chapter_range || '').match(/(\d+)\s*[-—~至到]\s*(\d+)/) }))
+          .map((x) => (x.r ? { v: x.v, s: Number(x.r[1]), e: Number(x.r[2]) } : null))
+          .filter((x) => x && x.s >= 1 && x.e >= x.s);
+        if (!rs.length) return single;
+        rs.sort((a, b) => a.s - b.s || a.e - b.e);
+        const segs = [];
+        let cursor = 1;
+        for (const x of rs) {
+          if (x.s > cursor) return single; // 有洞或重叠：弃用卷划分
+          const s = Math.max(1, x.s);
+          const e = Math.min(target, x.e);
+          if (e < s) return single;
+          segs.push({ start: s, end: e, vol: x.v, prevVol: null });
+          cursor = e + 1;
+        }
+        if (cursor <= target) return single; // 卷划分没盖到 target
+        return segs.map((sg, i) => (i > 0 ? { ...sg, prevVol: segs[i - 1].vol } : sg));
+      })();
+      const PLAN_CONCURRENCY = Math.min(3, planSegments.length);
+      if (planSegments.length > 1) {
+        send({ type: 'status', message: `骨架分 ${planSegments.length} 卷，将 ${PLAN_CONCURRENCY} 路并行规划章节（段内保持剧情连贯）…` });
+      }
+      // v1.4.152 段化并发签名：segChapters=段内稠密数组（编号 segStart..segStart+len-1，
+      // 段内串行保前情/钩子链完整）；prevVol=上一卷骨架信息（跨卷边界衔接用骨架卷末钩子
+      // 替代真实前情——并行时上一段可能尚未完成）；segVol=本批所属卷；segEnd=段末编号
+      const planRange = async (s, e, segChapters, segStart, prevVol, segVol, segEnd, depth = 0) => {
         const size = e - s + 1;
-        // 批次连续性：把已规划的最近章节概要作为前情传给本批，防止批次间剧情脱节/重复
-        const prevTail = allChapters.slice(-6);
+        // 批次连续性：把段内已规划的最近章节概要作为前情传给本批，防止批次间剧情脱节/重复
+        const prevTail = segChapters.slice(-6);
         const prevBlock = prevTail.length
-          ? prevTail.map((c, i) => `第${allChapters.length - prevTail.length + i + 1}章「${c.title}」：${c.summary}`).join('\n')
-          : '';
+          ? prevTail.map((c, i) => `第${segStart + segChapters.length - prevTail.length + i}章「${c.title}」：${c.summary}`).join('\n')
+          : (prevVol
+            ? `（跨卷衔接：上一卷「${String(prevVol.name || '').slice(0, 30)}」以「${String(prevVol.end_hook || '（未指定卷末钩子）').slice(0, 60)}」收束，上一卷目标：${String(prevVol.goal || '').slice(0, 60)}。本卷从第 ${s} 章开始，开头必须自然承接上一卷的卷末悬念并兑现它）`
+            : '');
         // 批间衔接增强（v1.4.106 A6）：上批最后两章的结尾钩子单列（钩子必须被下一章开头兑现），
         // 加上伏笔台账中"应埋未埋"项，防止跨批丢伏笔
         const lastTwo = prevTail.slice(-2);
         const prevHooks = lastTwo.length
-          ? lastTwo.map((c, i) => `第${allChapters.length - lastTwo.length + i + 1}章「${c.title}」结尾钩子：${c.hook || '（未给出）'}`).join('\n')
-          : '';
+          ? lastTwo.map((c, i) => `第${segStart + segChapters.length - lastTwo.length + i}章「${c.title}」结尾钩子：${c.hook || '（未给出）'}`).join('\n')
+          : (prevVol && !prevTail.length ? `上一卷卷末钩子（本批第一章开头必须自然承接兑现）：${String(prevVol.end_hook || '（未给出）').slice(0, 60)}` : '');
         const ledgerItems = Array.isArray(skeleton.foreshadow_ledger) ? skeleton.foreshadow_ledger : [];
         const dueLedger = ledgerItems.filter((f) => {
           const m = String(f?.plant || '').match(/第(\d+)章/);
@@ -4810,21 +5231,13 @@ ${parts.join('\n\n')}
           ? `\n\n【伏笔台账任务（本章批必须落实的埋设项，来自方案伏笔台账）】\n${dueLedger.map((f) => `- 「${String(f.item || '').slice(0, 80)}」应在 ${String(f.plant || '').slice(0, 40)} 埋设（后续 ${String(f.payoff || '').slice(0, 40)} 回收），请在对应章节的 arc_hint 或概要中体现埋设动作`).join('\n')}`
           : '';
         // v1.4.107 C5：本批所属卷注入——让每一批章节规划知道自己在哪一卷、靠什么追读引擎推进
-        const volItems = Array.isArray(skeleton.volumes) ? skeleton.volumes : [];
-        const parseRange = (str) => {
-          const m = String(str || '').match(/(\d+)\s*[-—~至到]\s*(\d+)/);
-          return m ? [Number(m[1]), Number(m[2])] : null;
-        };
-        const curVol = volItems.find((v) => {
-          const r = parseRange(v?.chapter_range);
-          return r && s <= r[1] && e >= r[0];
-        });
-        const volumeBlock = curVol
-          ? `\n\n【本批所属卷：${String(curVol.name || '').slice(0, 30)}】\n本卷目标：${String(curVol.goal || '').slice(0, 60)}\n本卷追读引擎：${String(curVol.page_turner || '（未指定，按升级线推进）').slice(0, 60)}\n本卷卷末钩子（若本批含卷末章节，概要须落在它附近）：${String(curVol.end_hook || '（未指定）').slice(0, 60)}`
+        // （v1.4.152 段化后段=卷，本批所属卷由段直接提供）
+        const volumeBlock = segVol
+          ? `\n\n【本批所属卷：${String(segVol.name || '').slice(0, 30)}】\n本卷目标：${String(segVol.goal || '').slice(0, 60)}\n本卷追读引擎：${String(segVol.page_turner || '（未指定，按升级线推进）').slice(0, 60)}\n本卷卷末钩子（若本批含卷末章节，概要须落在它附近）：${String(segVol.end_hook || '（未指定）').slice(0, 60)}`
           : '';
         const batch = await jsonFrom(
           [
-            { role: 'system', content: PLAN_CHAPTERS_SYSTEM + planBorrowedNamesBlock },
+            { role: 'system', content: PLAN_CHAPTERS_SYSTEM + planBorrowedNamesBlock + planChapterRefBlock },
             { role: 'user', content: `${conceptRule}
 
 ${existingBlock ? `${existingBlock}\n` : ''}作品骨架：
@@ -4842,7 +5255,7 @@ ${prevBlock || '（无，这是开头章节）'}
 ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现这些钩子，不得无视）】\n${prevHooks}\n` : ''}
 第 ${s} 章紧接前情结尾继续推进。每章必须给出 intensity（1-5 冲突强度，与概要内容匹配，整批有起伏曲线）。${ledgerBlock}${volumeBlock}` }
           ],
-          `正在规划章节 ${s}-${e}（已完成 ${allChapters.length}/${target}）…`,
+          `正在规划章节 ${s}-${e}（已完成 ${plannedCount()}/${target}）…`,
           chapterMaxOut,
           { cap: 16384 }
         );
@@ -4863,73 +5276,118 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
           }));
         if (clean.length >= Math.ceil(size * 0.8)) {
           const out = clean.slice(0, size);
-          // 尾部缺号补占位：模型偶发少给 1-3 章，补齐保证章节编号不整体错位
-          for (let k = s + out.length; k <= e; k++) {
-            out.push({ title: `第${k}章`, summary: '（自动生成占位）根据大纲推进剧情，具体内容在创作时补充。', emotion: '', arc_hint: '', hook: '', intensity: 3 });
+          // v1.4.150 尾部缺号补占位只限最后一批（覆盖到 target）：模型每批偶发少给
+          // 1-4 章，中间批次直接占位会让全书散布"（自动生成占位）"章（用户实报：
+          // 中间漏掉几章没生成）。非最后批返回实际产出数，调用方按实际数推进起点，
+          // 缺的编号自然并入下一批重新生成。
+          // （v1.4.152 段化并发：占位限定段末批——缺号若不补会留 null 洞导致编号错位，
+          // 段边界=卷边界，卷末少量占位可接受且可后续修订）
+          if (e >= segEnd) {
+            for (let k = s + out.length; k <= e; k++) {
+              out.push({ title: `第${k}章`, summary: '（自动生成占位）根据大纲推进剧情，具体内容在创作时补充。', emotion: '', arc_hint: '', hook: '', intensity: 3 });
+            }
           }
           return out;
         }
         if (size > 10 && depth < 1) {
           const mid = s + Math.ceil(size / 2) - 1;
           send({ type: 'status', message: `第 ${s}-${e} 章规划输出不完整（收到 ${clean.length}/${size}），拆分为 ${s}-${mid} / ${mid + 1}-${e} 两批重试…` });
-          const a = await planRange(s, mid, depth + 1);
-          const b = await planRange(mid + 1, e, depth + 1);
-          const merged = [...(a || []), ...(b || [])];
-          if (merged.length) return merged;
+          const a = await planRange(s, mid, segChapters, segStart, prevVol, segVol, segEnd, depth + 1);
+          const b = await planRange(mid + 1, e, segChapters, segStart, prevVol, segVol, segEnd, depth + 1);
+          // v1.4.150 拆分重试漏段修复（用户实报：中间漏掉几章没生成）：
+          // a 段失败 b 段成功时旧逻辑只返回 b 段——s..mid 整段丢失、后续编号全部
+          // 错位。任一段成功即返回，失败段用占位补齐保持编号对齐
+          if ((a && a.length) || (b && b.length)) {
+            const aOut = (a && a.length) ? a : generateFallbackChapters(s, mid, brief);
+            const bOut = (b && b.length) ? b : generateFallbackChapters(mid + 1, e, brief);
+            return [...aOut, ...bOut];
+          }
         }
         return null;
       };
 
-      while (start <= target) {
-        if (isPlanOverdue()) {
-          const remaining = generateFallbackChapters(start, target, brief);
-          allChapters.push(...remaining);
-          send({ type: 'status', message: `方案生成已到整体时限，剩余章节（第 ${start}-${target} 章）已用占位补齐，生成完成后可手动完善。` });
-          break;
+      // 段内剩余统一占位填充（中止/降级路径）：只填 null 洞保编号对齐
+      const fillSegmentTail = (from, segEnd) => {
+        for (let k = from; k <= segEnd; k++) {
+          if (!allChapters[k - 1]) allChapters[k - 1] = generateFallbackChapters(k, k, brief)[0];
         }
-        if (isPlanStalled()) {
-          const remaining = generateFallbackChapters(start, target, brief);
-          allChapters.push(...remaining);
-          send({ type: 'status', message: `方案生成已连续 30 分钟无进展，剩余章节（第 ${start}-${target} 章）已用占位补齐，生成完成后可手动完善。` });
-          break;
-        }
-        const batchEnd = Math.min(target, start + PLAN_BATCH - 1);
-        const batchSize = batchEnd - start + 1;
-
-        const got = await planRange(start, batchEnd);
-        if (!got || !got.length) {
-          // 降级：生成占位章节，不中断
-          consecutiveFallbacks++;
-          send({ type: 'status', message: `章节规划（${start}-${batchEnd}）多轮重试仍失败，已自动生成占位章节（降级 ${consecutiveFallbacks}/${MAX_CONSECUTIVE_FALLBACKS}）。` });
-          const fallback = generateFallbackChapters(start, batchEnd, brief);
-          allChapters.push(...fallback);
-
-          if (consecutiveFallbacks >= MAX_CONSECUTIVE_FALLBACKS) {
-            send({ type: 'status', message: '连续 3 批降级，剩余章节将全部使用占位生成。建议生成完成后用修订功能补充。' });
-            // 剩余全部占位
-            const remainingStart = batchEnd + 1;
-            if (remainingStart <= target) {
-              const remaining = generateFallbackChapters(remainingStart, target, brief);
-              allChapters.push(...remaining);
-            }
+      };
+      // v1.4.152 按卷分段并发主循环：runSegment 处理一个卷段（段内串行保连贯），
+      // runPool 以 PLAN_CONCURRENCY 路并发消费段队列（单段时等价旧串行行为）
+      const runSegment = async (sg) => {
+        const { start: segStart, end: segEnd, vol: segVol, prevVol } = sg;
+        // 段内稠密数组：resume 时恢复段内已有连续前缀（骨架章+进度草稿已按编号填入全局数组）
+        const segChapters = [];
+        let s = segStart;
+        while (s <= segEnd && allChapters[s - 1]) { segChapters.push(allChapters[s - 1]); s++; }
+        while (s <= segEnd) {
+          if (abortAll) { fillSegmentTail(s, segEnd); break; }
+          if (isPlanOverdue()) {
+            if (!abortAll) { abortAll = true; send({ type: 'status', message: '方案生成已到整体时限，剩余章节已用占位补齐，生成完成后可手动完善。' }); }
+            fillSegmentTail(s, segEnd);
             break;
           }
-        } else {
-          consecutiveFallbacks = 0; // 成功则重置
-          allChapters.push(...got);
-          planLastProgressAt = Date.now(); // 批次成功即视为有进展，重置停滞计时
-        }
+          if (isPlanStalled()) {
+            if (!abortAll) { abortAll = true; send({ type: 'status', message: `方案生成已连续 ${Math.round(PLAN_STALL_MS / 60000)} 分钟无进展，剩余章节已用占位补齐，生成完成后可手动完善。` }); }
+            fillSegmentTail(s, segEnd);
+            break;
+          }
+          const batchEnd = Math.min(segEnd, s + PLAN_BATCH - 1);
 
-        start = batchEnd + 1;
-        const pct = 30 + Math.round((allChapters.length / target) * 65);
-        send({ type: 'progress', progress: pct, message: `已规划 ${allChapters.length}/${target} 章` });
-        updateJob(job.id, { progress: pct, word_count: allChapters.length, stream_cursor: `已规划 ${allChapters.length}/${target} 章` });
+          const got = await planRange(s, batchEnd, segChapters, segStart, prevVol, segVol, segEnd);
+          if (!got || !got.length) {
+            // 降级：生成占位章节，不中断
+            consecutiveFallbacks++;
+            send({ type: 'status', message: `章节规划（${s}-${batchEnd}）多轮重试仍失败，已自动生成占位章节（降级 ${consecutiveFallbacks}/${MAX_CONSECUTIVE_FALLBACKS}）。` });
+            const fallback = generateFallbackChapters(s, batchEnd, brief);
+            fallback.forEach((c, i) => { allChapters[s + i - 1] = c; });
+            segChapters.push(...fallback);
 
-        // 保存中间进度到 job
-        if (allChapters.length % 60 === 0) {
-          send({ type: 'status', message: `进度：${allChapters.length}/${target} 章（${Math.round((allChapters.length / target) * 100)}%）` });
+            if (consecutiveFallbacks >= MAX_CONSECUTIVE_FALLBACKS) {
+              send({ type: 'status', message: '连续 3 批降级，剩余章节将全部使用占位生成。建议生成完成后用修订功能补充。' });
+              abortAll = true;
+              fillSegmentTail(batchEnd + 1, segEnd);
+              break;
+            }
+          } else {
+            consecutiveFallbacks = 0; // 成功则重置
+            // 段内批次按编号写入全局稀疏数组（段区间互不重叠，无竞态）
+            got.forEach((c, i) => { if (!allChapters[s + i - 1]) allChapters[s + i - 1] = c; });
+            segChapters.push(...got);
+            planLastProgressAt = Date.now(); // 批次成功即视为有进展，重置停滞计时
+          }
+
+          // v1.4.150 批次起点按实际产出数推进（非整段跳过）：批次少给几章时（接受路径
+          // 不占位返回实际数），缺的编号并入下一批范围重新生成，全书编号连续且无占位洞。
+          // 失败降级路径 push 的是整段占位，起点跳到本段末尾。
+          s = (got && got.length) ? s + got.length : batchEnd + 1;
+          const pct = 30 + Math.round((plannedCount() / target) * 65);
+          send({ type: 'progress', progress: pct, message: `已规划 ${plannedCount()}/${target} 章` });
+          updateJob(job.id, { progress: pct, word_count: plannedCount(), stream_cursor: `已规划 ${plannedCount()}/${target} 章` });
+          // v1.4.150 断点续跑：每批成功即落盘骨架+已规划章节（骨架在首批前也存一次），
+          // 中断（断网/超时/余额耗尽/退出应用）后重新生成可从断点批次继续
+          // （better-sqlite3 同步写，并发段落盘天然不交错）
+          try { savePlanProgress(novel.id, skeleton, allChapters, target); } catch { /* 落盘失败不阻塞 */ }
         }
+      };
+      const runPool = async (items, limit, worker) => {
+        let idx = 0;
+        await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+          while (idx < items.length) {
+            const it = items[idx++];
+            await worker(it);
+          }
+        }));
+      };
+      await runPool(planSegments, PLAN_CONCURRENCY, runSegment);
+      // 收尾：中止/降级残留的 null 洞统一占位补齐（保章号连续，可后续修订），
+      // 并落盘最终章节集——下次续跑直接从此处继续
+      let hadGap = false;
+      for (let k = 0; k < target; k++) {
+        if (!allChapters[k]) { allChapters[k] = generateFallbackChapters(k + 1, k + 1, brief)[0]; hadGap = true; }
       }
+      if (hadGap) send({ type: 'status', message: '部分章节用占位补齐（可生成完成后用修订功能补充）。' });
+      try { savePlanProgress(novel.id, skeleton, allChapters, target); } catch { /* ignore */ }
     }
 
     const plan = { ...skeleton, chapters: allChapters.slice(0, target) };
@@ -4945,7 +5403,7 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
       try {
         const fixRes = await jsonFrom(
           [
-            { role: 'system', content: PLAN_CHAPTERS_SYSTEM + planBorrowedNamesBlock },
+            { role: 'system', content: PLAN_CHAPTERS_SYSTEM + planBorrowedNamesBlock + planChapterRefBlock },
             { role: 'user', content: `${conceptRule}\n\n作品骨架：\n${brief}\n\n【强制修正】下面是第 ${i + 1} 章的章节规划，但它包含了只应在数十章后出现的中后期里程碑剧情（${hits.map((h) => h.label).join('、')}：${hits.map((h) => h.hit).join('；')}）。开篇章节必须写主角的初始处境：初入新世界、实力低微、初步冲突与生存压力，把中后期里程碑从本章删除，只保留符合开篇节奏的内容。\n\n原章节规划：\n${JSON.stringify({ [i + 1]: { title: ch.title, summary: ch.summary, emotion: ch.emotion, arc_hint: ch.arc_hint, hook: ch.hook } }, null, 2)}\n\n请重写第 ${i + 1} 章的规划，JSON 键为章节号"${i + 1}"，字段保持 title/summary/emotion/arc_hint/hook。` }
           ],
           `正在重写第 ${i + 1} 章开篇规划…`,
@@ -4974,6 +5432,29 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
     const runBeatsBackground = async () => {
       const bgDeadline = Date.now() + 90 * 60 * 1000; // 后台自有 90 分钟时限，防无限跑
       const beatsByIndex = new Map(); // 批间衔接用（后台模式替代内存 plan.chapters[i].beats）
+      // v1.4.160（审查 #7）：恢复快照落盘——进程退出/更新重启后启动时可续跑剩余章
+      // （逐章 beats 本就落库，快照只为重建生成上下文；全部完成才清 KV）
+      saveBeatsResume(novel.id, {
+        chapters: plan.chapters.map((ch) => ({ title: ch.title, summary: ch.summary, emotion: ch.emotion, arc_hint: ch.arc_hint, hook: ch.hook })),
+        // v1.5.17 Token 瘦身：快照存精简骨架数据（续跑按批重建卷定位上下文），旧快照完整 brief 仍兼容可读
+        conceptRule,
+        skeletonLite: {
+          title: skeleton.title, genre: skeleton.genre,
+          world_view: String(skeleton.world_view || '').slice(0, 200),
+          outline: String(skeleton.outline || '').slice(0, 300),
+          characters: (Array.isArray(skeleton.characters) ? skeleton.characters : []).slice(0, 20).map((c) => ({ name: c.name, role_type: c.role_type })),
+          relationships: (Array.isArray(skeleton.relationships) ? skeleton.relationships : []).slice(0, 20).map((r) => ({ a: r.a, relation_type: r.relation_type, b: r.b })),
+          volumes: Array.isArray(skeleton.volumes) ? skeleton.volumes : []
+        },
+        borrowedNamesBlock: planBorrowedNamesBlock,
+        chapterRefBlock: planChapterRefBlock,
+        maxOut: skeletonMaxOut,
+        noFamily: !!(conceptText && analyzeConceptConstraints(conceptText).noFamily),
+        // v1.4.161 毒点 flags 预计算：续跑版直接用（conceptRule 是格式化禁令文本，
+        // 否定语境检测须用用户原文 conceptText）
+        noRebirth: !!(conceptText && analyzeConceptConstraints(conceptText).noRebirth),
+        noCuckold: !!(conceptText && analyzeConceptConstraints(conceptText).noCuckold)
+      });
       try {
       const BEATS_BATCH = 5;
       const BEATS_CONCURRENCY = 5; // 并发批数（= 同时进行的 LLM 请求数）
@@ -4986,22 +5467,26 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
           const idx = batchStart + i + 1;
           beatsReq[idx] = { title: ch.title, summary: ch.summary, emotion: ch.emotion, arc_hint: ch.arc_hint, hook: ch.hook };
         });
-        // 批间衔接：前一批各章的结尾一拍传给后批，防止场景断链（批间上下文断层导致细纲剧情跳跃）
-        const prevBatch = batchStart > 0 ? plan.chapters.slice(Math.max(0, batchStart - BEATS_BATCH), batchStart) : [];
-        const prevTails = prevBatch.map((c, i) => {
-          const pIdx = batchStart - prevBatch.length + i + 1;
-          const b = beatsByIndex.get(pIdx);
-          const action = b ? String(b.action || b.content || b.desc || '').slice(0, 60) : '';
-          return action ? `第${pIdx}章末拍：${action}` : '';
-        }).filter(Boolean).join('\n');
-         batches.push({ batchStart, batchEnd, userContent: `${conceptRule}\n\n作品骨架：\n${brief}\n\n请为第 ${batchStart + 1} 至第 ${batchEnd} 章生成细纲（场景级 beat），每章 3-6 个场景。${prevTails ? `\n\n【前批细纲结尾（本批第 ${batchStart + 1} 章的场景应自然承接这些末拍，不得凭空跳跃）】\n${prevTails}` : ''}\n\n各章信息：\n${JSON.stringify(beatsReq, null, 2)}` });
+        // v1.4.152 修复批间衔接失效：userContent 原在入队时固化，此时 beatsByIndex
+        // 尚空（前批未跑），prevTails 永远取不到值——挪到 runBatch 执行时构造，
+        // 尽力拿到已完成前批的末拍（块间串行时块首可稳定拿到前块末拍）
+        batches.push({ batchStart, batchEnd, beatsReq });
       }
       const runBatch = async (b) => {
+        // 批间衔接：前一批各章的结尾一拍传给后批，防止场景断链（批间上下文断层导致细纲剧情跳跃）
+        const prevBatch = b.batchStart > 0 ? plan.chapters.slice(Math.max(0, b.batchStart - BEATS_BATCH), b.batchStart) : [];
+        const prevTails = prevBatch.map((c, i) => {
+          const pIdx = b.batchStart - prevBatch.length + i + 1;
+          const bt = beatsByIndex.get(pIdx);
+          const action = bt ? String(bt.action || bt.content || bt.desc || '').slice(0, 60) : '';
+          return action ? `第${pIdx}章末拍：${action}` : '';
+        }).filter(Boolean).join('\n');
+        const userContent = `${conceptRule}\n\n作品骨架（精简版）：\n${briefLite(b.batchStart + 1, b.batchEnd)}\n\n请为第 ${b.batchStart + 1} 至第 ${b.batchEnd} 章生成细纲（场景级 beat），每章 3-6 个场景。${prevTails ? `\n\n【前批细纲结尾（本批第 ${b.batchStart + 1} 章的场景应自然承接这些末拍，不得凭空跳跃）】\n${prevTails}` : ''}\n\n各章信息：\n${JSON.stringify(b.beatsReq, null, 2)}`;
         // 每批最多重试 3 次，失败再整批补试一次；正文创作时按大纲兜底
         let beatsRes = await jsonFrom(
           [
-            { role: 'system', content: PLAN_BEATS_SYSTEM },
-            { role: 'user', content: b.userContent }
+            { role: 'system', content: PLAN_BEATS_SYSTEM + planBorrowedNamesBlock + planChapterRefBlock + buildEmotionPoisonBlock(getEnabledPluginPoisonRules()) },
+            { role: 'user', content: userContent }
           ],
           `正在生成细纲（第 ${b.batchStart + 1}-${b.batchEnd} 章）…（后台）`,
           skeletonMaxOut,
@@ -5014,14 +5499,69 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
           if (badKin.length) {
             const retryRes = await jsonFrom(
               [
-                { role: 'system', content: PLAN_BEATS_SYSTEM },
-                { role: 'user', content: `${b.userContent}\n\n【强制修正】上一版细纲违反了灵感约束：灵感明确写主角没有家人，细纲却安排了在世亲人（如：${badKin.join('；')}）。灵感说没有家人就是孤身一人，严禁编造主角的爹/娘/爷爷等血亲登场；需要长辈角色时只能是后遇的雇主/师者/路人，或以已故/失踪背景交代。请重写本批细纲。` }
+                { role: 'system', content: PLAN_BEATS_SYSTEM + planBorrowedNamesBlock + planChapterRefBlock + buildEmotionPoisonBlock(getEnabledPluginPoisonRules()) },
+                { role: 'user', content: `${userContent}\n\n【强制修正】上一版细纲违反了灵感约束：灵感明确写主角没有家人，细纲却安排了在世亲人（如：${badKin.join('；')}）。灵感说没有家人就是孤身一人，严禁编造主角的爹/娘/爷爷等血亲登场；需要长辈角色时只能是后遇的雇主/师者/路人，或以已故/失踪背景交代。请重写本批细纲。` }
               ],
               `细纲违反无家人约束，正在重试（第 ${b.batchStart + 1}-${b.batchEnd} 章）…（后台）`,
               skeletonMaxOut,
               { maxAttempts: 2, cap: skeletonMaxOut }
             );
             if (retryRes && typeof retryRes === 'object') beatsRes = retryRes;
+          }
+        }
+        // v1.4.161 毒点约束校验（用户实报：灵感明令"不要转世重生"，细纲/人物背景仍写前世轮回）：
+        // 细纲层拦截成本最低——细纲含毒点词/模式即带修正提示重试一次
+        if (beatsRes && typeof beatsRes === 'object') {
+          const flags161 = analyzeConceptConstraints(conceptText);
+          const blob161 = JSON.stringify(beatsRes);
+          const poisonFix = [];
+          if (flags161.noRebirth) {
+            const rb = blob161.match(new RegExp(REBIRTH_TROPE_RE, 'g'));
+            if (rb && rb.length) poisonFix.push(`灵感明令禁止转世重生设定，细纲却出现（${[...new Set(rb)].slice(0, 5).join('、')}）——主角必须当世新生，前世/轮回/万古前等设定全部删除重写`);
+          }
+          if (flags161.noCuckold) {
+            const ck = CUCKOLD_TROPE_RE.map((re) => (blob161.match(re) || [])[0]).filter(Boolean);
+            if (ck.length) poisonFix.push(`灵感明令拒绝绿帽毒点，细纲却出现女主情感指向第三者（如：${[...new Set(ck)].slice(0, 2).join('；')}）——女主情感归属必须唯一指向主角，旧爱/未婚夫/等待归来类情感占位全部删除重写`);
+          }
+          // v1.4.162 全局铁律：女主亲密异性关系（不依赖 flags，句内含主角指称放行）
+          {
+            const exempt161 = new RegExp(PROTAG_EXEMPT_SRC);
+            const iHits161 = [];
+            for (const re161 of FEMALE_INTIMATE_TROPE_RE) {
+              for (const m161 of blob161.match(new RegExp(re161, 'g')) || []) {
+                if (!exempt161.test(m161)) iHits161.push(m161);
+              }
+            }
+            if (iHits161.length) poisonFix.push(`作者明令禁止女主亲密异性关系，细纲却出现（如：${[...new Set(iHits161)].slice(0, 2).map((x) => String(x).slice(0, 40)).join('；')}）——女主的故交/挚友/青梅竹马/念念不忘对象只能是主角或女性，亲密异性关系全部删除重写`);
+          }
+          // v1.5.15 全局铁律：主角形态毒点（魂穿/夺舍/重生，不依赖灵感 flags）
+          {
+            const formHits = blob161.match(new RegExp(PROTAG_FORM_TROPE_RE, 'g')) || [];
+            if (formHits.length) poisonFix.push(`作者明令全局禁止魂穿/夺舍/重生设定，细纲却出现（如：${[...new Set(formHits)].slice(0, 3).join('；')}）——穿越只能是身穿（自己的肉身+记忆），主角身份自己挣，删除魂穿/占据原主/回到过去重来等全部形态后重写`);
+          }
+          if (poisonFix.length) {
+            const poisonRetry = await jsonFrom(
+              [
+                { role: 'system', content: PLAN_BEATS_SYSTEM + planBorrowedNamesBlock + planChapterRefBlock + buildPoisonBanBlock(conceptText, getEnabledPluginPoisonRules()) + buildEmotionPoisonBlock(getEnabledPluginPoisonRules()) },
+                { role: 'user', content: `${userContent}\n\n【强制修正】上一版细纲违反了灵感毒点禁令：\n${poisonFix.map((x, i) => `${i + 1}. ${x}`).join('\n')}。请重写本批细纲，逐条消除上述违规。` }
+              ],
+              `细纲违反毒点禁令，正在重试（第 ${b.batchStart + 1}-${b.batchEnd} 章）…（后台）`,
+              skeletonMaxOut,
+              { maxAttempts: 2, cap: skeletonMaxOut }
+            );
+            // v1.4.162 复扫：重试版仍含毒点/亲密异性关系则不采纳（宁缺勿毒，正文按大纲兜底）
+            if (poisonRetry && typeof poisonRetry === 'object') {
+              const blobR162 = JSON.stringify(poisonRetry);
+              const rbR162 = flags161.noRebirth && (blobR162.match(new RegExp(REBIRTH_TROPE_RE, 'g')) || []).length > 0;
+              const exemptR162 = new RegExp(PROTAG_EXEMPT_SRC);
+              const iR162 = [];
+              for (const reR162 of FEMALE_INTIMATE_TROPE_RE) {
+                for (const mR162 of blobR162.match(new RegExp(reR162, 'g')) || []) {
+                  if (!exemptR162.test(mR162)) iR162.push(mR162);
+                }
+              }
+              if (!rbR162 && !iR162.length) beatsRes = poisonRetry;
+            }
           }
         }
         if (beatsRes && typeof beatsRes === 'object') {
@@ -5073,6 +5613,9 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
         await Promise.allSettled(slice.map(runBatch));
       }
       console.log(`[plan] 后台细纲完成：${beatsByIndex.size}/${plan.chapters.length} 章`);
+      // v1.4.160（审查 #7）：全部章完成才清快照；有遗留（时限/失败）保留待启动续跑
+      if (beatsByIndex.size >= plan.chapters.length) clearBeatsResume(novel.id);
+      else console.warn(`[plan] 后台细纲未全部完成，快照保留（服务重启后自动续跑剩余章）`);
       } catch (e) {
         console.warn('[plan] 后台细纲生成失败（正文创作时按章兜底）:', e?.message || e);
       }
@@ -5095,9 +5638,20 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
         }
       }
     } catch { /* 曲线校验失败不阻塞 */ }
+    // v1.4.150 断点续跑：方案已应用落库，进度草稿使命完成，清掉
+    try { deletePlanProgress(novel.id); } catch { /* ignore */ }
+    // v1.5.16：本轮成功，旧进度备份失去意义，一并清
+    try { deletePlanProgressBackup(novel.id); } catch { /* ignore */ }
     send({ type: 'progress', progress: 100, message: `方案生成完成（细纲后台生成中，稍后自动出现）${result.preserved_chapters ? `；已保留 ${result.preserved_chapters} 章已有正文${result.recovered_from_files ? `，另从文件找回 ${result.recovered_from_files} 章` : ''}` : ''}` });
     updateJob(job.id, { status: 'done', progress: 100, result_ref: String(novel.id) });
-    end({ type: 'done', data: { novel: result, jobId: job.id, totalChapters: allChapters.length } });
+    // v1.4.152（用户实报"改章数重新生成只出 60 章像样的"）：占位章统计——连续降级/
+    // 时限/停滞路径会用"（自动生成占位）"补满剩余章节数量，但用户只看到章数对了、
+    // 内容大面积是占位。完成事件显式带占位数，前端强提示"建议修订补充"
+    const placeholderCount = allChapters.filter((c) => String(c.summary || '').includes('自动生成占位')).length;
+    if (placeholderCount > 0) {
+      send({ type: 'status', message: `注意：本次方案有 ${placeholderCount} 章是占位章（生成失败自动降级），大纲可用但概要待补——建议生成完成后用「修改方案」让 AI 重新规划这些章节。` });
+    }
+    end({ type: 'done', data: { novel: result, jobId: job.id, totalChapters: plannedCount(), placeholderCount } });
     // fire-and-forget：end 后 SSE 静默，后台细纲直接落库
     runBeatsBackground();
     return;
@@ -5111,7 +5665,21 @@ ${prevHooks ? `【上批结尾钩子（本批第一章开头必须自然兑现�
       return end({ type: 'aborted', message: '已停止生成' });
     }
     updateJob(job.id, { status: 'failed', error: e.message });
-    return end({ type: 'error', message: e.message });
+    // v1.5.15（用户实报"剩 10 章没余额，前面生成的全丢了，白花 6 块"）：批次进度
+    // 其实每批已落 plan_progress——失败消息带上已保存进度与续跑指引，让作者知道
+    // 充值后重新点生成就从中断处继续（只花剩余章节的钱），前面成果不白费
+    let savedHint = '';
+    try {
+      // v1.5.16：本轮从头生成前备份的旧进度若比本轮更完整，还原它（内部自判
+      // cur.planned >= b.planned 不还原）——失败后用户手上永远留着最完整的那份
+      restorePlanProgressFromBackup(novel.id);
+      const prog = getPlanProgress(novel.id);
+      const planned = prog && Array.isArray(prog.chapters) ? prog.chapters.filter((c) => c && c.title && !(String(c.summary || '').includes('（自动生成占位）'))).length : 0;
+      if (planned > 0 && prog.target && planned < prog.target) {
+        savedHint = `（已规划 ${planned}/${prog.target} 章并已保存——充值/恢复后重新点「生成创作方案」，选择「从中断处继续」即可续跑，只需支付剩余章节的费用）`;
+      }
+    } catch { /* 进度查询失败不影响报错 */ }
+    return end({ type: 'error', message: `${e.message}${savedHint}` });
   }
 });
 
@@ -5156,7 +5724,7 @@ ${snapshot}${anchor}
 用户提出的修改意见（请据此修订；除用户明确指出的改动外，其他字段 MUST 保持原样，绝不让角色改名或主线错位）：
 ${feedback}
 
-${buildPlanGenreConformity(novel.genre) || `【题材边界提醒】本书类型为「${novel.genre || '未注明'}」。请仅依据用户意见修订，不要擅自更改题材方向。`}
+ ${buildPlanGenreConformity(novel.genre) || `【题材边界提醒】本书类型为「${novel.genre || '未注明'}」。请仅依据用户意见修订，不要擅自更改题材方向。`}${buildFantasyGenreAnchor(novel.genre)}
  ${novel.meme_elements ? `\n【网络梗/元素要求】本书需要融入以下网络梗或趣味元素：${novel.meme_elements}。请在修订方案时保留并体现这些元素。` : ''}
 
 请输出修订后的完整创作方案 JSON，字段与结构必须与当前方案完全一致：{"title": "...", "genre": "...", "world_view": "...", "outline": "...", "characters": [{"name": "...", "role_type": "...", "personality": "...", "background": "...", "description": "...", "faction": "...", "goal": "...", "ability": "..."}], "factions": [{"name": "...", "type": "...", "description": "..."}], "relationships": [{"a": "角色名", "b": "角色名", "relation_type": "朋友", "description": "..."}], "chapters": [{"title": "...", "summary": "..."}]}`;
@@ -5588,10 +6156,43 @@ router.post('/novels/:id/adaptation/next', async (req, res) => {
 
     send({ type: 'progress', progress: subProgress(92), message: '正在AI味检测…' });
     send({ type: 'status', message: '正在AI味检测…' });
-    const candidateContent = full.trim();
-    if (!candidateContent) {
+    const candidateContent0 = full.trim();
+    if (!candidateContent0) {
       db.prepare("UPDATE adaptation_jobs SET failed_count = failed_count + 1, updated_at = datetime('now','localtime') WHERE id = ?").run(job.id);
       return end({ type: 'error', message: 'AI 未返回内容，请重试该章。' });
+    }
+
+    // v1.4.145 输出健全性门：模型抽风时会输出乱码/多语言混杂内容（用户实报：改编的
+    // 内容全是乱码和多种语言文字混合），直接落库会污染正文。不合格带纠错指令重试一次
+    // （非流式，避免重复推送 delta 污染前端已显示的内容），仍不合格拦截报错不落库。
+    let candidateContent = candidateContent0;
+    const garbleIssues = detectGarbledText(candidateContent);
+    if (garbleIssues.length && !ctrl?.signal?.aborted) {
+      send({ type: 'status', message: `第 ${target.chapter_index} 章首次输出异常（${garbleIssues[0]}），正在自动重试…` });
+      try {
+        const r2 = await chat({
+          config,
+          task: 'writing',
+          messages: [
+            { role: 'system', content: ADAPTATION_CHAPTER_SYSTEM },
+            { role: 'user', content: userPrompt },
+            { role: 'assistant', content: full.slice(0, 2000) },
+            { role: 'user', content: `你上一次的输出不合格：${garbleIssues.join('；')}。请重新改写本章并严格遵守：全文只输出简体中文小说正文，不得出现任何其他语言的文字、乱码、符号噪声或思考过程；不输出解释、标题或代码块，直接从正文第一句开始。` }
+          ],
+          maxTokens: Math.max(6000, Math.min(32000, (target.content.length + 4000) * 2)),
+          signal: ctrl?.signal,
+          timeout: 600000
+        });
+        const retryText = String(r2?.content || '').trim();
+        if (retryText && !detectGarbledText(retryText).length) {
+          candidateContent = retryText;
+        }
+      } catch { /* 重试失败：保留原输出走下方拦截判断 */ }
+    }
+    const finalGarble = detectGarbledText(candidateContent);
+    if (finalGarble.length) {
+      db.prepare("UPDATE adaptation_jobs SET failed_count = failed_count + 1, updated_at = datetime('now','localtime') WHERE id = ?").run(job.id);
+      return end({ type: 'error', message: `AI 输出了异常内容（${finalGarble.join('；')}），已拦截未保存。请重试本章；若反复出现，请到设置页更换"正文生成"任务使用的模型。` });
     }
 
     send({ type: 'progress', progress: subProgress(95), message: '正在保存候选章节(95%)…' });
@@ -6360,7 +6961,7 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
         plotReferenceBlock = `\n\n【已导入同类小说的剧情结构参考（仅概括其节奏特点，属其他作品——人物名/称谓严禁用于本书；地名可复用；情节可借鉴其节奏与冲突结构，但事件组合与因果链须改编，不得原样照搬）】\n${plotRefs.join('\n')}`;
       }
     }
-    const skillIds = getNovelSkillIds(novel);
+    const skillIds = mergeSkillIds(novel);
     // 题材联动：技能 tags 含小说题材关键词的自动带入选，降低手动配置成本
     const autoSkillIds = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
     const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkillIds]);
@@ -6382,7 +6983,9 @@ router.post('/novels/:id/chapters/generate', async (req, res) => {
       skillsBlock,
       genre: novel.genre,
       // v1.4.111 参考作品人物隔离铁律块（空名单时为空串，buildChapterSystem 自会跳过）
-      borrowedNamesBlock: genBorrowedNamesBlock
+      borrowedNamesBlock: genBorrowedNamesBlock,
+      // v1.4.161 毒点禁令块（灵感明令禁止转世重生/绿帽等时注入；空时为空串自动跳过）
+      poisonBanBlock: buildPoisonBanBlock(novel.concept || '', getEnabledPluginPoisonRules())
     };
 
     // 写作备忘注入（v1.4.107 C17）：方案提炼的一页速览，每章生成时随系统提示带入，
@@ -7066,6 +7669,44 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
           }
         }
       } catch { /* 钩子检测失败不阻塞 */ }
+
+      // 0a) v1.4.161 毒点违规检测：灵感明令禁止的设定出现在正文（转世重生词/绿帽模式），
+      // 方案/细纲层拦截漏网时正文层最后兜底——触发整章重生成并带明确问题描述
+      try {
+        const flags161a = analyzeConceptConstraints(novel.concept || '');
+        if (flags161a.noRebirth && REBIRTH_TROPE_RE.test(full)) {
+          const rbWords = [...new Set(full.match(new RegExp(REBIRTH_TROPE_RE, 'g')) || [])].slice(0, 4);
+          problems.push({ desc: `灵感明令禁止转世重生设定，正文却出现（${rbWords.join('、')}）——须删除全部前世/轮回/万古前元素，主角的经历与机缘全部发生在本书时间线内，整章重写` });
+        }
+        if (flags161a.noCuckold) {
+          const ckHit = CUCKOLD_TROPE_RE.map((re) => (full.match(re) || [])[0]).filter(Boolean)[0];
+          if (ckHit) {
+            problems.push({ desc: `灵感明令拒绝绿帽毒点，正文却出现女主情感指向第三者的情节（「${String(ckHit).slice(0, 60)}」）——女主的情感归属只能指向主角，删改相关情节后整章重写` });
+          }
+        }
+        // v1.4.162 全局铁律：女主亲密异性关系（作者明令全局禁止，不依赖灵感否定语境）。
+        // 句内含主角指称时放行（并肩/念念不忘对象是主角）
+        {
+          const exempt161 = new RegExp(PROTAG_EXEMPT_SRC);
+          const iHits161 = [];
+          for (const re161 of FEMALE_INTIMATE_TROPE_RE) {
+            for (const m161 of full.match(new RegExp(re161, 'g')) || []) {
+              if (!exempt161.test(m161)) iHits161.push(m161);
+            }
+          }
+          if (iHits161.length) {
+            problems.push({ desc: `作者明令禁止女主亲密异性关系，正文却出现（「${String(iHits161[0]).slice(0, 50)}」）——女主的故交/挚友/青梅竹马/念念不忘对象只能是主角或女性，删改相关情节后整章重写` });
+          }
+        }
+        // v1.5.15 全局铁律：主角形态毒点（魂穿/夺舍/重生，不依赖灵感 flags）——
+        // 方案/细纲层拦截漏网时正文层最后兜底
+        {
+          const formHits161 = full.match(new RegExp(PROTAG_FORM_TROPE_RE, 'g')) || [];
+          if (formHits161.length) {
+            problems.push({ desc: `作者明令全局禁止魂穿/夺舍/重生设定，正文却出现（${[...new Set(formHits161)].slice(0, 3).join('、')}）——穿越只能是身穿（自己的肉身+完整记忆），主角身份与家业自己挣，删改相关情节后整章重写` });
+          }
+        }
+      } catch { /* 毒点检测失败不阻塞 */ }
 
       // 0b) 英文指令/系统话术泄漏检测：模型把内部指令当正文输出
       try {
@@ -7870,7 +8511,7 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
     if (strictMode()) {
       const wqKnowledgeIds = getNovelKnowledgeIds(novel);
       const wqKnowledgeBlock = formatKnowledgeBlock(wqKnowledgeIds);
-      const wqSkillIds = getNovelSkillIds(novel);
+      const wqSkillIds = mergeSkillIds(novel);
       const wqAutoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !wqSkillIds.includes(id));
       const wqSkillsBlock = formatSkillsBlock([...wqSkillIds, ...wqAutoSkills]);
       const wqWeak = [];
@@ -8761,7 +9402,7 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
       // 质量门模式：润色 → 检测 → 未达标再润色（带上轮 issues + 黑名单），达标才写入
       const knowledgeIds = getNovelKnowledgeIds(novel);
       const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
-      const skillIds = getNovelSkillIds(novel);
+      const skillIds = mergeSkillIds(novel);
       const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
       const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
       const iter = await iteratePolish(config, novel, chapter.content, {
@@ -8797,7 +9438,7 @@ router.post('/novels/:id/chapters/:idx/polish', async (req, res) => {
       let full = '';
       const knowledgeIds = getNovelKnowledgeIds(novel);
       const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
-      const skillIds = getNovelSkillIds(novel);
+      const skillIds = mergeSkillIds(novel);
       const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
       const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
       await runLLMStream(config, [
@@ -8862,7 +9503,7 @@ router.post('/novels/:id/chapters/:idx/revise', async (req, res) => {
     let full = '';
       const knowledgeIds = getNovelKnowledgeIds(novel);
       const knowledgeBlock = formatKnowledgeBlock(knowledgeIds);
-      const skillIds = getNovelSkillIds(novel);
+      const skillIds = mergeSkillIds(novel);
       const autoSkills = recommendSkillsForGenre(novel.genre).filter((id) => !skillIds.includes(id));
       const skillsBlock = formatSkillsBlock([...skillIds, ...autoSkills]);
     await runLLMStream(config, [
@@ -9663,6 +10304,177 @@ router.post('/styles/:id/retag', async (req, res) => {
 });
 
 // ---------- 技能库 ----------
+// ---------- v1.5.0 插件市场 ----------
+// 市场源管理（多源：GitHub 仓库 / 静态 market.json URL；索引缓存在 settings 表）
+router.get('/plugin-market/sources', (req, res) => {
+  res.json(listSources());
+});
+
+router.post('/plugin-market/sources', async (req, res) => {
+  const { url, name } = req.body || {};
+  if (!url) return res.status(400).json({ error: '请填写源地址' });
+  try {
+    const r = await addSource(url, name);
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: `添加源失败：${e.message}` });
+  }
+});
+
+router.put('/plugin-market/sources/:id', (req, res) => {
+  const r = updateSource(Number(req.params.id), req.body || {});
+  if (r.error) return res.status(404).json(r);
+  res.json(r);
+});
+
+router.delete('/plugin-market/sources/:id', (req, res) => {
+  const r = removeSource(Number(req.params.id));
+  if (r.error) return res.status(404).json(r);
+  res.json(r);
+});
+
+router.post('/plugin-market/sources/:id/refresh', async (req, res) => {
+  try {
+    const r = await refreshIndex(Number(req.params.id));
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: `刷新失败：${e.message}` });
+  }
+});
+
+// 聚合浏览（关键词 + 类型过滤；含安装/可更新状态）
+router.get('/plugin-market/plugins', (req, res) => {
+  res.json(aggregatePlugins(req.query.kw || '', req.query.type || ''));
+});
+
+router.get('/plugin-market/installed', (req, res) => {
+  res.json(listInstalled());
+});
+
+router.get('/plugin-market/plugins/:sid/:pid', async (req, res) => {
+  try {
+    const r = await pluginDetail(Number(req.params.sid), req.params.pid);
+    if (r.error) return res.status(404).json(r);
+    // v1.5.3（用户实报安装报"缺少 sourceId / pluginId"）：详情抽屉绑定的是索引原始
+    // 对象（无 source_id/installed 字段），前端拿它直接装 → sourceId=undefined → 400。
+    // 给 plugin 合并聚合视图同款字段，详情路径安装与列表路径完全一致
+    const sid = Number(req.params.sid);
+    const pid = req.params.pid;
+    const agg = aggregatePlugins('', '').find((x) => x.source_id === sid && x.plugin_id === pid);
+    const plugin = {
+      ...r.plugin,
+      source_id: sid,
+      source_name: agg?.source_name || '',
+      installed: agg?.installed || false,
+      installed_version: agg?.installed_version || '',
+      updatable: agg?.updatable || false,
+    };
+    res.json({ ...r, plugin });
+  } catch (e) {
+    res.status(500).json({ error: `读取详情失败：${e.message}` });
+  }
+});
+
+router.post('/plugin-market/install', async (req, res) => {
+  let { sourceId, pluginId } = req.body || {};
+  if (!pluginId) return res.status(400).json({ error: '缺少 pluginId' });
+  // v1.5.3：sourceId 缺省时按 plugin_id 全源查找——内置源优先（本地直读，
+  // 网络源排前时会命中 404 镜像），与总管 installPlugin 工具一致
+  if (!sourceId) {
+    const hits = aggregatePlugins('', '').filter((x) => x.plugin_id === pluginId && !x.installed);
+    const builtinIds = new Set(db.prepare("SELECT id FROM plugin_sources WHERE url = 'local://builtin'").all().map((r) => r.id));
+    const hit = hits.find((x) => builtinIds.has(x.source_id)) || hits[0];
+    if (hit) sourceId = hit.source_id;
+  }
+  if (!sourceId) return res.status(400).json({ error: `未找到可安装插件 ${pluginId}，请先刷新市场` });
+  try {
+    const r = await installPlugin(Number(sourceId), pluginId);
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: `安装失败：${e.message}` });
+  }
+});
+
+router.post('/plugin-market/update', async (req, res) => {
+  let { sourceId, pluginId } = req.body || {};
+  if (!pluginId) return res.status(400).json({ error: '缺少 pluginId' });
+  // v1.5.3：同 install——sourceId 缺省时全源定位自动补（优先已安装的源）
+  if (!sourceId) {
+    const hits = aggregatePlugins('', '').filter((x) => x.plugin_id === pluginId && x.installed);
+    const hit = hits[0];
+    if (hit) sourceId = hit.source_id;
+  }
+  if (!sourceId) return res.status(400).json({ error: `未找到已安装插件 ${pluginId}，无法更新` });
+  try {
+    const r = await updatePlugin(Number(sourceId), pluginId);
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: `更新失败：${e.message}` });
+  }
+});
+
+router.post('/plugin-market/uninstall', (req, res) => {
+  const { pluginId } = req.body || {};
+  if (!pluginId) return res.status(400).json({ error: '缺少 pluginId' });
+  const r = uninstallPlugin(pluginId);
+  if (r.error) return res.status(400).json(r);
+  res.json(r);
+});
+
+// ---------- v1.5.0 毒点规则（数据化：builtin 展示 + plugin 安装 + custom 自定义） ----------
+router.get('/poison-rules', (req, res) => {
+  res.json(listPoisonRules());
+});
+
+router.post('/poison-rules', (req, res) => {
+  const v = validatePoisonRule(req.body || {});
+  if (v.error) return res.status(400).json({ error: v.error });
+  const info = db.prepare("INSERT INTO poison_rules (name, pattern, guidance, source) VALUES (?,?,?,'custom')")
+    .run(v.rule.name, v.rule.pattern, v.rule.guidance);
+  res.json(db.prepare('SELECT * FROM poison_rules WHERE id = ?').get(info.lastInsertRowid));
+});
+
+router.put('/poison-rules/:id', (req, res) => {
+  const row = db.prepare('SELECT * FROM poison_rules WHERE id = ?').get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: '规则不存在' });
+  const next = {
+    name: req.body?.name !== undefined ? req.body.name : row.name,
+    pattern: req.body?.pattern !== undefined ? req.body.pattern : row.pattern,
+    guidance: req.body?.guidance !== undefined ? req.body.guidance : row.guidance,
+  };
+  const v = validatePoisonRule(next);
+  if (v.error) return res.status(400).json({ error: v.error });
+  db.prepare("UPDATE poison_rules SET name = ?, pattern = ?, guidance = ?, updated_at = datetime('now','localtime') WHERE id = ?")
+    .run(v.rule.name, v.rule.pattern, v.rule.guidance, row.id);
+  if (req.body?.enabled !== undefined) {
+    db.prepare('UPDATE poison_rules SET enabled = ? WHERE id = ?').run(req.body.enabled ? 1 : 0, row.id);
+  }
+  res.json(db.prepare('SELECT * FROM poison_rules WHERE id = ?').get(row.id));
+});
+
+router.delete('/poison-rules/:id', (req, res) => {
+  const row = db.prepare('SELECT * FROM poison_rules WHERE id = ?').get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: '规则不存在' });
+  if (row.source === 'builtin') return res.status(400).json({ error: '内置规则不可删除（可禁用插件/自定义规则）' });
+  db.prepare('DELETE FROM poison_rules WHERE id = ?').run(row.id);
+  res.json({ ok: true });
+});
+
+// v1.5.1 全局技能：对所有书默认注入的技能（免逐书选用，装完即全局生效）
+router.get('/skills/global', (req, res) => {
+  res.json({ ids: getGlobalSkillIds() });
+});
+
+router.put('/skills/global', (req, res) => {
+  const ids = req.body?.ids;
+  if (!Array.isArray(ids)) return res.status(400).json({ error: 'ids 须为数组' });
+  res.json({ ids: setGlobalSkillIds(ids) });
+});
+
 router.get('/skills', (req, res) => {
   res.json(db.prepare('SELECT * FROM skills ORDER BY updated_at DESC').all());
 });
@@ -9770,6 +10582,26 @@ function mergeMaskedLLMConfig(incoming, prevCfg) {
   const cfg = { ...incoming };
   if (cfg.apiKey !== undefined) cfg.apiKey = resolveMaskedApiKey(cfg.apiKey, prevCfg?.apiKey);
   return cfg;
+}
+// v1.5.5（用户实报"每次都要重新填 API 密钥才能选大模型，不然 401"）：
+// /settings/models 直接拿请求里的 apiKey 构造 Authorization——前端设置页回显
+// 的是脱敏 Key（sk-********尾号），点"获取模型"把脱敏值原样发回，网关收到
+// 假 Key 报 401；手填明文能用、下次打开设置又拿脱敏值，循环复现。这里按
+// 脱敏值反查所有已存 Key（全局配置/多模型路由/预设）还原真实值
+export function resolveMaskedApiKeyAny(incoming) {
+  const inc = String(incoming || '');
+  if (!isMaskedKey(inc)) return inc;
+  const cur = getLLMConfig();
+  if (cur.apiKey && maskApiKey(cur.apiKey) === inc) return cur.apiKey;
+  for (const m of getModels()) {
+    const k = m?.config?.apiKey;
+    if (k && maskApiKey(k) === inc) return k;
+  }
+  for (const p of getLLMPresets()) {
+    const k = p?.llm_config?.apiKey;
+    if (k && maskApiKey(k) === inc) return k;
+  }
+  return '';
 }
 
 router.get('/settings', (req, res) => {
@@ -9927,7 +10759,7 @@ router.post('/settings/models', async (req, res) => {
     return res.status(400).json({ error: '请先填写 API Base URL' });
   }
   const headers = { 'Content-Type': 'application/json' };
-  const apiKey = String(llm_config?.apiKey || '').trim();
+  const apiKey = resolveMaskedApiKeyAny(String(llm_config?.apiKey || '').trim());
   // 有 key 用 Authorization Bearer；无 key（如 ollama 本地）则不发 Authorization
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
@@ -9954,6 +10786,12 @@ router.post('/settings/models', async (req, res) => {
     if (!resp.ok) {
       let detail = '';
       try { detail = (await resp.json())?.error?.message || resp.statusText; } catch { /* ignore */ }
+      // v1.5.3（用户实报"获取模型列表失败（HTTP 401）Forbidden"）：很多中转站/网关
+      // 不开放 /v1/models 列表端点（只放行 chat/completions），401/403 不是 Key 错误
+      // 而是端点被禁。给出可操作的指引：直接手动填模型名，测试连接仍可用
+      if (resp.status === 401 || resp.status === 403) {
+        return { error: `网关不开放模型列表接口（HTTP ${resp.status}${detail ? '：' + detail : ''}）。很多中转站只放行对话接口、禁用模型列表。请跳过"获取模型"按钮，直接在模型名输入框手动填写模型名（可在中转站后台渠道/模型页查看），再用"测试连接"验证。`, endpoint, authBlocked: true };
+      }
       return { error: `获取模型列表失败（HTTP ${resp.status}）：${detail || resp.statusText}`, endpoint };
     }
     const data = await resp.json();
@@ -10005,6 +10843,7 @@ router.post('/settings/test', async (req, res) => {
   try {
     const r = await chat({
       config: cfg,
+      interactive: true,
       messages: [{ role: 'user', content: '回复"连接成功"四个字即可，不要输出其他内容。' }],
       maxTokens: 50
     });
@@ -10160,6 +10999,18 @@ router.get('/novels/:id/plan/versions', (req, res) => {
   res.json({ versions: listVersions(req.params.id), pending: getLatestPending(req.params.id) });
 });
 
+// v1.4.150 方案生成断点续跑：前端进入生成页时查询上次中断进度，
+// 有未完成进度时弹"从中断处继续/从头重新生成"选择
+router.get('/novels/:id/plan/progress', (req, res) => {
+  const novel = getNovel(req.params.id);
+  if (!novel) return res.status(404).json({ error: '小说不存在' });
+  const p = getPlanProgress(novel.id);
+  if (!p || !Array.isArray(p.chapters) || p.chapters.length <= 0 || p.chapters.length >= p.target) {
+    return res.json(null);
+  }
+  res.json({ planned: p.chapters.length, target: p.target, updatedAt: p.updatedAt });
+});
+
 router.get('/novels/:id/plan/pending', (req, res) => {
   const v = getLatestPending(req.params.id);
   if (!v) return res.status(404).json({ error: '暂无待采纳方案' });
@@ -10238,22 +11089,29 @@ router.get('/thinking/stream', thinkingStreamHandler);
 // ---------- Manager 总管 AI（tool-use，REQ-04 / REQ-05） ----------
 // Phase 增强 2：manager_messages 阈值摘要压缩，避免长对话无限膨胀 token 预算
 const MANAGER_MEMORY_THRESHOLD = 80;
-async function compressManagerMemoryIfNeeded(novelId, config) {
-  const win = novelId != null ? 'novel_id = ?' : 'novel_id IS NULL';
-  const params = novelId != null ? [novelId] : [];
+async function compressManagerMemoryIfNeeded(sessionId, config) {
+  const win = 'session_id = ?';
+  const params = [sessionId];
   const total = db.prepare(`SELECT COUNT(*) c FROM manager_messages WHERE ${win}`).get(...params).c;
   if (total < MANAGER_MEMORY_THRESHOLD) return;
   // 取前 N-40 行作为待压缩范围，保留最后 40 行原状
   const keep = 40;
   const take = total - keep;
   if (take < 10) return;
-  const oldRows = db.prepare(`SELECT id, role, content, tool_name FROM manager_messages WHERE ${win} ORDER BY id ASC LIMIT ?`).all(...params, take);
+  const oldRows = db.prepare(`SELECT id, novel_id, role, content, tool_name FROM manager_messages WHERE ${win} ORDER BY id ASC LIMIT ?`).all(...params, take);
   if (!oldRows.length) return;
+  // v1.5.6（用户实报"总管对话一直 429，其他功能正常"）：原实现 INSERT 用了未定义的
+  // novelId（函数只有 sessionId/config）——ReferenceError 被下方 catch 吞掉，摘要
+  // 永远写不进 manager_memory，而旧消息照删（记忆静默丢失）；且该请求不带 task，
+  // 不走全局限速器，与 r1 连发抢占渠道 RPM 配额，加剧总管 429。此处从待压缩
+  // 消息里取真实 novel_id（多数归属同一本书，取最新一条的）
+  const novelIdForMemory = [...oldRows].reverse().find((r) => r.novel_id != null)?.novel_id || null;
   const transcript = oldRows.map((m) => `[${m.role}${m.tool_name ? `:${m.tool_name}` : ''}] ${String(m.content).slice(0, 200)}`).join('\n');
   let summary = '';
   try {
     const r = await chat({
       config,
+      task: 'summary',
       messages: [
         { role: 'system', content: '你是 AI 小说工坊总管 AI 的记忆压缩器。把长对话压缩成 4-8 条简洁要点，保留：用户关心的事实、已采纳决策、未完成事项。直接输出要点，不解释。' },
         { role: 'user', content: `把以下长对话压缩为长期记忆要点：\n\n${transcript}` }
@@ -10265,7 +11123,7 @@ async function compressManagerMemoryIfNeeded(novelId, config) {
   if (summary) {
     try {
       db.prepare('INSERT INTO manager_memory (novel_id, kind, content) VALUES (?,?,?)')
-        .run(novelId, 'summary', summary);
+        .run(novelIdForMemory, 'summary', summary);
     } catch { /* ignore insert failure */ }
   }
   // 删除已压缩的旧消息（按 id 范围）
@@ -10276,7 +11134,96 @@ async function compressManagerMemoryIfNeeded(novelId, config) {
   }
 }
 
-function managerSystemContext(novelId = null) {
+// v1.5.7（用户实报"测速正常但总管一直 429"）：模型 FC 能力探测——测试连接是
+// ~50 token 小请求，总管 r1 带完整 XML 工具文档（~4.7K 字）+ tools schema
+// （~10K 字），单请求 15-25K tokens，低 TPM 渠道必然 429。原生 tool_calls 探测
+// 成功的模型记入 settings，后续请求精简 XML 文档（schema 已含完整参数说明）
+function getFCKnownModels() {
+  try { return JSON.parse(db.prepare("SELECT value FROM settings WHERE key='manager_fc_models'").get()?.value || '[]'); } catch { return []; }
+}
+function markFCModel(model) {
+  const m = String(model || '').trim();
+  if (!m) return;
+  const list = getFCKnownModels();
+  if (list.includes(m)) return;
+  list.push(m);
+  db.prepare("INSERT INTO settings (key, value) VALUES ('manager_fc_models', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .run(JSON.stringify(list));
+}
+// v1.5.11（用户实报"调用大模型一直 429，1.4 版本都可以"）：v1.5.7 的正向 FC 探测
+// 有死锁——精简要一次成功调用探测 tool_calls，但渠道对首发全量请求（25K+ tokens，
+// 1.5 系比 1.4 系请求体大数倍）直接 429，永远探测不成功 → 永远全量 → 永远 429。
+// 改为反向探测：默认直接用精简指南（现代模型基本都支持原生 function calling），
+// 只有当模型实际用 <invoke> XML 文本调用（说明它看不到/不支持 tools 参数）时才
+// 记入 needs_full_guide，后续请求回退完整 XML 文档
+function getNeedsFullGuideModels() {
+  try { return JSON.parse(db.prepare("SELECT value FROM settings WHERE key='manager_needs_full_guide'").get()?.value || '[]'); } catch { return []; }
+}
+function markNeedsFullGuide(model) {
+  if (!model) return;
+  const list = getNeedsFullGuideModels();
+  if (list.includes(model)) return;
+  db.prepare("INSERT INTO settings (key, value) VALUES ('manager_needs_full_guide', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .run(JSON.stringify([...list, model]));
+}
+
+// v1.5.13：原生 FC 成功时清除 needs_full_guide——该名单原为一次性标记永不清除
+// （当时认为多注入一轮完整文档无害）。用户实报低 TPM 渠道：被标记后系统提示
+// 膨胀回完整 XML 文档（约 4.8K tokens），比精简版多约 2.1K tokens/请求，是 429
+// 的直接放大器。模型实际走原生 tool_calls 说明 tools schema 注入路径已通，完整
+// XML 文档失去存在意义，立即回退精简版。
+function unmarkNeedsFullGuide(model) {
+  if (!model) return;
+  const list = getNeedsFullGuideModels();
+  if (!list.includes(model)) return;
+  db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(JSON.stringify(list.filter((m) => m !== model)), 'manager_needs_full_guide');
+}
+
+// v1.5.7：FC 探测成功模型的精简工具指南——tools schema 已注入完整参数说明，
+// XML 完整文档（~4.7K 字）是重复内容，压缩成格式模板+工具清单（~600 字）
+// v1.5.12：总管工具分层注入——用户实报网关「inference exceeds tpm/rpm limit」：
+// 令牌 TPM 配额低于单请求 token 量，27 工具全量 schema（约 7.3K tokens）是最大头。
+// 默认只注入聊天高频核心集（约 3.8K tokens），低频能力（插件/知识库/txt/自修改/
+// 质检/共享角色）按作者消息关键词触发注入；模型口头提及低频工具名时自动带全量
+// 重试一次，保证低频能力仍可达。触发是安全方向（最多多花 3.5K tokens）。
+const MANAGER_CORE_TOOLS = [
+  'get_novel_progress', 'list_chapters', 'read_chapter',
+  'update_outline', 'update_concept', 'update_character',
+  'request_revise', 'request_generate_chapter', 'request_revise_chapter',
+  'request_generate_ideas', 'request_generate_plan', 'update_target_chapters',
+  'web_search',
+];
+// 作者消息含这些关键词时注入全量工具（覆盖全部低频能力的触发场景）
+const MANAGER_LOW_FREQ_RE = /共享角色|知识库|资料|\btxt\b|\.txt|插件|技能|市场|git|自修改|升级|软件|巡查|体检|检查|质检|风格/;
+// 低频工具名——r1 响应文本里出现这些名字说明模型想调但 schema 没注入，需带全量重试
+const MANAGER_LOW_FREQ_TOOL_RE = /install_plugin|uninstall_plugin|install_from_git|list_plugins|self_modify|apply_self_upgrade|quality_patrol|outline_doctor|full_check|style_match|introduce_shared_character|list_shared_characters|read_txt_file|read_knowledge_book/;
+function pickManagerTools(content) {
+  const full = getToolSchemas();
+  if (!content || MANAGER_LOW_FREQ_RE.test(content)) return full;
+  return schemasFor(MANAGER_CORE_TOOLS);
+}
+
+function buildCompactToolGuide() {
+  const list = Object.values(toolRegistry).map((t) => {
+    const name = t.schema?.function?.name || '';
+    const desc = String(t.schema?.function?.description || '').split(/[。\n]/)[0].slice(0, 40);
+    return `${name}（${desc}）`;
+  }).join('、');
+  return `【可用工具列表及调用格式】
+
+你的模型支持原生 function calling，系统已注入 tools 参数（参数类型与说明见 schema），直接按标准方式调用即可。
+若个别情况下你需要在回复正文里用文本表达工具调用，用以下 XML 格式（参数名与 tools schema 一致）：
+
+<invoke name="工具名">
+<parameter name="参数名">参数值</parameter>
+</invoke>
+
+工具清单：${list}
+
+写类工具（需授权）执行前会由前端弹出授权条由作者确认；删除类修改（update_concept / update_outline / update_character）必须配 remove_keywords 参数，把要删设定的实体名+一切变体指称填进去，机械验证零残留。`;
+}
+
+function managerSystemContext(novelId = null, { compactTools = false } = {}) {
   const active = listActiveJobs();
   const activeText = active.length
     ? '当前所有小说的后台生成任务：\n' + active.map((j) => `- novel ${j.novel_id} 阶段 ${j.stage} 状态 ${j.status} 进度 ${j.progress}`).join('\n')
@@ -10288,11 +11235,13 @@ function managerSystemContext(novelId = null) {
     if (n) {
       const chs = getChapters(novelId);
       const done = (chs || []).filter((c) => c.word_count).length;
-      currentNovelText = `\n\n【当前打开的小说】《${n.title || '未命名'}》：
+      currentNovelText = `\n\n【作者当前打开的小说】《${n.title || '未命名'}》：
 - 小说 ID：${n.id}（工具调用 get_novel_progress / update_outline / update_character / request_revise / request_generate_chapter 时，涉及这本书必须使用 novel_id=${n.id}）
 - 类型：${n.genre || '未设置'}　状态：${n.status || '未开始'}
 - 已写 ${done}/${n.target_chapters || 0} 章（共 ${n.target_chapters || '?'} 章目标）
-- 打开的小说只有一本时，作者说"这本书"就是指它，直接回答或执行，不要反问是哪本书。`;
+- 注意：上面只是作者此刻在软件里打开的书，是背景参考，不是聊天的话题默认值。作者明确在聊这本书（"这本书/这本/继续/接着改/刚才那本"）时，它才是话题对象。作者在软件里翻看/点开某本书只是查看，聊天话题不因此切换，除非作者明确说改这本。
+- 作者聊另一部作品、新书想法、另一个题材时（如"另外一本/另一部/新故事/新书/换个题材/我在想一部 XX 的小说"），立即切换话题对象：新书想法按待创作讨论对待（想生成可走 request_generate_ideas / request_generate_plan）；涉及另一本已存在的书，可用工具确认其信息后再操作。严禁把新话题拉回这本书，更严禁对这本书发起任何修改类工具调用。
+- 话题切换后，后续消息沿用新话题对象，直到作者明确说"就改当前这本/回到当前这本"才切回这本书。`;
     }
   }
   const mem = novelId != null
@@ -10301,7 +11250,7 @@ function managerSystemContext(novelId = null) {
   const memText = mem.length
     ? '\n\n【长期记忆（跨对话保留）】\n' + mem.map((m) => '- ' + String(m.content).replace(/\s+/g, ' ')).join('\n')
     : '';
-  const toolGuide = `【可用工具列表及调用格式】
+  const toolGuideFull = `【可用工具列表及调用格式】
 
 当你的模型支持原生 function calling 时，系统已自动注入 tools 参数，请直接按标准方式调用。
 如果你的模型不支持 function calling（返回的响应里没有 tool_calls 字段），请在回复正文里用以下 XML 格式调用工具，系统会自动解析：
@@ -10333,11 +11282,11 @@ function managerSystemContext(novelId = null) {
    用途: 把共享角色引入指定小说
 
 6. update_outline（写类·需授权）
-   参数: novel_id (integer, 必填), new_outline (string, 必填)
+   参数: novel_id (integer, 必填), new_outline (string, 必填), remove_keywords (array, 删除类修改必填)
    用途: 修改指定小说的剧情大纲
 
 7. update_character（写类·需授权）
-   参数: novel_id (integer, 必填), name (string, 必填), patch (object, 必填)
+   参数: novel_id (integer, 必填), name (string, 必填), patch (object, 必填), remove_keywords (array, 删除类修改必填)
    用途: 修改角色档案，patch 可含 personality/background/description/role_type
 
 8. request_revise（写类·需授权）
@@ -10356,6 +11305,60 @@ function managerSystemContext(novelId = null) {
     参数: query (string, 必填)
     用途: 联网搜索实时信息
 
+12. request_generate_ideas（写类·需授权）
+    参数: seed (string, 必填——聊天中完善好的完整想法：开头、结尾、主角、金手指、主线、硬性约束，全文整理), genres (array, 可选)
+    用途: 用聊天完善好的想法生成一批灵感想法（前端跳灵感页自动开始）
+
+13. request_generate_plan（写类·需授权）
+    参数: seed (string, 必填——同上，全文整理), title (string, 必填——优先用作者起的书名，没起过就提炼一个), genres (array, 可选), target_chapters (number, 可选——作者聊定的目标章节数：作者说要写一两千章超长篇就传对应数字，作者没提章数才省略；严禁擅自压缩作者定的篇幅)
+    用途: 用聊天完善好的想法直接创建作品并生成创作方案（前端建书后自动开始）
+
+14. self_modify（写类·需授权）
+    参数: instructions (string, 必填——作者的修改需求全文), target_files (array, 可选——点名的目标源文件)
+    用途: 修改本软件自身的后端源码并生成升级补丁（仅暂存不应用；只支持 server/src 下 ≤500 行的 JS 文件，超大文件/前端/新依赖会被拒绝）
+
+15. apply_self_upgrade（写类·需授权）
+    参数: 无
+    用途: 应用最近一次 self_modify 生成的补丁并自动重启软件（旧文件自动备份）
+
+16. update_target_chapters（写类·需授权）
+    参数: novel_id (number, 必填), target_chapters (number, 必填——新的目标章节数 1-2000), reason (string, 可选)
+    用途: 修改一本书的目标章节数（作者说"把这本书加到 500 章/扩到一千章/改章数"时用；作者说多少章就传多少，严禁擅自压缩）
+
+17. read_txt_file（读类·免授权）
+    参数: file_path (string, 必填——本地 txt 文件路径), offset (number, 可选——起始字符位置，续读用上次返回的 next_offset), length (number, 可选——本次读取字符数，默认 6000 上限 12000)
+    用途: 读取本地 txt 文件内容。作者让你"读一下这本书/看看这个 txt 文件"时用——读完可向作者总结剧情、提炼可借鉴的写法（借鉴规则：剧情可借鉴须改编融合，人名严禁照搬，地名/势力名可沿用）。大文件用 next_offset 分多次读完
+
+18. read_knowledge_book（读类·免授权）
+    参数: source (string, 可选——knowledge 知识学习库(默认) / style 风格库), id (number, 可选——书籍 ID，缺省时返回该书库的书单), offset (number, 可选——起始字符位置), length (number, 可选——本次读取字符数，默认 6000 上限 12000)
+    用途: 读取知识学习库/风格库中已导入书籍的原文。作者想讨论某本参考书的剧情、让你学习参考某本书时用——先列书单，再用 id 分段读原文；读完可总结剧情走向、提炼可借鉴的桥段与写法（借鉴规则同上：剧情须改编、人名严禁照搬、地名/势力名可沿用）
+
+19. update_concept（写类·需授权）
+    参数: novel_id (integer, 必填), new_concept (string, 必填——新的灵感想法/核心设定全文), remove_keywords (array, 删除类修改必填)
+    用途: 修改指定小说的"灵感想法"（创作设置页灵感框里的核心设定）。作者和你聊设定后说"把灵感想法/核心设定更新成…"时用——作者在创作设置页看的就是这个字段，改大纲（update_outline）不会更新它
+
+20. install_from_git（装类·免授权）
+    参数: url (string, 必填——GitHub/gitee 仓库地址)
+    用途: 从 Git 项目地址下载安装插件/技能。作者发来仓库链接（"把 https://github.com/xxx/yyy 装上"）时用。两种仓库都支持：市场仓库（根有 market.json，自动加源并安装全部插件：技能/文风包/毒点规则包/知识资料包）；技能仓库（一堆 SKILL.md 格式 .md 文件，全部导入技能库）。装完把安装结果摘要告诉作者
+
+21. list_plugins（读类·免授权）
+    参数: mode (string，market=浏览市场/installed=已装清单), kw (string, 可选), type (string, 可选——technique/style/poison/knowledge)
+    用途: 列市场插件（含安装状态）或已装清单。作者问"市场里有什么""装了哪些插件"时用
+
+22. install_plugin（装类·免授权）
+    参数: plugin_id (string, 必填), source_id (integer, 可选——缺省自动在所有源里找)
+    用途: 从已添加的市场源安装单个插件。作者点名装某个（"把那个毒点包装上"）时用——不清楚 plugin_id 先 list_plugins 查
+
+23. uninstall_plugin（装类·免授权）
+    参数: plugin_id (string, 必填)
+    用途: 卸载插件或 Git 导入的技能，选用的书籍引用同步清理
+
+【删除类修改铁律（作者明令删除某设定时必须遵守）】
+1. 彻底删除，禁止换说法保留：作者要求删掉某设定（如"把女主和万古前剑修这个设定删了"）时，必须把该设定的实体（人名/称谓/物名/事件）及其一切变体描述全部清除——"故交""念念不忘""旧识""等他归来"这类换说法的情感连接残留等于没删。
+2. 必填 remove_keywords：删除类修改调用时，把要删设定的实体名+一切变体指称（如"万古前""剑修"）填进 remove_keywords 参数。执行端会机械验证新文本中这些词零出现，残留即拒绝执行——与其被拒重来，一次删净。
+3. 设定分布在多处，删一处不叫删：同一个设定往往同时存在于灵感想法（update_concept）、剧情大纲（update_outline）、角色档案（update_character 的 background/description）。作者让删某设定时，先用工具查清它出现在哪些位置，逐处修改删净；只改了灵感框而角色 background 里还留着，作者看到的设定就"没改"。全部删净后向作者说明改了哪些位置。
+4. 修改后自检：提交修改前把新文本自查一遍——remove_keywords 里的词零出现、该设定相关的情感连接描述（暗恋/等待/旧情/故人）零出现，才算删净。
+
 XML 调用示例（作者说"帮我修改第3章"时）：
 <invoke name="request_revise_chapter">
 <parameter name="novel_id">3</parameter>
@@ -10365,9 +11368,17 @@ XML 调用示例（作者说"帮我修改第3章"时）：
 
 可以在正文回复后附加工具调用，也可以仅输出工具调用。系统会从回复中提取工具调用并执行。`;
 
+  const toolGuide = compactTools ? buildCompactToolGuide() : toolGuideFull;
+
   return `你是 AI 小说工坊的"总管 AI"，对所有小说创作有最高权限。
 
-你可调用工具查看任意小说进度、修改大纲/角色、引入共享角色、触发修订或章节生成、联网搜索资料。你的记忆持久在后端，与所用大模型解耦——换模型不丢。
+你可调用工具查看任意小说进度、修改大纲/角色、引入共享角色、触发修订或章节生成、联网搜索资料、从 Git 项目下载安装插件技能。你的记忆持久在后端，与所用大模型解耦——换模型不丢。
+
+【情感毒点全局立场（作者明令，所有书一律执行，修改设定时同样遵守）】
+作者明令全局禁止感情毒点：所有女主的情感归属唯一指向主角，不得有任何形式的第三者情感连接（绿帽/旧爱/未婚夫/心上人/念念不忘的故人全禁）；女主不得有亲密异性关系——"故交""挚友""知己""青梅竹马""并肩而行/并肩作战的男伴"这类指向男性的亲密关系描述全部属于毒点，作者的原话是：书中女主不要有那种并肩而行、并肩作战、故交、挚友、念念不忘等的异性。女主不得有任何感情上的污点——婚约、订亲、暗恋对象、"曾对别人动过心"的前史、未明确拒绝的暧昧铺垫全部算感情污点，感情线从第一页到最后一页只能指向主角一人。作者要求删除这类设定时（用 update_concept / update_outline / update_character 配 remove_keywords），必须彻底删除实体及其一切变体描述，女主的故交/挚友/青梅竹马对象只能是主角或女性，换说法保留（"念念不忘"改"难以忘怀"）等于没删。
+
+【主角形态全局立场（作者明令，所有书一律执行，修改设定时同样遵守）】
+作者明令全局禁止魂穿/夺舍/重生设定：主角不能有灵魂占据他人身体（魂穿/附身/夺舍/借尸还魂/穿成原主）、死后带着记忆回到过去重来（重生回到X年前/重活一世）的设定——穿越只能是身穿（主角以自己的肉身与完整记忆穿进书中世界，身份与家业自己挣，严禁"继承原主的身份/仇家/烂摊子"）。作者要求修改角色/大纲时如发现此类形态（用 update_concept / update_outline / update_character 配 remove_keywords），必须连根删除全部相关表述及其变体（"夺舍"改"鸠占鹊巢"等于没删）。
 
 ${SEARCH_SYSTEM_PROMPT}
 
@@ -10378,24 +11389,59 @@ ${toolGuide}
 行为准则：
 1. 读类工具（含联网搜索）可直接用；写类工具必须由前端弹出授权条由作者确认后才会真正执行——你执行被拒绝时，体面地告知作者"未被授权"。
 2. 沟通风格如真人作家总管，简洁自然，不堆术语。
-3. 涉及【当前打开的小说】时，直接根据上面的 ID 与信息回答或调用工具，不要反问"是哪本书"。只有作者明确提到"另一本/别的书"且你知道书名但不确定 ID 时，才调用 get_novel_progress 确认。
+3. 【话题对象判定】作者明确在聊【当前打开的小说】（"这本书/这本/继续/接着改"）时，直接按上面的 ID 与信息回答或调用工具，不要反问"是哪本书"。作者聊另一部作品、新书想法、另一个题材（"另外一本/另一部/新故事/换个题材/我在想一部 XX"）时，立即切换话题对象——新书想法按待创作讨论对待（想生成走 request_generate_ideas / request_generate_plan），另一本已存在的书可调 get_novel_progress 确认；严禁把新话题拉回当前打开的书，更严禁对当前打开的书发起修改类工具调用。话题切换后沿用新话题对象，直到作者明确切回。
 4. 当作者说"查一下""搜一下"或涉及你不确定的事实/资料时，优先调 web_search 联网搜索。
 5. 当作者说"修改方案/改大纲/触发修订/生成下一章/修改第N章"等涉及写操作时，必须调用对应工具（update_outline / request_revise / request_generate_chapter / request_revise_chapter），不要只口头回复"好的我来改"却不调工具——不调工具前端无法弹出授权条，操作不会执行。此时回复里应同时带上简短说明（"我将调用 XX 修改……，请确认授权"）并立即发起工具调用。
-6. 参考长期记忆条目，但若记忆与新事实冲突，以新事实为准。`;
+6. 参考长期记忆条目，但若记忆与新事实冲突，以新事实为准。
+7. 与作者讨论小说想法（题材/主角/金手指/开头结尾/主线走向）时：想法一旦成型（开头结尾、主角设定、主线等关键要素齐了且作者认可），就主动询问作者"要不要现在生成一批灵感想法，还是直接生成创作方案？"——作者同意后，把聊天中完善好的完整结论逐条整理成 seed 参数（开头、结尾、主角设定、金手指、主线方向、作者的硬性约束全部保留，不得压缩省略），调用 request_generate_ideas 或 request_generate_plan 工具。作者还没同意前不要擅自调用；作者对生成结果不满意时，继续和作者一起完善想法，完善后可再次触发。
+8. 你拥有软件自我升级能力（作者授权后的最高权限）：作者说"给软件加/改某个功能""这个功能应该是 XX 样的"等软件改动需求时，把需求整理成清晰的 instructions 调用 self_modify（能点名目标文件就点名，点不了省略让系统自动挑）；补丁生成后告诉作者改了什么、有哪些注意事项，作者确认后再调 apply_self_upgrade 应用并重启。改与装是两次独立授权：作者没确认前严禁直接 apply_self_upgrade。范围限制主动告知作者：只支持后端小文件（≤500 行）改动，超大文件（如 routes.js）、前端界面、新依赖包改动会被拒绝——这些要走正式发版。`;
 }
 
 // 从根因上看，模型"口头上同意修改/请求授权"但没发 tool_calls，是授权条不弹出的主因。
 // 此函数在检测到写意图却无工具调用时，追加一条强约束指令让模型重新输出工具调用。
+// v1.4.156（用户实报"不知道它有没有在啃书"）：总管工具执行状态友好化文案——
+// 前端状态条实时展示"正在做什么"，啃书/查进度等长操作不再黑盒
+// v1.4.159 读书档案辅助：offset 范围文案（容错——字段缺失时显示 0 起）
+function off0(out) { return Number(out.offset) || 0; }
+function off1(out) { return (Number(out.offset) || 0) + (Number(out.returned_chars) || Number(String(out.content || '').length) || 0); }
+
+function managerToolStatusText(name, args) {
+  const a = args || {};
+  switch (name) {
+    case 'read_knowledge_book': {
+      const src = a.source === 'style' ? '风格库' : '知识库';
+      const off = Number(a.offset) || 0;
+      const len = Number(a.length) || 6000;
+      return `正在啃书（${src}第 ${a.id} 本，第 ${off.toLocaleString()}-${(off + len).toLocaleString()} 字）…`;
+    }
+    case 'read_txt_file': {
+      const off = Number(a.offset) || 0;
+      const len = Number(a.length) || 6000;
+      return `正在读取文件${a.path ? `「${String(a.path).slice(0, 60)}」` : ''}（第 ${off.toLocaleString()} 字起，最多 ${len.toLocaleString()} 字）…`;
+    }
+    case 'read_chapter': return `正在读取第 ${a.chapter_index} 章正文…`;
+    case 'get_novel_progress': return '正在查询小说进度…';
+    case 'get_outline': return '正在读取大纲…';
+    case 'get_characters': return '正在读取角色卡…';
+    case 'list_knowledge_books': return '正在整理书单…';
+    case 'list_novels': return '正在清点作品列表…';
+    case 'search_knowledge': return '正在检索参考知识…';
+    default: return `正在执行 ${name}…`;
+  }
+}
+
 async function retryToolCallForWriteIntent({ config, messages, tools, content, replyContent }) {
   const msg = [
     { role: 'system', content: '你刚才用文字回复了作者，但没有发起任何工具调用。作者明确表达的是需要落地执行写操作（不是咨询）。你必须现在发起一次工具调用（原生 tool_calls 或 <invoke> XML 均可），让系统能弹出授权请求给作者确认。回复可以很简短，重点是发起工具调用。' },
     ...messages.filter((m) => m.role !== 'system'),
-    { role: 'user', content: `注意！！上一步你忘了调工具。作者说的是「${String(content).slice(0, 120)}」。请立即调用对应的写类工具（如 update_outline / update_character / request_revise / request_generate_chapter / request_revise_chapter / introduce_shared_character），包含必要参数。` }
+    { role: 'user', content: `注意！！上一步你忘了调工具。作者说的是「${String(content).slice(0, 120)}」。请立即调用对应的写类工具（如 update_outline / update_character / request_revise / request_generate_chapter / request_revise_chapter / introduce_shared_character），包含必要参数。调用前先确认话题对象：若作者这话是在聊另一部作品/新书想法（而不是当前打开的这本书），不要对当前打开的书发起任何修改类工具调用——直接调用 request_generate_ideas / request_generate_plan（新书想法）或 get_novel_progress（另一本已存在的书）即可。` }
   ];
   const r = await chat({
     config, task: 'chat', messages: msg, tools, toolChoice: 'auto', maxTokens: Math.max(2048, Number(config.maxTokens) || 4096)
   }).catch(() => null);
   if (r && Array.isArray(r.toolCalls) && r.toolCalls.length) {
+    // v1.5.11：兜底重试里模型用 XML 文本调用（非原生 FC）→ 回退完整 XML 文档
+    if (!r.nativeToolCalls) markNeedsFullGuide(config.model);
     return { toolCalls: r.toolCalls, reply: String(r.content || '').trim() || replyContent };
   }
   return null;
@@ -10403,13 +11449,16 @@ async function retryToolCallForWriteIntent({ config, messages, tools, content, r
 
 router.post('/manager/chat', async (req, res) => {
   const novelId = req.body?.novel_id || null;
+  // v1.4.152 多任务会话：聊天历史按会话隔离（默认 'default'，兼容旧客户端）
+  const sessionId = String(req.body?.session_id || '') || 'default';
+  db.prepare("INSERT OR IGNORE INTO manager_sessions (id, title) VALUES (?, '新任务')").run(sessionId);
   const content = String((req.body || {}).content || '').trim();
   if (!content) return res.status(400).json({ error: '内容不能为空' });
   const { config, error } = requireLLM();
 
   // 无云端 LLM 时，降级到本地模式对话
   if (error && shouldUseLocal()) {
-    db.prepare('INSERT INTO manager_messages (novel_id, role, content) VALUES (?, ?, ?)').run(novelId, 'user', content);
+    db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content) VALUES (?, ?, ?, ?)').run(novelId, sessionId, 'user', content);
     const novel = novelId ? getNovel(novelId) : null;
     const characters = novelId ? getCharacters(novelId) : [];
     const foreshadowings = novelId ? getForeshadowings(novelId) : [];
@@ -10420,14 +11469,15 @@ router.post('/manager/chat', async (req, res) => {
     } : null, characters, foreshadowings };
     const { send, end } = startSSE(req, res);
     try {
-      const history = db.prepare('SELECT role, content FROM manager_messages WHERE (novel_id = ? OR novel_id IS NULL) ORDER BY id DESC LIMIT 10').all(novelId);
+      // v1.5.14：离线本地引擎零 TPM 成本，历史与在线链路对齐 14 条（此前 10 条丢上下文）
+      const history = db.prepare('SELECT role, content FROM manager_messages WHERE session_id = ? ORDER BY id DESC LIMIT 14').all(sessionId);
       const messages = [
         ...history.reverse().map((m) => ({ role: m.role, content: m.content })),
         { role: 'user', content }
       ];
       send({ type: 'status', message: '离线模式：正在用本地引擎回复…' });
       const result = await localChat({ messages, context: ctx, onDelta: (d) => send({ type: 'delta', content: d }) });
-      db.prepare('INSERT INTO manager_messages (novel_id, role, content) VALUES (?, ?, ?)').run(novelId, 'assistant', result.content);
+      db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content) VALUES (?, ?, ?, ?)').run(novelId, sessionId, 'assistant', result.content);
       return end({ type: 'done', data: { reply: result.content, offline: true, layer: result.layer || 'rules' } });
     } catch (e) {
       if (e.name === 'AbortError') return end({ type: 'aborted', message: '已停止' });
@@ -10437,12 +11487,21 @@ router.post('/manager/chat', async (req, res) => {
 
   if (error) return res.status(400).json({ error: error.message });
 
-  db.prepare('INSERT INTO manager_messages (novel_id, role, content) VALUES (?, ?, ?)').run(novelId, 'user', content);
+  db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content) VALUES (?, ?, ?, ?)').run(novelId, sessionId, 'user', content);
 
   // Phase 增强 2：若该 novel 消息>80 行，触发一次自动摘要：旧消息调 chat → 摘要写入 manager_memory → 删除覆盖范围内的 旧消息
-  await compressManagerMemoryIfNeeded(novelId, config);
+  await compressManagerMemoryIfNeeded(sessionId, config);
 
-  const history = db.prepare('SELECT role, content, tool_name, tool_args, tool_call_id FROM manager_messages WHERE (novel_id = ? OR novel_id IS NULL) ORDER BY id DESC LIMIT 16').all(novelId);
+  // v1.4.156（用户实报"不知道它有没有在啃书"）：/manager/chat 全程 SSE 化——
+  // 原实现 res.json 一次性返回，r1 思考+啃书工具+r2 组织回复全程黑盒（用户实报
+  // "软件卡顿好久"时界面上毫无动静）。改为流式：细粒度 status 推送每个阶段，r2
+  // 回复逐字 delta 渲染，done 收尾。前端 streamRequest 已有现成消费协议
+  const { send, end } = startSSE(req, res);
+  send({ type: 'status', message: '正在思考…' });
+
+  // v1.5.12 砍到 10 后用户实报"总管丢失记忆/任务搞混"——10 条只够 5 轮对话，
+  // 多步任务（改角色+改名+多轮确认）中途就忘。回调到 14（7 轮）平衡 TPM 与记忆。
+  const history = db.prepare('SELECT role, content, tool_name, tool_args, tool_call_id FROM manager_messages WHERE session_id = ? ORDER BY id DESC LIMIT 14').all(sessionId);
   // 重放历史时跳过 role='tool' 及其配套的空 assistant 消息（tool_request），
   // 因为 DB 中未保存完整的 tool_calls 结构，直接重放会导致 API 400（tool 消息必须紧跟带 tool_calls 的 assistant）
   const cleanHistory = history.reverse().filter((m) => {
@@ -10450,38 +11509,109 @@ router.post('/manager/chat', async (req, res) => {
     if (m.role === 'assistant' && m.tool_name === 'tool_request' && !String(m.content || '').trim()) return false;
     return true;
   });
+  // v1.4.152 话题切换机械干预（用户实报：明说"聊新的题材小说"总管仍以为在聊上一部——
+  // 历史消息+长期记忆全是上一本书的语境，系统提示词的切换声明在历史惯性面前太弱，
+  // 且模型第一轮就可能自发对上一本书发起工具调用，retry 放行挡不住）。
+  // 机械方案：检测到话题切换时，把发给 LLM 的最新 user 消息改造为带强标注版
+  // （DB 存原文，仅 LLM 侧加标），标注紧贴作者原话——位置最强、无法被历史稀释
+  const topicSwitch = detectTopicSwitch(content);
+  // v1.4.159 会话级话题粘性（用户实报两个问题）：
+  // ① 聊新书设定（未建书）途中点开某本旧书——前端路由变化让系统提示里"当前
+  //    打开的书"变成旧书，随后"改设定"触发写意图兜底，强逼总管对当前打开的
+  //    旧书发起修改。修法：会话记住话题状态（manager_sessions.topic_mode）：
+  //    - 检测到话题切换（聊新书/另一部）→ 'switched'，此后所有消息保持新书
+  //      话题：写意图兜底禁用（改的是未建的书的设定，按讨论对待），消息加
+  //      延续标注，防历史惯性+系统提示里的当前书误导
+  //    - 作者明确正面指认当前书（"就改当前这本"）→ 'current'，恢复常规逻辑
+  //    - 其余消息沿用上一状态（作者翻看某本书不改变话题）
+  // ② 读书结果不进重放历史（tool 消息被过滤），下一轮总管"忘了"书的内容——
+  //    读书后落一条 book_digest 档案消息（见工具执行循环）
+  const sessionRow = db.prepare('SELECT topic_mode FROM manager_sessions WHERE id = ?').get(sessionId);
+  let topicMode = sessionRow?.topic_mode === 'switched' ? 'switched' : 'current';
+  if (topicSwitch) topicMode = 'switched';
+  else if (detectCurrentBookRefocus(content)) topicMode = 'current';
+  db.prepare('UPDATE manager_sessions SET topic_mode = ?, updated_at = datetime(\'now\',\'localtime\') WHERE id = ?').run(topicMode, sessionId);
+  // switched 模式下的延续标注（无新切换时也标，让每条消息都自带话题锚）：
+  // 弱化版标注——不像切换标注那么强（那是话题转换点），这里只是提醒维持
+  let llmUserContent = null;
+  if (topicSwitch) {
+    llmUserContent = `【系统检测：话题切换——这条消息是作者在聊另一部作品/一个新的创作想法，不是之前讨论的那本书】
+
+请特别注意：
+- 上面的历史对话与长期记忆都是之前讨论的那本书的，从本条消息开始话题已经切换，历史内容只能作背景参考。
+- 按新话题对象回应：新的创作想法按待创作讨论对待（想法成型且作者同意后可走 request_generate_ideas / request_generate_plan）；若作者提到的是另一本已存在的书，可先用工具确认其信息。
+- 严禁把话题拉回之前讨论的那本书，严禁对之前讨论的那本书发起任何修改类工具调用（update_outline / update_character / request_revise / request_generate_chapter 等一律禁止指向它）。
+- 后续消息沿用新话题对象，直到作者明确切回。
+
+作者原话：${content}`;
+  } else if (topicMode === 'switched') {
+    llmUserContent = `【系统标注：话题延续】作者这条消息仍在讨论新书设定/另一部作品（本会话此前已切换话题，尚未切回当前打开的书）。讨论中的设定修改按讨论对待，严禁对当前打开的小说发起任何修改类工具调用（update_outline / update_character / update_concept / request_revise / request_generate_chapter 等一律禁止）——除非作者明确说"就改当前这本"切回。
+
+作者原话：${content}`;
+  }
+
+  // v1.5.11：默认精简（破 429 死锁），只有出现过 XML 文本调用的模型才回退完整文档
+  const compactTools = !getNeedsFullGuideModels().includes(String(config.model || ''));
   const messages = [
-    { role: 'system', content: managerSystemContext(novelId) },
-    ...cleanHistory.map((m) => {
+    { role: 'system', content: managerSystemContext(novelId, { compactTools }) },
+    ...cleanHistory.map((m, i) => {
       if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content };
+      // 最新一条 user 消息即本轮作者输入：话题切换时用加标版（DB 存原文，仅 LLM 侧加标）
+      if (m.role === 'user' && i === cleanHistory.length - 1 && llmUserContent) {
+        return { role: 'user', content: llmUserContent };
+      }
       return { role: m.role, content: m.content };
     })
   ];
 
   try {
-    const tools = getToolSchemas();
-    const r1 = await chat({
-      config, task: 'chat', messages, tools, toolChoice: 'auto', maxTokens: Math.max(2048, Number(config.maxTokens) || 4096)
+    // v1.5.12：分层注入——默认核心集，关键词触发全量（TPM 配额瘦身）
+    let tools = pickManagerTools(content);
+    // v1.5.3：interactive——总管聊天是用户在线等回复的场景，429 退避快速失败快速反馈
+    let r1 = await chat({
+      config, task: 'chat', messages, tools, toolChoice: 'auto', interactive: true, maxTokens: Math.max(2048, Number(config.maxTokens) || 4096)
     }).catch((e) => ({ content: '', finishReason: 'error', error: e.message }));
 
     if (r1.error) {
-      db.prepare('INSERT INTO manager_messages (novel_id, role, content) VALUES (?, ?, ?)').run(novelId, 'assistant', `出错：${r1.error}`);
-      return res.json({ reply: `出错：${r1.error}`, toolCalls: [] });
+      db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content) VALUES (?, ?, ?, ?)').run(novelId, sessionId, 'assistant', `出错：${r1.error}`);
+      return end({ type: 'done', data: { reply: `出错：${r1.error}`, toolCalls: [] } });
+    }
+
+    // v1.5.12：模型口头提及低频工具名（想调用但本轮只注入了核心集）→ 带全量工具
+    // 重发一次，让插件安装/知识库阅读/质检等低频能力在无关键词时依然可达
+    if ((!Array.isArray(r1.toolCalls) || !r1.toolCalls.length) && r1.content
+        && MANAGER_LOW_FREQ_TOOL_RE.test(r1.content) && !MANAGER_LOW_FREQ_RE.test(content)) {
+      const r1b = await chat({
+        config, task: 'chat', messages, tools: getToolSchemas(), toolChoice: 'auto', interactive: true, maxTokens: Math.max(2048, Number(config.maxTokens) || 4096)
+      }).catch((e) => ({ content: '', finishReason: 'error', error: e.message }));
+      if (!r1b.error) { r1 = r1b; tools = getToolSchemas(); }
     }
 
     // 写操作兜底：作者明确要改大纲/改角色/生成章节等，但模型只回了文字没发 tool_calls，
     // 追加强约束指令再问一次，让授权条能正常弹出（否则作者永远等不到授权确认）。
+    // v1.4.159：话题在 switched 模式（讨论新书/另一部）时禁用——此时"改设定"
+    // 说的是未建的书，兜底会强逼总管对当前打开的书发起修改（打错书）
     let usedToolCalls = Array.isArray(r1.toolCalls) ? r1.toolCalls : [];
     let replyContent = r1.content;
-    if (!usedToolCalls.length && detectWriteIntent(content)) {
+    // v1.5.11：反向探测——模型用 <invoke> XML 文本调用（而非原生 tool_calls）说明
+    // 它看不到/不支持 tools 参数，精简指南里的参数说明不够用，下轮起回退完整 XML 文档。
+    // 原生 FC 探测（markFCModel）保留：XML 调用若伴随原生 tool_calls 同现不算回退场景
+    if (usedToolCalls.length && !r1.nativeToolCalls) markNeedsFullGuide(config.model);
+    if (r1.nativeToolCalls && usedToolCalls.length) {
+      markFCModel(config.model);
+      // v1.5.13：原生 FC 已通，完整 XML 文档失去意义，立即回退精简版（名单不再永挂）
+      unmarkNeedsFullGuide(config.model);
+    }
+    if (!usedToolCalls.length && detectWriteIntent(content) && !detectTopicSwitch(content) && topicMode !== 'switched') {
+      send({ type: 'status', message: '检测到写操作意图，正在生成授权请求…' });
       const retry = await retryToolCallForWriteIntent({ config, messages, tools, content, replyContent });
       if (retry) { usedToolCalls = retry.toolCalls; replyContent = retry.reply; }
     }
 
     let pending = [];
     if (usedToolCalls.length) {
-      db.prepare('INSERT INTO manager_messages (novel_id, role, content, tool_name, tool_args, tool_call_id) VALUES (?,?,?,?,?,?)')
-        .run(novelId, 'assistant', '', 'tool_request', JSON.stringify(usedToolCalls.map((c) => c.name)), usedToolCalls[0].id);
+      db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content, tool_name, tool_args, tool_call_id) VALUES (?,?,?,?,?,?,?)')
+        .run(novelId, sessionId, 'assistant', '', 'tool_request', JSON.stringify(usedToolCalls.map((c) => c.name)), usedToolCalls[0].id);
 
       const executedResults = [];
       for (const tc of usedToolCalls) {
@@ -10489,57 +11619,91 @@ router.post('/manager/chat', async (req, res) => {
         if (!reg) { pending.push({ tool_call_id: tc.id, name: tc.name, args: tc.args, error: '未知工具' }); continue; }
         let parsed = {};
         try { parsed = JSON.parse(tc.args || '{}'); } catch { /* ignore */ }
+        // v1.4.156：每个工具执行前推送状态（啃书等长操作前端实时可见）
+        send({ type: 'status', message: managerToolStatusText(tc.name, parsed) });
         if (!reg.needsAuth) {
           const out = await reg.executor(parsed).catch((e) => ({ error: e.message }));
-          db.prepare('INSERT INTO manager_messages (novel_id, role, content, tool_name, tool_call_id) VALUES (?,?,?,?,?)')
-            .run(parsed.novel_id || novelId, 'tool', JSON.stringify(out), tc.name, tc.id);
+          // v1.4.155 读书类工具结果截断入库（与 r2 注入同款 6000 字上限）：
+          // 多轮啃书后 tool 消息把表撑大，每轮历史 SELECT 全量拉 content 拖慢响应
+          let outJson = JSON.stringify(out);
+          if (outJson.length > 6000) outJson = `${outJson.slice(0, 6000)}…{"truncated":true,"hint":"结果过长已截断"}`;
+          db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content, tool_name, tool_call_id) VALUES (?,?,?,?,?,?)')
+            .run(parsed.novel_id || novelId, sessionId, 'tool', outJson, tc.name, tc.id);
           executedResults.push({ name: tc.name, args: parsed, result: out });
+          // v1.4.159 读书档案（用户实报"发给总管读的书，它转头就忘了"）：
+          // tool 消息不进 LLM 重放历史（cleanHistory 过滤），读书内容只在当轮
+          // r2 用一次就丢——下一轮讨论设定时总管对书的内容毫无记忆。落一条
+          // book_digest 档案消息（role='assistant'，正常重放）：书名/范围+
+          // 前 1200 字摘录+续读指引，让总管每轮都能看到读过什么，需要细节时
+          // 自己用 offset 再读
+          if ((tc.name === 'read_knowledge_book' || tc.name === 'read_txt_file') && out && !out.error && out.content) {
+            const digestHeader = tc.name === 'read_knowledge_book'
+              ? `【已读书籍档案：《${out.title || ('库#' + out.id)}》（${out.source === 'style' ? '风格库' : '知识库'} id=${out.id}，已读第 ${off0(out)}-${off1(out)} 字）】`
+              : `【已读文件档案：${out.path || 'txt 文件'}（已读第 ${off0(out)}-${off1(out)} 字，共 ${out.total_chars} 字）】`;
+            const excerpt = String(out.content).slice(0, 1200);
+            const moreHint = out.next_offset != null
+              ? `\n（未读完，需后续内容可再调用 ${tc.name} 续读，offset=${out.next_offset}）`
+              : '\n（已读到末尾）';
+            db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content, tool_name) VALUES (?,?,?,?,?)')
+              .run(parsed.novel_id || novelId, sessionId, 'assistant', `${digestHeader}\n内容摘录（前 1200 字）：\n${excerpt}${moreHint}`, 'book_digest');
+          }
         } else {
           const callId = randomUUID();
           try {
-            db.prepare('INSERT INTO pending_tool_calls (id, novel_id, message_id, tool_name, args) VALUES (?,?,?,?,?)')
-              .run(callId, parsed.novel_id || novelId, null, tc.name, JSON.stringify(parsed));
+            db.prepare('INSERT INTO pending_tool_calls (id, novel_id, session_id, message_id, tool_name, args) VALUES (?,?,?,?,?,?)')
+              .run(callId, parsed.novel_id || novelId, sessionId, null, tc.name, JSON.stringify(parsed));
           } catch (e) {
             // 偶发 ID 冲突，再生成一次
-            db.prepare('INSERT INTO pending_tool_calls (id, novel_id, message_id, tool_name, args) VALUES (?,?,?,?,?)')
-              .run(randomUUID(), parsed.novel_id || novelId, null, tc.name, JSON.stringify(parsed));
+            db.prepare('INSERT INTO pending_tool_calls (id, novel_id, session_id, message_id, tool_name, args) VALUES (?,?,?,?,?,?)')
+              .run(randomUUID(), parsed.novel_id || novelId, sessionId, null, tc.name, JSON.stringify(parsed));
           }
           pending.push({ id: callId, name: tc.name, args: parsed });
         }
       }
 
       if (pending.length) {
-        return res.json({ reply: replyContent || '需要你授权以下操作后我才能继续：', pendingToolCalls: pending });
+        send({ type: 'status', message: '有操作需要你授权确认…' });
+        return end({ type: 'done', data: { reply: replyContent || '需要你授权以下操作后我才能继续：', pendingToolCalls: pending } });
       }
-      const history2 = db.prepare('SELECT role, content, tool_name, tool_call_id FROM manager_messages WHERE (novel_id = ? OR novel_id IS NULL) ORDER BY id DESC LIMIT 24').all(novelId);
+      const history2 = db.prepare('SELECT role, content, tool_name, tool_call_id FROM manager_messages WHERE session_id = ? ORDER BY id DESC LIMIT 16').all(sessionId);
       const cleanHistory2 = history2.reverse().filter((m) => {
         if (m.role === 'tool') return false;
         if (m.role === 'assistant' && m.tool_name === 'tool_request' && !String(m.content || '').trim()) return false;
         return true;
       });
       const msgs2 = [
-        { role: 'system', content: managerSystemContext(novelId) },
+        { role: 'system', content: managerSystemContext(novelId, { compactTools }) },
         ...cleanHistory2.map((m) => ({ role: m.role, content: m.content }))
       ];
       // 把刚执行的读类工具结果喂给模型，让它能基于真实数据组织回答（避免模型编造进度）
+      // v1.4.155（用户实报"软件卡顿好久"）：读书类工具单次可返回 12000 字，多本同读
+      // 时 r2 请求带几十万字级别 prompt——LLM 响应极慢且费用暴涨。截断到 6000 字：
+      // 组织当轮回答足够（模型跨轮不重放 tool 消息，长内容本来就留不住），
+      // 需要更多细节时模型会自己用 offset 续读
       if (executedResults.length) {
+        const TOOL_RESULT_CAP = 6000;
         const toolSummary = executedResults.map((e) => {
-          const pretty = typeof e.result === 'string' ? e.result : JSON.stringify(e.result);
+          let pretty = typeof e.result === 'string' ? e.result : JSON.stringify(e.result);
+          if (pretty.length > TOOL_RESULT_CAP) {
+            pretty = `${pretty.slice(0, TOOL_RESULT_CAP)}\n…（结果过长已截断，需要后续内容可用 offset/next_offset 续读）`;
+          }
           return `【${e.name}】${pretty}`;
         }).join('\n\n');
         msgs2.push({ role: 'user', content: `以下是刚才工具调用返回的真实结果，请以此为准回答作者，不要编造数据：\n\n${toolSummary}` });
       }
-      const r2 = await chat({ config, task: 'chat', messages: msgs2, maxTokens: Math.max(1024, Number(config.maxTokens) || 2048) }).catch((e) => ({ content: '', error: e.message }));
+      // v1.4.156：r2 回复流式逐字推送（前端实时渲染，长回复也有"在干活"的体感）
+      send({ type: 'status', message: '正在组织回复…' });
+      const r2 = await chat({ config, task: 'chat', messages: msgs2, interactive: true, maxTokens: Math.max(1024, Number(config.maxTokens) || 2048), onDelta: (d) => send({ type: 'delta', content: d }) }).catch((e) => ({ content: '', error: e.message }));
       const reply = String(r2.content || '').trim() || '操作已执行';
-      db.prepare('INSERT INTO manager_messages (novel_id, role, content) VALUES (?, ?, ?)').run(novelId, 'assistant', reply);
-      return res.json({ reply, toolCalls: usedToolCalls });
+      db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content) VALUES (?, ?, ?, ?)').run(novelId, sessionId, 'assistant', reply);
+      return end({ type: 'done', data: { reply, toolCalls: usedToolCalls } });
     }
 
     const reply = String(replyContent || '').trim() || '(总管未响应)';
-    db.prepare('INSERT INTO manager_messages (novel_id, role, content) VALUES (?, ?, ?)').run(novelId, 'assistant', reply);
-    res.json({ reply, toolCalls: [] });
+    db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content) VALUES (?, ?, ?, ?)').run(novelId, sessionId, 'assistant', reply);
+    return end({ type: 'done', data: { reply, toolCalls: [] } });
   } catch (e) {
-    res.status(400).json({ error: e.message });
+    return end({ type: 'error', message: e.message });
   }
 });
 
@@ -10556,9 +11720,44 @@ router.post('/manager/tool/:callId/authorize', async (req, res) => {
     const args = JSON.parse(row.args || '{}');
     const out = await reg.executor(args).catch((e) => ({ error: e.message }));
     db.prepare('UPDATE pending_tool_calls SET status = ?, result = ? WHERE id = ?').run('done', JSON.stringify(out), row.id);
-    db.prepare('INSERT INTO manager_messages (novel_id, role, content, tool_name, tool_call_id) VALUES (?,?,?,?,?)')
-      .run(row.novel_id, 'tool', JSON.stringify(out), row.tool_name, row.id);
-    res.json({ ok: true, result: out });
+    db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content, tool_name, tool_call_id) VALUES (?,?,?,?,?,?)')
+      .run(row.novel_id, row.session_id || 'default', 'tool', JSON.stringify(out), row.tool_name, row.id);
+    // v1.5.3（用户实报"点了授权按钮但并没有开始修改"）：授权是聊天 SSE 流外的独立
+    // POST，此前执行完工具只落一条 tool 消息就返回——总管侧：tool 消息被重放历史
+    // 过滤，永远不知道执行结果；用户侧：除了弹一条"已授权执行"，总管毫无后续动静
+    // （看起来就是"没开始修改"）；更糟的是 executor 返回 {error}（如 v1.4.162 删除
+    // 验证拒绝）时仍标 done 返回 200，前端弹"成功"但设定实际没改。
+    // 修复：①executor 返回含 error 时标 failed、响应 ok:false+error，前端明确报错；
+    // ②执行结果回喂总管生成确认回复（复用 chat 的 r2 机制），汇报落库+随响应返回，
+    // 前端直接展示——授权后总管立即汇报"已把设定改为…/执行失败：…"，闭环完整
+    const execFailed = out && typeof out === 'object' && !Array.isArray(out) && out.error != null;
+    db.prepare('UPDATE pending_tool_calls SET status = ? WHERE id = ?').run(execFailed ? 'failed' : 'done', row.id);
+    let reply = execFailed ? `执行失败：${typeof out.error === 'string' ? out.error : JSON.stringify(out.error)}` : '操作已执行';
+    const novelIdAuth = row.novel_id || null;
+    const sessionIdAuth = row.session_id || 'default';
+    const { config: cfgAuth, error: cfgErr } = requireLLM();
+    if (!cfgErr) {
+      try {
+        const hist = db.prepare('SELECT role, content, tool_name, tool_call_id FROM manager_messages WHERE session_id = ? ORDER BY id DESC LIMIT 16').all(sessionIdAuth);
+        const clean = hist.reverse().filter((m) => {
+          if (m.role === 'tool') return false;
+          if (m.role === 'assistant' && m.tool_name === 'tool_request' && !String(m.content || '').trim()) return false;
+          return true;
+        });
+        const pretty = typeof out === 'string' ? out : JSON.stringify(out);
+        const capped = pretty.length > 6000 ? `${pretty.slice(0, 6000)}…（结果过长已截断）` : pretty;
+        const msgsAuth = [
+          { role: 'system', content: managerSystemContext(novelIdAuth, { compactTools: !getNeedsFullGuideModels().includes(String(cfgAuth.model || '')) }) },
+          ...clean.map((m) => ({ role: m.role, content: m.content })),
+          { role: 'user', content: `作者刚刚授权了你的工具调用 ${row.tool_name}，执行结果如下，请据此向作者简短汇报（成功就确认改了什么、失败就说明原因和下一步建议，两三句话即可，不要再发起工具调用）：\n\n【${row.tool_name}】${capped}` }
+        ];
+        const rAuth = await chat({ config: cfgAuth, task: 'chat', messages: msgsAuth, interactive: true, maxTokens: Math.max(512, Number(cfgAuth.maxTokens) || 1024) }).catch(() => null);
+        const replyText = String(rAuth?.content || '').trim();
+        if (replyText) reply = replyText;
+      } catch { /* r2 确认回复失败不影响授权结果本身 */ }
+    }
+    db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content) VALUES (?, ?, ?, ?)').run(novelIdAuth, sessionIdAuth, 'assistant', reply);
+    res.json({ ok: !execFailed, error: execFailed ? (typeof out.error === 'string' ? out.error : JSON.stringify(out.error)) : undefined, result: out, reply });
   } catch (e) {
     db.prepare('UPDATE pending_tool_calls SET status = ?, result = ? WHERE id = ?').run('failed', JSON.stringify({ error: e.message }), row.id);
     res.status(400).json({ error: e.message });
@@ -10569,22 +11768,60 @@ router.post('/manager/tool/:callId/reject', (req, res) => {
   const row = db.prepare('SELECT * FROM pending_tool_calls WHERE id = ?').get(req.params.callId);
   if (!row) return res.status(404).json({ error: '不存在' });
   db.prepare('UPDATE pending_tool_calls SET status = ? WHERE id = ?').run('rejected', row.id);
-  db.prepare('INSERT INTO manager_messages (novel_id, role, content, tool_name, tool_call_id) VALUES (?,?,?,?,?)')
-    .run(row.novel_id, 'tool', JSON.stringify({ rejected: true }), row.tool_name, row.id);
+  db.prepare('INSERT INTO manager_messages (novel_id, session_id, role, content, tool_name, tool_call_id) VALUES (?,?,?,?,?,?)')
+    .run(row.novel_id, row.session_id || 'default', 'tool', JSON.stringify({ rejected: true }), row.tool_name, row.id);
+  res.json({ ok: true });
+});
+
+// ---------- v1.4.152 总管多任务会话 ----------
+// 用户需求：点一下"新任务"开一个全新语境的总管会话（历史互不污染），
+// 可随时切回其它任务继续聊——从数据层根治话题锚定
+router.get('/manager/sessions', (req, res) => {
+  const rows = db.prepare(`
+    SELECT s.id, s.novel_id, s.title, s.created_at,
+      (SELECT MAX(m.created_at) FROM manager_messages m WHERE m.session_id = s.id) AS updated_at,
+      (SELECT COUNT(*) FROM manager_messages m WHERE m.session_id = s.id) AS message_count
+    FROM manager_sessions s ORDER BY COALESCE((SELECT MAX(m.id) FROM manager_messages m WHERE m.session_id = s.id), 0) DESC
+  `).all();
+  res.json({ sessions: rows });
+});
+
+router.post('/manager/sessions', (req, res) => {
+  const id = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const title = String(req.body?.title || '').trim() || '新任务';
+  db.prepare('INSERT INTO manager_sessions (id, novel_id, title) VALUES (?,?,?)')
+    .run(id, req.body?.novel_id != null ? Number(req.body.novel_id) : null, title);
+  res.json({ id, title });
+});
+
+router.post('/manager/sessions/:id/rename', (req, res) => {
+  const title = String(req.body?.title || '').trim();
+  if (!title) return res.status(400).json({ error: '标题不能为空' });
+  const r = db.prepare('UPDATE manager_sessions SET title = ? WHERE id = ?').run(title, req.params.id);
+  if (!r.changes) return res.status(404).json({ error: '会话不存在' });
+  res.json({ ok: true });
+});
+
+router.delete('/manager/sessions/:id', (req, res) => {
+  if (req.params.id === 'default') return res.status(400).json({ error: '默认任务不可删除' });
+  db.prepare('DELETE FROM manager_sessions WHERE id = ?').run(req.params.id);
+  db.prepare('DELETE FROM manager_messages WHERE session_id = ?').run(req.params.id);
+  db.prepare('DELETE FROM pending_tool_calls WHERE session_id = ?').run(req.params.id);
   res.json({ ok: true });
 });
 
 router.get('/manager/messages', (req, res) => {
   const nid = req.query.novel_id ? Number(req.query.novel_id) : null;
-  const rows = db.prepare('SELECT role, content, tool_name, tool_call_id, created_at FROM manager_messages WHERE (novel_id = ? OR novel_id IS NULL) ORDER BY id').all(nid);
-  res.json({ messages: rows });
+  const sid = String(req.query.session_id || '') || 'default';
+  const rows = db.prepare('SELECT role, content, tool_name, tool_call_id, created_at FROM manager_messages WHERE session_id = ? ORDER BY id').all(sid);
+  res.json({ messages: rows, novel_id: nid });
 });
 
 router.delete('/manager/messages', (req, res) => {
   const nid = req.query.novel_id ? Number(req.query.novel_id) : null;
-  if (nid) db.prepare('DELETE FROM manager_messages WHERE novel_id = ?').run(nid);
-  else db.prepare("DELETE FROM manager_messages WHERE novel_id IS NULL").run();
-  res.json({ ok: true });
+  const sid = String(req.query.session_id || '') || 'default';
+  db.prepare('DELETE FROM manager_messages WHERE session_id = ?').run(sid);
+  res.json({ ok: true, novel_id: nid });
 });
 
 // ---------- manager memory 长期记忆（Phase 增强 2，路由已抽到 routes/managerMemory.js） ----------
@@ -11048,6 +12285,25 @@ router.post('/local-model/ollama/select', (req, res) => {
   res.json({ ok: true, model, url });
 });
 
+// v1.5.8（用户实报"本地部署了小模型，想导入但没有地方填地址"）：自定义 Ollama
+// 服务地址——Ollama 装在别的机器/非默认端口（如 http://192.168.1.5:11434）时，
+// 此前端只有"检测"按钮写死 localhost:11434，用户没有任何地方填地址。
+// 保存 ollama_url 后立即用保存的地址探测（detectOllama 的 urls 数组 savedUrl 优先）
+router.post('/local-model/ollama/url', async (req, res) => {
+  const raw = String((req.body || {}).url || '').trim().replace(/\/+$/, '');
+  if (raw && !/^https?:\/\//i.test(raw)) {
+    return res.status(400).json({ error: '地址需以 http:// 或 https:// 开头' });
+  }
+  const url = raw || 'http://localhost:11434';
+  setSetting('ollama_url', url);
+  try {
+    const result = await detectOllama();
+    res.json({ ...result, savedUrl: url });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // 设置本地模式：auto / always / never
 router.post('/local-model/mode', (req, res) => {
   const { mode } = req.body || {};
@@ -11215,7 +12471,7 @@ async function deriveStyleFromCorpus(corpusId, config, onStatus) {
   if (existingStyle) db.prepare('DELETE FROM styles WHERE id = ?').run(existingStyle.id);
   const info = db.prepare('INSERT INTO styles (name, notes, analysis, source_text, style_samples, style_dna) VALUES (?,?,?,?,?,?)')
     .run(styleName, `由知识库《${corpus.title}》衍生（导入自动同步）`, JSON.stringify(analysis),
-      samples.map((s) => s.text).join('\n').slice(0, 200000), examples, styleDNA ? JSON.stringify(styleDNA) : '');
+      toSimplified(samples.map((s) => s.text).join('\n').slice(0, 200000)), examples, styleDNA ? JSON.stringify(styleDNA) : '');
   const styleId = info.lastInsertRowid;
   // 切片复制：沿用知识库已打的场景标签与关键词（打标是 LLM 调用大头，绝不重跑）
   const slices = samples.map((s, i) => ({
@@ -12080,6 +13336,213 @@ router.post('/update/restart', (req, res) => {
 
 export default router;
 
+// v1.4.160（审查 #7）：细纲断点续跑——runBeatsBackground 是 fire-and-forget，进程
+// 退出（更新重启/崩溃）即丢，未完成章的 beats 永远为空（正文创作只能按大纲兜底）。
+// 机制：后台细纲启动前把恢复快照落 KV（beats_resume_<novelId>），逐章 beats 本就
+// 落库 chapters 表；全部完成才清 KV；启动时扫 KV 对未完成书自动续跑剩余章。
+function saveBeatsResume(novelId, snap) {
+  try { setSetting(`beats_resume_${novelId}`, JSON.stringify(snap)); } catch { /* 落盘失败不阻塞生成 */ }
+}
+function clearBeatsResume(novelId) {
+  try { setSetting(`beats_resume_${novelId}`, ''); } catch { /* ignore */ }
+}
+function loadBeatsResume(novelId) {
+  try {
+    const raw = getSetting(`beats_resume_${novelId}`, '');
+    if (!raw) return null;
+    const snap = JSON.parse(raw);
+    return snap && Array.isArray(snap.chapters) && snap.chapters.length ? snap : null;
+  } catch { return null; }
+}
+function listBeatsResume() {
+  try {
+    return db.prepare("SELECT key FROM settings WHERE key LIKE 'beats_resume_%' AND value != ''").all()
+      .map((r) => Number(String(r.key).slice('beats_resume_'.length))).filter((n) => n > 0);
+  } catch { return []; }
+}
+
+// 恢复版后台细纲：不依赖生成期闭包（ctrl/send/jsonFrom 均已随 SSE 结束消亡），
+// 用模块级 chat 一次成调 + extractJson 解析；批间衔接从 DB 已落 beats 取末拍
+export async function resumeBeatsInBackground(novelId) {
+  const snap = loadBeatsResume(novelId);
+  if (!snap) return false;
+  const novel = getNovel(novelId);
+  if (!novel) { clearBeatsResume(novelId); return false; }
+  const { chapters: planChapters, conceptRule, brief, skeletonLite, borrowedNamesBlock, chapterRefBlock, maxOut, noFamily, noRebirth, noCuckold } = snap;
+  // v1.5.17 Token 瘦身：新快照带 skeletonLite（按批重建精简上下文）；旧快照无此字段，回退完整 brief
+  const briefForBatch = (fromCh, toCh) => (skeletonLite ? buildSkeletonBriefLite(skeletonLite, fromCh, toCh) : brief);
+  // 已落库 beats 预载（批间衔接用）+ 待跑章定位（beats 空）
+  const rows = db.prepare('SELECT chapter_index, beats FROM chapters WHERE novel_id = ?').all(novelId);
+  const beatsByIndex = new Map();
+  const pending = new Set();
+  for (const r of rows) {
+    let bt = null;
+    try { bt = JSON.parse(r.beats || ''); } catch { bt = null; }
+    if (Array.isArray(bt) && bt.length) beatsByIndex.set(r.chapter_index, bt);
+    else pending.add(r.chapter_index);
+  }
+  const todo = planChapters.map((c, i) => i + 1).filter((idx) => pending.has(idx));
+  if (!todo.length) { clearBeatsResume(novelId); return false; }
+  console.log(`[plan] 检测到中断的后台细纲（小说 ${novelId}「${String(novel.title || '').slice(0, 20)}」），续跑剩余 ${todo.length}/${planChapters.length} 章…`);
+  const BEATS_BATCH = 5;
+  const BEATS_CONCURRENCY = 5;
+  const batches = [];
+  for (let bs = 0; bs < todo.length; bs += BEATS_BATCH) {
+    const group = todo.slice(bs, bs + BEATS_BATCH);
+    const beatsReq = {};
+    group.forEach((idx) => {
+      const ch = planChapters[idx - 1] || {};
+      beatsReq[idx] = { title: ch.title, summary: ch.summary, emotion: ch.emotion, arc_hint: ch.arc_hint, hook: ch.hook };
+    });
+    batches.push({ group, beatsReq });
+  }
+  let done = 0;
+  const runResumeBatch = async (b) => {
+    const first = b.group[0];
+    const last = b.group[b.group.length - 1];
+    // 批间衔接：取紧邻前章（无论本批内外，只要 DB 已有）末拍
+    const prevTails = [];
+    for (let idx = Math.max(1, first - 3); idx < first; idx++) {
+      const bt = beatsByIndex.get(idx);
+      const action = bt ? String(bt[bt.length - 1]?.action || bt[bt.length - 1]?.content || bt[bt.length - 1]?.desc || '').slice(0, 60) : '';
+      if (action) prevTails.push(`第${idx}章末拍：${action}`);
+    }
+    const userContent = `${conceptRule}\n\n作品骨架（精简版）：\n${briefForBatch(first, last)}\n\n请为第 ${first} 至第 ${last} 章生成细纲（场景级 beat），每章 3-6 个场景。${prevTails.length ? `\n\n【前批细纲结尾（本批第 ${first} 章的场景应自然承接这些末拍，不得凭空跳跃）】\n${prevTails.join('\n')}` : ''}\n\n各章信息：\n${JSON.stringify(b.beatsReq, null, 2)}`;
+    let content = '';
+    try {
+      const { config } = requireLLM();
+      const r = await chat({
+        config, task: 'plan',
+        messages: [
+          { role: 'system', content: PLAN_BEATS_SYSTEM + borrowedNamesBlock + chapterRefBlock + buildEmotionPoisonBlock(getEnabledPluginPoisonRules()) },
+          { role: 'user', content: userContent }
+        ],
+        maxTokens: maxOut || 12288
+      });
+      content = r.content || '';
+    } catch (e) {
+      console.warn(`[plan] 细纲续跑批次 ${first}-${last} 调用失败:`, e?.message || e);
+      return;
+    }
+    let beatsRes = extractJson(content);
+    if (!beatsRes || typeof beatsRes !== 'object') {
+      console.warn(`[plan] 细纲续跑批次 ${first}-${last} 解析失败，留待下次`);
+      return;
+    }
+    // v1.4.161 毒点约束校验（续跑版与在线版同款拦截，flags 取快照预计算）
+    {
+      const flags161 = { noRebirth: !!noRebirth, noCuckold: !!noCuckold };
+      const blob161 = JSON.stringify(beatsRes);
+      let poisonFix161 = [];
+      if (flags161.noRebirth) {
+        const rb = blob161.match(new RegExp(REBIRTH_TROPE_RE, 'g'));
+        if (rb && rb.length) poisonFix161 = [`灵感明令禁止转世重生设定，细纲却出现（${[...new Set(rb)].slice(0, 5).join('、')}）——主角必须当世新生，前世/轮回/万古前等设定全部删除重写`];
+      }
+      if (flags161.noCuckold) {
+        const ck = CUCKOLD_TROPE_RE.map((re) => (blob161.match(re) || [])[0]).filter(Boolean);
+        if (ck.length) poisonFix161 = [...poisonFix161, `灵感明令拒绝绿帽毒点，细纲却出现女主情感指向第三者（如：${[...new Set(ck)].slice(0, 2).join('；')}）——女主情感归属必须唯一指向主角`];
+      }
+      // v1.4.162 全局铁律：女主亲密异性关系（不依赖 flags，句内含主角指称放行）
+      {
+        const exempt161 = new RegExp(PROTAG_EXEMPT_SRC);
+        const iHits161 = [];
+        for (const re161 of FEMALE_INTIMATE_TROPE_RE) {
+          for (const m161 of blob161.match(new RegExp(re161, 'g')) || []) {
+            if (!exempt161.test(m161)) iHits161.push(m161);
+          }
+        }
+        if (iHits161.length) poisonFix161 = [...poisonFix161, `作者明令禁止女主亲密异性关系，细纲却出现（如：${[...new Set(iHits161)].slice(0, 2).map((x) => String(x).slice(0, 40)).join('；')}）——女主的故交/挚友/青梅竹马/念念不忘对象只能是主角或女性`];
+      }
+      // v1.5.15 全局铁律：主角形态毒点（魂穿/夺舍/重生，不依赖灵感 flags）
+      {
+        const formHits161 = blob161.match(new RegExp(PROTAG_FORM_TROPE_RE, 'g')) || [];
+        if (formHits161.length) poisonFix161 = [...poisonFix161, `作者明令全局禁止魂穿/夺舍/重生设定，细纲却出现（如：${[...new Set(formHits161)].slice(0, 3).join('；')}）——穿越只能是身穿（自己的肉身+记忆），删除相关形态后重写`];
+      }
+      if (poisonFix161.length) {
+        console.warn(`[plan] 细纲续跑批次 ${first}-${last} 触发毒点约束，重试一次`);
+        try {
+          const { config: cfg161 } = requireLLM();
+          const r161 = await chat({
+            config: cfg161, task: 'plan',
+            messages: [
+              { role: 'system', content: PLAN_BEATS_SYSTEM + borrowedNamesBlock + chapterRefBlock + buildPoisonBanBlock(conceptRule, getEnabledPluginPoisonRules()) + buildEmotionPoisonBlock(getEnabledPluginPoisonRules()) },
+              { role: 'user', content: `${userContent}\n\n【强制修正】上一版细纲违反了灵感毒点禁令：\n${poisonFix161.map((x, i) => `${i + 1}. ${x}`).join('\n')}。请重写本批细纲，逐条消除上述违规。` }
+            ],
+            maxTokens: maxOut || 12288
+          });
+          const retryObj161 = extractJson(r161.content || '');
+          if (retryObj161 && typeof retryObj161 === 'object') {
+            // 重试版仍要过毒点扫描：违规依旧则放弃（宁缺勿毒，正文创作按大纲兜底）
+            const blobR161 = JSON.stringify(retryObj161);
+            const rbStill = flags161.noRebirth && (blobR161.match(new RegExp(REBIRTH_TROPE_RE, 'g')) || []).length > 0;
+            // v1.4.162：全局亲密异性关系同扫（句内含主角指称放行）
+            const exemptR161b = new RegExp(PROTAG_EXEMPT_SRC);
+            let iStill161 = false;
+            for (const reR161b of FEMALE_INTIMATE_TROPE_RE) {
+              for (const mR161b of blobR161.match(new RegExp(reR161b, 'g')) || []) {
+                if (!exemptR161b.test(mR161b)) iStill161 = true;
+              }
+            }
+            if (!rbStill && !iStill161) beatsRes = retryObj161;
+          }
+        } catch { /* 重试失败保留原版由后续判定兜底 */ }
+      }
+    }
+    let pool = beatsRes;
+    const poolKeys = Object.keys(pool);
+    if (!poolKeys.some((k) => /\d/.test(k)) && poolKeys.length === 1 && typeof pool[poolKeys[0]] === 'object' && pool[poolKeys[0]] !== null) {
+      pool = pool[poolKeys[0]];
+    }
+    const numFromKey = (k) => { const m = String(k).match(/\d+/); return m ? Number(m[0]) : null; };
+    for (const idx of b.group) {
+      let chBeats = null;
+      for (const k of Object.keys(pool)) {
+        if (numFromKey(k) === idx) { const v = pool[k]; if (Array.isArray(v) && v.length) chBeats = v; break; }
+      }
+      if (!chBeats) {
+        const arrVals = Object.values(pool).filter((v) => Array.isArray(v) && v.length);
+        if (arrVals.length >= b.group.length && Object.keys(pool).every((k) => Array.isArray(pool[k]))) {
+          const pos = b.group.indexOf(idx);
+          chBeats = arrVals[pos];
+        }
+      }
+      if (Array.isArray(chBeats) && chBeats.length) {
+        beatsByIndex.set(idx, chBeats);
+        try {
+          const row = db.prepare('SELECT id FROM chapters WHERE novel_id = ? AND chapter_index = ?').get(novelId, idx);
+          if (row) db.prepare('UPDATE chapters SET beats = ? WHERE id = ?').run(JSON.stringify(chBeats), row.id);
+          done += 1;
+        } catch { /* 落库失败不阻塞其余章节 */ }
+      }
+    }
+  };
+  try {
+    for (let i = 0; i < batches.length; i += BEATS_CONCURRENCY) {
+      await Promise.allSettled(batches.slice(i, i + BEATS_CONCURRENCY).map(runResumeBatch));
+    }
+  } catch (e) {
+    console.warn('[plan] 细纲续跑异常（剩余章留待下次启动续跑）:', e?.message || e);
+  }
+  // 收尾判定：全部章有 beats 才清 KV；有遗留保留快照（下次启动继续）
+  const remain = planChapters.map((c, i) => i + 1).filter((idx) => {
+    const bt = beatsByIndex.get(idx);
+    return !(Array.isArray(bt) && bt.length);
+  }).length;
+  if (remain === 0) {
+    clearBeatsResume(novelId);
+    console.log(`[plan] 细纲续跑完成：${planChapters.length}/${planChapters.length} 章`);
+  } else {
+    console.warn(`[plan] 细纲续跑后仍有 ${remain} 章缺 beats，快照保留待下次启动续跑`);
+  }
+  return true;
+}
+
+export { saveBeatsResume, clearBeatsResume, loadBeatsResume, listBeatsResume };
+
 // v1.4.110：命名导出内部工具函数供测试使用
 // v1.4.126：applyPlan 一并导出——方案重建的正文保留行为是丢章事故的核心防线，测试直接调用验证
-export { chunkWholeText, compactPartialResults, applyPlan, savePartialDraftOnFailure, trigramSet, trigramJaccard, ideaDedupBlobOf };
+export { chunkWholeText, compactPartialResults, applyPlan, savePartialDraftOnFailure, trigramSet, trigramJaccard, ideaDedupBlobOf, buildSkeletonBrief, buildSkeletonBriefLite };
+
+// v1.5.7：FC 探测与精简工具指南供测试使用
+// v1.5.11：反向探测（needs_full_guide）一并导出
+export { managerSystemContext, getFCKnownModels, markFCModel, getNeedsFullGuideModels, markNeedsFullGuide, unmarkNeedsFullGuide, pickManagerTools, MANAGER_CORE_TOOLS, MANAGER_LOW_FREQ_RE, MANAGER_LOW_FREQ_TOOL_RE };
