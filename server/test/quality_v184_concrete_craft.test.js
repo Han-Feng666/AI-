@@ -1,4 +1,4 @@
-// v1.5.21（用户要求"提高文笔、继续去 AI 味和 AI 特征"）：现有规则多拦"AI 腔词句"，
+// v1.5.22（用户要求"提高文笔、继续去 AI 味和 AI 特征"）：现有规则多拦"AI 腔词句"，
 // 但 AI 最大破绽是"合理却空洞"——写什么都对，就是没有一个只有懂行/本地人/过来人
 // 才写得出的具体细节。本轮补"具体质感铁律"：
 // ①新增 CONCRETE_CRAFT_CORE（具体优先 + 行家视角 + 过日子细节 + 反中庸 + 反匀质 +
@@ -19,7 +19,7 @@ const { createRequire } = await import('node:module');
 const require2 = createRequire(import.meta.url);
 for (const p of ['package.json', '../web/package.json', '../desktop/package.json']) {
   const pkg = require2(path.join(ROOT, p));
-  assert.equal(pkg.version, '1.5.21', `${p} 版本须为 1.5.21`);
+  assert.equal(pkg.version, '1.5.22', `${p} 版本须为 1.5.22`);
 }
 
 const prompts = await import('../src/prompts.js');

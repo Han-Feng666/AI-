@@ -50,6 +50,6 @@ test('v155: 工具结果截断（r2 注入 + DB 入库同款 6000 字上限）',
 test('v155: 版本号 bump 到 1.5.0（补丁版本纪律）', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.21', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.22', `${p} 版本须为 1.5.0`);
   }
 });

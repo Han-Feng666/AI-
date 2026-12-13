@@ -2783,8 +2783,29 @@ export function buildPolishWithIssues(styles, baseline, samples, issues, blackli
   let sys = buildPolishSystem(styles, baseline, samples, presets, opts);
   const parts = [];
   if (Array.isArray(issues) && issues.length) {
-    const list = issues
-      .slice(0, 8)
+    // v1.5.21 全链路修正：structureFixes 会累积数十条表达层修复项，但提示词容量有限。
+    // 此前直接 slice(0,8) 会把排在后面的关键项（说教对话/环境复读/观察流水线等）
+    // 截掉，导致"检测到了却没用上"。此处先按文本去重，再把用户重点/高频 AI 特征
+    // 前置，最后才截断，确保关键修复一定进入模型视野。
+    const seen = new Set();
+    const norm = [];
+    for (const it of issues) {
+      const key = typeof it === 'string'
+        ? it
+        : `${it && it.category ? it.category : ''}|${(it && it.quote) || ''}|${(it && it.problem) || ''}|${(it && it.suggestion) || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      norm.push(it);
+    }
+    const KEY_ISSUE_RE = /说教式对话|观察流水线|穷举感知|环境复读|节拍复读|对白(失衡|比例)|章尾|钩子|AI 腔|形容词(密集|过载|堆砌)|感官模板|节拍/;
+    const prio = [];
+    const rest = [];
+    for (const it of norm) {
+      const probe = typeof it === 'string' ? it : `${(it && it.word) || ''}${(it && it.problem) || ''}`;
+      if (KEY_ISSUE_RE.test(String(probe))) prio.push(it); else rest.push(it);
+    }
+    const ordered = [...prio, ...rest].slice(0, 10);
+    const list = ordered
       .map((it, i) => {
         if (typeof it === 'string') return `${i + 1}. ${it}`;
         return `${i + 1}. 【类别】${it.category || 'AI 痕迹'}｜【问题句】${it.quote || ''}｜【问题】${it.problem || ''}｜【改写方向】${it.suggestion || ''}`;

@@ -1,4 +1,4 @@
-// v1.5.21（用户实报两大 AI 特征）：①人物总喜欢以说教式对话（角色替作者讲道理、
+// v1.5.22（用户实报两大 AI 特征）：①人物总喜欢以说教式对话（角色替作者讲道理、
 // 价值观宣言、道德总结）；②无关紧要的环境描写过多且重复（雨/风/光反复写，开篇
 // 观察流水线把设定逐项交代）。本轮：新增 scanPreachyDialogue 检测器并接入定向改写门，
 // 同时把"说教对话/环境复读/戏剧化顿悟节拍/观察流水线"写进 STYLE_EXEMPLARS 与
@@ -17,7 +17,7 @@ const { createRequire } = await import('node:module');
 const require2 = createRequire(import.meta.url);
 for (const p of ['package.json', '../web/package.json', '../desktop/package.json']) {
   const pkg = require2(path.join(ROOT, p));
-  assert.equal(pkg.version, '1.5.21', `${p} 版本须为 1.5.21`);
+  assert.equal(pkg.version, '1.5.22', `${p} 版本须为 1.5.22`);
 }
 
 const lib = await import('../src/lib.js');
@@ -68,4 +68,16 @@ test('v185-6 routes 定向改写门接入说教对话与观察流水线检测', 
   assert.ok(/scanObservationPipeline/.test(routesSrc), 'routes 须引用 scanObservationPipeline');
   assert.ok(/structureFixes\.push\(\.\.\.scanPreachyDialogue/.test(routesSrc.replace(/\s+/g, ' ')), '须把说教对话检测接入 structureFixes 定向润色');
   assert.ok(/structureFixes\.push\(\.\.\.scanObservationPipeline/.test(routesSrc.replace(/\s+/g, ' ')), '须把观察流水线检测接入 structureFixes 定向润色');
+});
+
+test('v185-7 润色提示词去重并按关键项优先，说教/观察项不被 slice 截断', () => {
+  const issues = [];
+  for (let i = 0; i < 12; i++) issues.push(`普通修复项${i}`);
+  issues.push('说教式对话(3处，如"你要记住，人这一辈子")——角色讲人生道理');
+  issues.push('观察流水线×4处——醒来→感受→看环境→摸伤口逐项交代');
+  issues.push('普通修复项0');
+  const out = prompts.buildPolishWithIssues([], '', '', issues, [], []);
+  assert.ok(out.includes('说教式对话'), '说教式对话须进入提示词，不能因靠后而被截断');
+  assert.ok(out.includes('观察流水线'), '观察流水线须进入提示词，不能因靠后而被截断');
+  assert.equal((out.match(/普通修复项0/g) || []).length, 1, '重复修复项须去重');
 });
