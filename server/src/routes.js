@@ -83,6 +83,7 @@ getGenreGuide, getGenreGuides, buildPlanGenreConformity,
   buildYouthEngineBlock, YOUTH_ADULT_RE, YOUTH_OK_RE, YOUTH_CREEP_RE,
   YOUTH_STUDENT_RE, YOUTH_OFFICE_RE,
   buildGenreSpineBlock,
+  buildMarketHotBlock,
   GENRE_CONTENT_TAGS,
   HIST_PATH_CATS,
   buildIdeaExamplesBlock,
@@ -2873,6 +2874,7 @@ ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM
   const youthEngineBlock = buildYouthEngineBlock(genreList);
   const xuanhuanCanonBlock = buildXuanhuanCanonBlock(genreList);
   const genreSpineBlock = buildGenreSpineBlock(genreList);
+  const marketHotBlock = buildMarketHotBlock(genreList);
   const coverageBlock = buildGenreCoverageBlock(genreList, ideaCount, { isMaleChannel: channel === '男频' });
   const horrorEraBlock = buildHorrorEraBlock(genreList);
   const examplesBlock = buildIdeaExamplesBlock(genreList);
@@ -2884,7 +2886,7 @@ ${isSystem && !isFantasy ? `\n- 用户勾选了"${genreList.filter((g) => SYSTEM
 注意：用户想法是种子而非枷锁——围绕它做 3 个不同角度的展开（如不同主角立场/不同金手指载体/不同世界切入），仍须满足彼此差异化铁律。`
     : '';
 
-  const userPrompt = `用户选择的题材：${genreList.join('、')}${dualBlock}${channelBlock}${styleBlock}${knowledgeBlock}${presetBlock}${trendBlock}${funEngineBlock}${excludeBlock}${genreConformityBlock}${transmigrationBlock}${villainBlock}${engineBlock}${youthEngineBlock}${xuanhuanCanonBlock}${genreSpineBlock}${horrorEraBlock}${coverageBlock}${lockedBlock}${seedBlock}${examplesBlock}
+  const userPrompt = `用户选择的题材：${genreList.join('、')}${dualBlock}${channelBlock}${styleBlock}${knowledgeBlock}${presetBlock}${trendBlock}${funEngineBlock}${excludeBlock}${genreConformityBlock}${transmigrationBlock}${villainBlock}${engineBlock}${youthEngineBlock}${xuanhuanCanonBlock}${genreSpineBlock}${marketHotBlock}${horrorEraBlock}${coverageBlock}${lockedBlock}${seedBlock}${examplesBlock}
 
 【差异化执行（防雷同下限，不是创意上限——好创意优先于填满候选方向；已锁定的维度按硬约束执行，其余维度仍须彼此不同）】
 ${axisBlock}

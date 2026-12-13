@@ -16,12 +16,12 @@ import path from 'node:path';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const routesSrc = readFileSync(path.join(ROOT, 'src/routes.js'), 'utf-8');
 
-// 三处 package.json 版本必须齐平 1.5.18（v1.5.17 漏 desktop 的教训）
+// 三处 package.json 版本必须齐平（v1.5.17 漏 desktop 的教训）
 const { createRequire } = await import('node:module');
 const require2 = createRequire(import.meta.url);
 for (const p of ['package.json', '../web/package.json', '../desktop/package.json']) {
   const pkg = require2(path.join(ROOT, p));
-  assert.equal(pkg.version, '1.5.18', `${p} 版本须为 1.5.18`);
+  assert.equal(pkg.version, '1.5.19', `${p} 版本须为 1.5.19`);
 }
 
 // 从源码里抽出实际生效的两个门禁正则（测真身，不测副本）

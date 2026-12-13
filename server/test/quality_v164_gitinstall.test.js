@@ -181,6 +181,6 @@ test('v164: 总管四工具注册与系统提示', () => {
 test('v164: 版本号 bump 到 1.5.1', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.18', `${p} 版本须为 1.5.1`);
+    assert.strictEqual(pkg.version, '1.5.19', `${p} 版本须为 1.5.1`);
   }
 });

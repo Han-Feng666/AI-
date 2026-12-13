@@ -75,6 +75,6 @@ test('v165: 内置市场文件随补丁分发（server/market/）', () => {
 test('v165: 版本号 bump 到 1.5.2', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.18', `${p} 版本须为 1.5.2`);
+    assert.strictEqual(pkg.version, '1.5.19', `${p} 版本须为 1.5.2`);
   }
 });
