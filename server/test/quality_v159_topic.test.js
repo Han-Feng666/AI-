@@ -51,6 +51,6 @@ test('v159: 读书档案消息（读书不再转头就忘）', () => {
 test('v159: 版本号 bump 到 1.5.0', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.19', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.20', `${p} 版本须为 1.5.0`);
   }
 });

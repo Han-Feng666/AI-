@@ -15,7 +15,7 @@ const { createRequire } = await import('node:module');
 const require2 = createRequire(import.meta.url);
 for (const p of ['package.json', '../web/package.json', '../desktop/package.json']) {
   const pkg = require2(path.join(ROOT, p));
-  assert.equal(pkg.version, '1.5.19', `${p} 版本须为 1.5.19`);
+  assert.equal(pkg.version, '1.5.20', `${p} 版本须为 1.5.19`);
 }
 
 const { buildMarketHotBlock } = await import('../src/prompts.js');
