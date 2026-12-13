@@ -82,7 +82,7 @@ test('v151: 本地 Ollama 链路同样接线', () => {
 test('v151: 版本号 bump 到 1.5.0（后续轮次沿用最新版本号断言）', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.20', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.21', `${p} 版本须为 1.5.0`);
   }
 });
 

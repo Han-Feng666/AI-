@@ -1250,6 +1250,7 @@ export function scanAiPatterns(text) {
   hits.push(...scanLaboredSimile(text));
   hits.push(...scanClicheSimile(text));
   hits.push(...scanStockDialogueLine(text));
+  hits.push(...scanPreachyDialogue(text));
   hits.push(...scanBodySensoryTemplate(text));
   hits.push(...scanSuddenAdverb(text));
   hits.push(...scanNegationParallel(text));
@@ -1987,6 +1988,37 @@ export function scanDialogueOnTheNose(text) {
     });
   }
   return hits;
+}
+
+// 说教式对话检测（v1.5.21）：用户实报"人物总喜欢以说教式对话"——角色在对话里讲
+// 人生道理/价值观宣言/道德总结，替作者发议论。真人对话带私心与偏见，会自私、会
+// 说错、会呛人，不负责政治正确。检出对话中的"讲道理"句式：第二人称训诫 + 格言
+// 化概括 + 命令式大道理。阈值 ≥2 处才报，避免偶发一句误伤。
+export function scanPreachyDialogue(text) {
+  const s = String(text || '');
+  if (s.length < 600) return [];
+  const dialogues = s.match(/["\u201C\u2018\u300C\u300E][^"\u201D\u2019\u300D\u300F\n]{2,200}["\u201D\u2019\u300D\u300F]/g) || [];
+  if (dialogues.length < 3) return [];
+  const preachAddr = /[你您](?:要|得|应该|必须|可要|千万|记住|别忘了)[^。！？!?]{0,16}(?:道理|底线|良心|责任|原则|尊严|善良|善恶|对错|长进|强大|为人|做人|分寸)/;
+  const preachMaxim = /(?:这世上|世界上|人这一辈子|人活(?:一世|着|在世上)|人生(?:在(?:世|于)|就是)|世间(?:万物|事)|真正的(?:强者|男人|勇敢|爱)|所谓[^。！？!?]{0,6})[^。！？!?]{0,20}(?:就是|不过|总要|都得|从来|永远|只有|无非)/;
+  const preachImperative = /(?:记住|别忘了|你要知道|你得明白|你听好)[，,、][^。！？!?]{6,60}/;
+  let preach = 0;
+  const examples = [];
+  for (const d of dialogues) {
+    const inner = d.slice(1, -1);
+    if (preachAddr.test(inner) || preachMaxim.test(inner) || preachImperative.test(inner)) {
+      preach++;
+      if (examples.length < 2) examples.push(inner.slice(0, 34));
+    }
+  }
+  if (preach >= 2) {
+    return [{
+      word: `说教式对话(${preach}处，如"${examples[0] || ''}")——角色在对话里讲人生道理/价值观宣言/道德总结，替作者发议论是 AI 对话的典型破绽。真人对话带私心与偏见，会自私、会说错、会呛人，不负责正确。把这些台词改成符合角色当下利害的话`,
+      count: preach,
+      template: true
+    }];
+  }
+  return [];
 }
 
 // 抽象描写检测：叙述中使用模糊量词/泛指词（"很多""各种""一些""之类"），

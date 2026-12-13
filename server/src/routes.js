@@ -22,6 +22,7 @@ import {
   scanEndingHookCliche, scanBodyReactionCliche, scanDoubleSimile, scanFakePrecision,
   scanPersonaDrift,
   scanDialogueOnTheNose, scanVagueDescription, scanDialogueTagOverload,
+  scanPreachyDialogue, scanObservationPipeline,
   scanCinematicNarration, scanExplainAside, scanResumeIntro,
   scanProgressiveCouple, scanForcedAntithesis, scanInsightAside,
   scanHedgeFiller, scanClockPrecision, scanPredictConfirm,
@@ -8164,6 +8165,10 @@ ${specificIssues ? `\n具体问题句：\n${specificIssues}` : ''}
         }
         structureFixes.push(...scanBeatEcho(full));
         structureFixes.push(...scanActionLoop(full));
+        // v1.5.21 用户实报：①说教式对话②无意义/重复环境+观察流水线。专测专修，
+        // 把命中项转成定向润色指令（阈值内的模板命中也会触发局部重写，不必整章重生成）。
+        structureFixes.push(...scanPreachyDialogue(full).map((h) => h.word));
+        structureFixes.push(...scanObservationPipeline(full).map((h) => h.word));
         structureFixes.push(...scanDenyReframe(full));
         structureFixes.push(...scanRhetoricPileup(full));
         structureFixes.push(...scanToldEmotion(full));

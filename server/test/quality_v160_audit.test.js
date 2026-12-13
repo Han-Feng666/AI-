@@ -202,6 +202,6 @@ test('v160 #21: build-and-patch --bump 三处 package.json 同步', () => {
 test('v160 三端版本一致性（1.5.0）', () => {
   for (const p of ['desktop/package.json', 'server/package.json', 'web/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, '..', '..', p), 'utf8'));
-    assert.equal(pkg.version, '1.5.20', `${p} 版本须为 1.5.0`);
+    assert.equal(pkg.version, '1.5.21', `${p} 版本须为 1.5.0`);
   }
 });

@@ -231,6 +231,6 @@ test('v163: 路由与前端接线', () => {
 test('v163: 版本号 bump 到 1.5.0', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.20', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.21', `${p} 版本须为 1.5.0`);
   }
 });
