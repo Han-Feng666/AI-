@@ -422,10 +422,14 @@ function buildHeaders(config) {
     const n = Number(v);
     return Number.isFinite(n) ? n : def;
   };
-  const effectiveMax = safeNum(
-    (maxTokens && cfg.maxTokens) ? Math.min(maxTokens, cfg.maxTokens) : (maxTokens || cfg.maxTokens),
-    0
-  );
+  // v1.5.26（用户实报"云端模型方案输出格式错误"，1484 章骨架三次同点位截断）：
+  // 调用方显式传入的 maxTokens 是任务算出的输出预算（骨架 12288/章节批按章数/
+  // 截断重试递增 1.5x/修订递增 1+attempt），此前被"调用方与用户配置取小"的
+  // min 逻辑静默封回用户配置值——cfg.maxTokens=8192 时骨架 12288 与全部重试递增失效，
+  // 三次重试同点位截断、格式全败停止。改为调用方显式值优先，cfg.maxTokens 仅作
+  // 未传时的默认值；上限保护改用 contextLength×0.8（与思考模型重试路径同款），防超网关硬限
+  const ctxCap = Math.floor(safeNum(cfg.contextLength, 32768) * 0.8);
+  const effectiveMax = Math.min(safeNum(maxTokens || cfg.maxTokens, 0), ctxCap);
   const isStream = typeof onDelta === 'function';
   // JSON 模式：DeepSeek/OpenAI 兼容接口的 response_format=json_object 从解码层面强制合法 JSON，
   // 从源头减少格式错误重试。网关不支持时 400 参数自愈链自动剔除（与 thinking 参数同机制）

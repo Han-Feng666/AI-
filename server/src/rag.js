@@ -60,7 +60,9 @@ export function buildTfIdf(docs) {
     return { id: doc.id, vec, norm };
   });
 
-  return { idf, vectors, N };
+  // 保留真实 DF（文档频率）供增量路径使用：idf 是 DF 的派生物，增量追加新文档时
+  // 必须从 DF 重新推导 idf，不能用 idf 反推 DF（v1.5.24 修复）。
+  return { idf, df, vectors, N };
 }
 
 // 余弦相似度（导出供切片检索复用）
@@ -232,33 +234,36 @@ export function getCachedIndex(novelId) {
  */
 export function appendChunkToIndex(novelId, chunkId, text) {
   const cached = _indexCache.get(novelId);
-  if (!cached || !cached.index) {
-    // 缓存不存在，下次 getCachedIndex 会重建
+  // 缓存或 DF 表缺失（旧结构）时交给 getCachedIndex 全量重建，避免在残缺索引上累加
+  if (!cached || !cached.index || !cached.index.df) {
     _indexCache.delete(novelId);
     return;
   }
 
   const { index } = cached;
+  const { df } = index;
   const N = index.N + 1;
 
-  // 更新 DF
-  const tokens = new Set(tokenize(text));
-  for (const t of tokens) {
-    const df = index.idf.get(t) || 0;
-    index.idf.set(t, df + 1);
-  }
-
-  // 重建 IDF（因为 N 变了）
-  for (const [t, df] of index.idf) {
-    index.idf.set(t, Math.log((N + 1) / (df + 1)) + 1);
-  }
-
-  // 添加新文档向量
   const docTokens = tokenize(text);
   const tf = new Map();
   for (const t of docTokens) {
     tf.set(t, (tf.get(t) || 0) + 1);
   }
+
+  // v1.5.24 修复：原实现先把 DF 直接写入 idf 再做二次变换，且 N 变化后不重算旧向量，
+  // 导致共享 idf 表被污染、新旧向量口径不一致，检索度随每次增量追加持续劣化。
+  // 正确做法：先按真实 DF 递增；对"首次出现的新词"用当前 N 推导 idf（与全量重建口径一致）；
+  // 已有词的 idf 作为快照保留（其与全部文档、查询共用同一个 idf 表，余弦比较仍自洽）。
+  // 这样既保留了增量追加免全量重建的性能收益，又消除了 idf 被当作 DF 反推的污染。
+  for (const t of tf.keys()) {
+    const prev = df.get(t) || 0;
+    df.set(t, prev + 1);
+    if (prev === 0 && !index.idf.has(t)) {
+      index.idf.set(t, Math.log((N + 1) / (df.get(t) + 1)) + 1);
+    }
+  }
+
+  // 构建新文档向量（与 buildTfIdf 同一口径：tf 归一 × idf，再做余弦归一）
   const vec = new Map();
   let norm = 0;
   for (const [t, freq] of tf) {

@@ -1,4 +1,4 @@
-// v1.5.23（用户实报两大 AI 特征）：①人物总喜欢以说教式对话（角色替作者讲道理、
+// v1.5.27（用户实报两大 AI 特征）：①人物总喜欢以说教式对话（角色替作者讲道理、
 // 价值观宣言、道德总结）；②无关紧要的环境描写过多且重复（雨/风/光反复写，开篇
 // 观察流水线把设定逐项交代）。本轮：新增 scanPreachyDialogue 检测器并接入定向改写门，
 // 同时把"说教对话/环境复读/戏剧化顿悟节拍/观察流水线"写进 STYLE_EXEMPLARS 与
@@ -17,7 +17,7 @@ const { createRequire } = await import('node:module');
 const require2 = createRequire(import.meta.url);
 for (const p of ['package.json', '../web/package.json', '../desktop/package.json']) {
   const pkg = require2(path.join(ROOT, p));
-  assert.equal(pkg.version, '1.5.23', `${p} 版本须为 1.5.23`);
+  assert.equal(pkg.version, '1.5.27', `${p} 版本须为 1.5.27`);
 }
 
 const lib = await import('../src/lib.js');

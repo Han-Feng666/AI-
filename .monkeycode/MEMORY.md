@@ -1806,3 +1806,36 @@ Entries discovered by the Agent during task execution should follow this format:
   - 新增两条全局创作铁律并纳入既有"全局创作铁律体系"（延续 line 1800 的扩展原则，勿另起炉灶）：①主角身份禁低微——禁小商贩（药贩/货郎/行脚商贩/挑夫/脚夫/摊主/小贩/行商/游商）、禁商铺打工（伙计/跑堂/店小二/药童）、禁下人/奴隶/奴仆（杂役/婢女/丫鬟/小厮/家丁/下人/仆役/苦力/长工/佃户）；②金手指禁收破烂——禁"炼化/吞噬残灵/废矿/枯药/废料/垃圾/破烂/古封印升级"及"以己身/人身为炉炼废料"。
   - 落地严格三层（缺一不可，prompt 管方向 + gate 管兜底 + 池子从源头清洗）：①prompt 红线——axisBlock 内【身份低微红线】【金手指收破烂红线】；②生成后确定性门禁——gateIdeas 内 LOWLY_ID_RE（扫 protagonist.identity）+ WASTE_GF_RE（扫 golden_finger/core_contrast），用户显式锁定时豁免；③源头池清洗——玄幻 ID_POOL 移除杂役/药童/农户/学徒/伙计/守夜等低微槽位，换名门真传/世家子弟/守剑人/剑修等高身份或独立手艺位置。
   - 通用原则（可复用）：用户点名"不要某类身份/金手指"时，必须三处同步——池子移除该槽位（否则模型照槽位生成）、prompt 加红线、gate 加确定性剔除正则；只改 prompt 不改池子和 gate 会复发（本轮"之前已经说过了"即因只有软性 prompt 禁令、无池子清洗与 gate 兜底）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-13
+- Context: Discovered by Agent during v1.5.24 full-software audit of server/src/rag.js
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - RAG 增量索引（rag.js appendChunkToIndex）维护一个跨文档共享的 idf Map。注意：idf 是 DF 的派生物，增量追加新文档时只能用真实 DF 表（buildTfIdf 现在一并返回 df Map）递增再推导新词的 idf，禁止把 idf 当 DF 反推（旧实现会污染共享 idf、使新旧向量口径不一致、检索度随每次追加持续劣化）。改动此函数后应用 quality_v186_integrity.test.js 的 v186-4/5/6 回归（df 存在性、无 idf→df 反推、增量后 idf 快照不变且向量无 NaN、检索仍命中）。
+  - 涉及 db/routes/lib 的测试必须在动态 import 前设置 process.env.NOVEL_DATA_DIR=mkdtemp，否则会污染真实库；buildTfIdf 从 rag.js 导出（不经 lib.js 转出）。
+
+[User Instruction Summary]
+- Date: 2026-12-16
+- Context: 用户实报云端模型"显示格式返回错误或其它错误后自动停止；网关侧对话状态为停止、上下文仅消耗 2%"
+- Instructions:
+  - 定性：上下文仅 2% 说明请求未超限即中断——瞬时故障（网关超时/过载/网络瞬断/429）而非容量问题；此前 streamJsonWithRetry（小说改编/歌词改编/灵感修复）只重试 JSON 解析失败，传输类异常直接上抛终止整条生成链（正文与批量方案路径 v1.4.152 起已有传输重试，此入口是遗漏点）。v1.5.25 已对齐：瞬时错误同等重试、4xx(429 除外)快速失败、断流残卷 extractJson 救回、传输全断时抛真实原因。
+  - 坏输出样本日志在 {NOVEL_DATA_DIR}/bad_json_samples.log（最近 20 条，len/err/head 字段）——排查用户"格式错误"时优先读该文件看真实输出形态；生产环境在用户装机目录 desktop/resources/server/data 下，工作区看不到。
+  - 排查同类"中途停止"问题的分层：前端 streamRequest idle 超时(5min，后端 15s :keepalive 心跳防误杀) → 后端 consumeStream 空闲/总超时 → llm.js 429/过载/连接重试 → 路由层重试(streamJsonWithRetry/jsonFrom/netTry) → 任务层 job 状态。逐层确认哪层吞了错误。
+
+[Project Knowledge Summary]
+- Date: 2026-12-16
+- Context: Discovered by Agent while fixing user-reported "云端模型方案输出格式错误"（1484 章骨架三次同点位截断，样本断在 story_arcs 的 {"n，恰好 8192 tokens=DEFAULT maxTokens）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - llm.js 请求体的 effectiveMax 语义是"调用方显式 maxTokens 优先，cfg.maxTokens 仅作未传时的默认值，上限保护= contextLength×0.8"。旧实现 Math.min(maxTokens, cfg.maxTokens) 把路由精心算出的输出预算（骨架 skeletonMaxOut=12288、章节批 chapterMaxOut、截断重试递增 mt*1.5、修订递增 maxOut*(1+attempt)）静默封回用户配置值——路由层怎么加预算都无效，三层全封死。改 llm.js 的 max_tokens 相关逻辑时必须保留此语义并用 quality_v188 回归。
+  - 用户实报"格式错误/输出截断"类问题：先算输出字数是否≈maxTokens 折算值（中文≈1.5 token/字，8192 tokens≈5500 字），命中即 max_tokens 截断而非模型能力问题；再查调用链上有没有第二层封顶（本轮 llm.js min() 就是隐藏封顶点）。
+  - extractJson（prompts.js）内置截断自愈 tryRepairTruncated：安全点=字符串外逗号+嵌套闭合括号后，截到最后安全点补闭合符；入口无结尾字符门控（截断落在嵌套 } 后也要修）；字符串尾部奇数反斜杠先去掉一个再补引号。完整 JSON 靠内部平衡检查穿透不受影响。排障时勿重复造轮子，直接喂 bad_json_samples.log 的 head 样本验证。
+
+[User Instruction Summary]
+- Date: 2026-12-17
+- Context: 用户提供系统的"AI 味特征"研究清单（词汇安全化/论文腔连接词/虚假范围/否定式煽情/嗅觉过载/意义膨胀/环境=心境映射等）
+- Instructions:
+  - 用户的 AI 味资料按"prompt 红线（ANTI_AI_STYLE）+ gate 正则（lib.js scanAiPatterns 挂载）"双层落地；正文生成/质量分/重写对比全部经 scanAiPatterns，新检测器挂进去即全链生效。
+  - 既有体系已覆盖大量特征（伪精确/破折号限额/"不是A而是B"/顿悟收尾/感官并列/软副词堆砌），新资料先对照 lib.js 现有 40+ 扫描器查重再补缺，勿重复造轮子。
+  - 检测器防误伤原则：阈值宁松勿紧（论文腔≥2、虚假范围≥2 且排除真实时间/位移、意义膨胀≥2、否定煽情≥1 出现即判）；守卫阈值 s.length<300/400，测试文本必须垫长到阈值以上再断言。

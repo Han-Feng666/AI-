@@ -865,41 +865,72 @@ async function runLLMStream(config, messages, { onDelta, ctrl, maxTokens, task, 
 
 // 通用：流式生成 + JSON 解析，失败带格式强化提示自动重试（最多 3 次，重试时递增 max_tokens）。
 // 返回解析后的对象，3 次全败返回 null（由调用方决定降级/报错），并留存坏样本供离线诊断
+// v1.5.25（用户实报"云端模型显示格式返回错误后自动停止"）：传输类异常（网关超时/过载/
+// 网络瞬断/429）此前不经重试直接上抛终止整条生成链——只有 JSON 解析失败才重试。
+// 现与正文/方案生成路径对齐：瞬时错误同等重试；断流时先尝试解析已收到的残卷（尾部断流
+// 时 JSON 往往已完整，直接救回免重发）；确定性 4xx（认证/参数/模型不存在）仍快速失败。
+// 全部尝试耗尽时：从未收到过任何正文 → 抛真实传输原因（用户看到的不再是误导性的
+// "无法解析"，而是超时/过载的可操作提示）。
 async function streamJsonWithRetry(config, { ctrl, send, baseMsgs, maxTokens, task = 'planning', attemptStart = 1, onDeltaExtra }) {
   const REMINDER = '\n\n【重要提醒】你上一次的输出无法被解析为 JSON。输出前先在脑内构造完整、合法、可解析的 JSON，再一次性输出。只输出一个 JSON 对象或数组，不要输出任何说明文字、markdown 代码块标记（```）、注释或多余字符。确保所有字符串值中的双引号用 \\" 转义，换行用 \\n 转义。不要输出 think/thinking 内容。';
   // 总预算：3 次全量重试在慢模型/病态网关下最坏可叠到 2 小时，20 分钟后不再重试
   const startTs = Date.now();
   const RETRY_BUDGET_MS = 20 * 60 * 1000;
   let lastFull = '';
+  let lastErr = null; // 最近一次传输类异常（格式失败时为 null）
+  let gotAnyText = false; // 是否曾有尝试收到过正文（区分"传输全断"与"格式全坏"）
   for (let attempt = 1; attempt <= 3; attempt++) {
     if (ctrl?.signal?.aborted) return null; // 用户已停止/任务已被中止，立即退出
     if (attempt > 1) {
       if (Date.now() - startTs > RETRY_BUDGET_MS) break; // 预算耗尽，交由调用方按解析失败降级
-      send?.({ type: 'status', message: `AI 返回格式异常，正在重试（第 ${attempt} 次）…` });
+      send?.(lastErr
+        ? { type: 'status', message: `模型连接异常（${String(lastErr.message || lastErr).slice(0, 60)}），正在重试（第 ${attempt} 次）…` }
+        : { type: 'status', message: `AI 返回格式异常，正在重试（第 ${attempt} 次）…` });
       await new Promise((r) => setTimeout(r, 2000 * attempt));
     }
     const msgs = attempt === 1 ? baseMsgs : [...baseMsgs, { role: 'user', content: REMINDER }];
     const mt = attempt > 1 ? Math.min(65536, Math.round(maxTokens * (1 + attempt * 0.5))) : maxTokens;
     let full = '';
-    await runLLMStream(config, msgs, {
-      ctrl,
-      task,
-      maxTokens: mt,
-      wantsJson: true,
-      onDelta: (d) => { full += d; send?.({ type: 'delta', content: d }); onDeltaExtra?.(d, full); }
-    });
+    try {
+      await runLLMStream(config, msgs, {
+        ctrl,
+        task,
+        maxTokens: mt,
+        wantsJson: true,
+        onDelta: (d) => { full += d; send?.({ type: 'delta', content: d }); onDeltaExtra?.(d, full); }
+      });
+      lastErr = null;
+    } catch (e) {
+      // 用户主动停止：沿用 null 约定交由调用方按中止/降级处理
+      if (e?.name === 'AbortError' && ctrl?.signal?.aborted) return null;
+      const msg = String(e?.message || e);
+      // 4xx 确定性错误（认证/参数/模型不存在；429 限流除外）重试不会成功，立即终止
+      if (/HTTP\s+4\d\d/.test(msg) && !/429/.test(msg)) throw e;
+      lastErr = e;
+      if (full && full.trim()) {
+        gotAnyText = true;
+        lastFull = full;
+        // 断流残卷先尝试解析：尾部断流时 JSON 往往已完整，直接救回免重发
+        const salvaged = extractJson(full);
+        if (salvaged) return salvaged;
+      }
+      continue; // 瞬时错误计入重试（下一轮自带退避）
+    }
     lastFull = full;
+    if (full && full.trim()) gotAnyText = true;
     const obj = extractJson(full);
     if (obj) return obj;
   }
-  // 坏输出样本留存（最近 20 条）
+  // 传输全断（从未收到任何正文）：抛真实原因，别让用户看误导性的"无法解析"
+  if (lastErr && !gotAnyText) throw lastErr;
+  // 坏输出样本留存（最近 20 条，带 err= 字段分辨传输失败与格式失败）
   try {
     const fs = await import('node:fs');
     const pathMod = await import('node:path');
     const { fileURLToPath } = await import('node:url');
     const dataDir = process.env.NOVEL_DATA_DIR || pathMod.join(pathMod.dirname(fileURLToPath(import.meta.url)), 'data');
     const sampleFile = pathMod.join(dataDir, 'bad_json_samples.log');
-    const entry = `[${new Date().toISOString()}] len=${String(lastFull || '').length} head=${String(lastFull || '').slice(0, 300).replace(/\s+/g, ' ')}\n`;
+    const entry = `[${new Date().toISOString()}] len=${String(lastFull || '').length}${lastErr ? ` err=${String(lastErr.message || lastErr).slice(0, 120).replace(/\s+/g, ' ')}` : ''} head=${String(lastFull || '').slice(0, 300).replace(/\s+/g, ' ')}\n`;
     fs.appendFileSync(sampleFile, entry);
     try {
       const lines = fs.readFileSync(sampleFile, 'utf8').trim().split('\n');

@@ -71,6 +71,6 @@ test('v152: 占位章统计与完成强提示', () => {
 test('v152: 版本号 1.5.0 保持', () => {
   for (const p of ['../package.json', '../../web/package.json', '../../desktop/package.json']) {
     const pkg = JSON.parse(readFileSync(join(__dirname, p), 'utf8'));
-    assert.strictEqual(pkg.version, '1.5.23', `${p} 版本须为 1.5.0`);
+    assert.strictEqual(pkg.version, '1.5.27', `${p} 版本须为 1.5.0`);
   }
 });

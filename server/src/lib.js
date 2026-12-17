@@ -1212,6 +1212,10 @@ export function scanAiPatterns(text) {
   hits.push(...scanParagraphRhythm(text));
   hits.push(...scanSentenceOpeners(text));
   hits.push(...scanTransitionOveruse(text));
+  hits.push(...scanEssayConnectives(text));
+  hits.push(...scanFalseRange(text));
+  hits.push(...scanNegationElevation(text));
+  hits.push(...scanOlfactoryOverload(text));
   hits.push(...scanVerboseFrames(text));
   hits.push(...scanSoftAdverbOveruse(text));
   hits.push(...scanAbstractEmotionQuant(text));
@@ -3055,6 +3059,90 @@ export function scanResumeIntro(text) {
       count: total,
       template: true
     });
+  }
+  return hits;
+}
+
+// 论文腔连接词：正文是小说，出现"首先/其次/值得一提/综上所述"式论文骨架即机器手笔。
+// 对话里角色演讲偶尔自然，阈值放 2 处；"与此同时"已由 AI_BLACKLIST 单独计，此处不重复
+export function scanEssayConnectives(text) {
+  const s = String(text || '');
+  if (s.length < 300) return [];
+  const hits = [];
+  const count = (re) => (s.match(re) || []).length;
+  const list = count(/首先[^。！？\n]{0,2}[，,]/g) + count(/其次[^。！？\n]{0,2}[，,]/g)
+    + count(/再者[^。！？\n]{0,2}[，,]/g) + count(/值得一提的是/g) + count(/值得注意的是/g)
+    + count(/综上所述/g) + count(/总而言之/g) + count(/由此可见/g) + count(/不得不说/g)
+    + count(/众所周知/g) + count(/换句话说/g) + count(/总得来说|总的来说/g);
+  if (list >= 2) {
+    hits.push({ word: `论文腔连接词×${list}（"首先/其次/值得一提的是/综上所述"——正文是小说不是报告，罗列骨架是机器手笔，删掉连接词直接写事）`, count: list, template: true });
+  }
+  return hits;
+}
+
+// 虚假范围：AI 爱用"从X到Y"硬凑宏大叙事，但 X 与 Y 之间常无实质关联（"从街头到庙堂的浮世绘"）。
+// 只抓两种高危形态：①收束到抽象名词（故事/史诗/群像/浮世绘）②两端是抽象域词的排比罗列。
+// "从三点到五点""从北京到上海"这类真实时间/位移不算；同一处出现不重复计数（按跨度去重）
+export function scanFalseRange(text) {
+  const s = String(text || '');
+  if (s.length < 300) return [];
+  const hits = [];
+  const abstractClose = /从[^。！？\n，,]{1,10}到[^。！？\n，,]{1,12}的?(?:故事|人生|旅程|史诗|群像|浮世绘|叙事|变迁|图景|长卷)/g;
+  const domainPair = /从[^。！？\n，,]{0,6}(?:街头|市井|草莽|乡野|边陲|灶台|账本|生存)[^。！？\n，,]{0,4}到[^。！？\n，,]{0,8}(?:庙堂|朝堂|宫廷|巅峰|权力|天下|命运|时代)/g;
+  // 收集两种形态的匹配跨度，合并重叠后再计数
+  const spans = [];
+  for (const re of [abstractClose, domainPair]) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) spans.push([m.index, m.index + m[0].length]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const sp of spans) {
+    if (merged.length && sp[0] < merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], sp[1]);
+    } else {
+      merged.push(sp);
+    }
+  }
+  const total = merged.length;
+  if (total >= 2) {
+    hits.push({ word: `虚假范围×${total}（"从X到Y"硬凑宏大叙事——两端常无实质关联，只是吊诡的跨度感。写具体的一处、一个人、一件事）`, count: total, template: true });
+  }
+  return hits;
+}
+
+// 否定式煽情：把具体物件包装成价值宣言（"这不仅仅是一双跑鞋，而是对自律生活的承诺"）。
+// 小说正文里出现即错——物件就是物件，意义靠故事挣出来，不靠句式盖章
+export function scanNegationElevation(text) {
+  const s = String(text || '');
+  if (s.length < 300) return [];
+  const hits = [];
+  const count = (re) => (s.match(re) || []).length;
+  const neg = count(/这?不仅仅?是[^。！？\n]{1,16}[，,][^。！？\n]{0,4}(而是|更是|而是对|更是对)/g)
+    + count(/这?不止是[^。！？\n]{1,16}[，,][^。！？\n]{0,4}(而是|更是)/g)
+    + count(/这不再是[^。！？\n]{1,14}[，,][^。！？\n]{0,4}(而是|更是)/g);
+  const inflate = count(/前所未有|意义深远|注定被铭记|载入史册|划时代|里程碑式的/g);
+  if (neg >= 1) {
+    hits.push({ word: `否定式煽情×${neg}（"这不仅是X，更是Y"——把物件包装成价值宣言是 AI 标志句式。X 就是 X，分量靠情节挣，不靠句式拔高）`, count: neg, template: true });
+  }
+  if (inflate >= 2) {
+    hits.push({ word: `意义膨胀×${inflate}（"前所未有/意义深远/载入史册"——普通事件贴宏大标签，AI 的意义膨胀。删掉标签写事件本身）`, count: inflate, template: true });
+  }
+  return hits;
+}
+
+// 嗅觉意象过载：研究显示 AI 文本嗅觉意象占比 82% 远超人类 57%，AI 试图"加感官"时最先堆的就是气味。
+// 气味应藏进动作带出（"灶上煳味混着油烟"），单独成句的嗅觉特写一章最多两处
+export function scanOlfactoryOverload(text) {
+  const s = String(text || '');
+  if (s.length < 400) return [];
+  const hits = [];
+  const smellRe = /气味|味道|腥味|血腥|焦糊|霉味|土腥|酸腐|冲鼻|呛人|恶臭|异香|香气|臭味/g;
+  const total = (s.match(smellRe) || []).length;
+  const perKilo = total / (s.length / 1000);
+  if (total >= 8 || perKilo >= 2.5) {
+    hits.push({ word: `嗅觉意象过载(${total} 处，约 ${perKilo.toFixed(1)} 处/千字——AI 想加感官时最先堆气味。气味藏进动作带出，单独特写一章最多两处，多写的换成声音/触感/温度)`, count: total, template: true });
   }
   return hits;
 }
